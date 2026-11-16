@@ -89,6 +89,20 @@ int sus_path_dirent_stat_line(char *buf, size_t size);
 #define SUSFS_LKM_MODULE_NAME "susfs_samsung_lkm"
 #define SUSFS_LKM_SYSFS_DIR   "/sys/module/" SUSFS_LKM_MODULE_NAME
 
+/* A carrier that refused to install is invisible in the layer table: the layer still reports
+ * up, so /proc/susfs_status has to name the one that declined and the errno it got.  One
+ * place records them (susfs_fp_hook.c, lsm_hook.c), one node prints them. */
+void susfs_note_denied(const char *what, int err);
+unsigned int susfs_denied_count(void);
+const char *susfs_denied_last(void);
+int susfs_denied_last_err(void);
+
+/* `owner_nonce=` on the load line: which userspace instance loaded this ko.  Diagnostic -
+ * the module name already refuses a second load - so it answers "who may unload me", not
+ * "may you load me".  Reported by /proc/susfs_status. */
+#define SUSFS_OWNER_NONCE_LEN 128
+extern char susfs_owner_nonce[SUSFS_OWNER_NONCE_LEN];
+
 /* The build's version string.  It lives here rather than in susfs_main.c because imports_guard.c
  * reports it when it refuses a load - and that happens before susfs_main.c prints its banner. */
 #define SUSFS_LKM_VERSION "2.3.0-gki"
@@ -148,20 +162,6 @@ void susfs_supercall_exit(void);
 /* True when the sys_call_table hook could not arm and the supercall is delivered
  * through the kprobe fallback (see susfs_supercall_init()). */
 bool susfs_supercall_kprobe_active(void);
-
-/* A carrier that refused to install is invisible in the layer table: the layer still reports
- * up, so /proc/susfs_status has to name the one that declined and the errno it got.  One
- * place records them (susfs_fp_hook.c, lsm_hook.c), one node prints them. */
-void susfs_note_denied(const char *what, int err);
-unsigned int susfs_denied_count(void);
-const char *susfs_denied_last(void);
-int susfs_denied_last_err(void);
-
-/* `owner_nonce=` on the load line: which userspace instance loaded this ko.  Diagnostic -
- * the module name already refuses a second load - so it answers "who may unload me", not
- * "may you load me".  Reported by /proc/susfs_status. */
-#define SUSFS_OWNER_NONCE_LEN 128
-extern char susfs_owner_nonce[SUSFS_OWNER_NONCE_LEN];
 
 /* Feature registry for the reboot(2) supercall.  A layer arms its feature only after its init
  * returned 0, so a non-fatal layer that failed is neither advertised by SHOW_ENABLED_FEATURES
@@ -256,6 +256,7 @@ bool susfs_open_redirect_spoof_ids(unsigned long ino, unsigned long *out_ino, un
  * recycled now (a deleted rule's slot is handed out again once a grace period has passed), so
  * nothing inside an entry may be read after the lookup returns. */
 bool susfs_open_redirect_match_path(const struct path *path, char *buf, size_t buflen);
+bool susfs_open_redirect_in_su_domain(void);
 
 /* How many rules are live right now.  The name-layer hook runs for every open() on the system, so it
  * tests this before it resolves anything - a table with no live rule costs one load instead of a path

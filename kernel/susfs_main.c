@@ -26,6 +26,7 @@
 #include "btf_layout.h"		/* the SELinux inode_security_struct.sid offset, by BTF */
 #include "susfs_abi.h"		/* SUSFS_VERSION_STR / SUSFS_VARIANT_STR: what /proc/susfs_status prints */
 #include "susfs_rkp.h"		/* susfs_rkp_init/exit, susfs_rkp_active(): the branch route */
+#include "HooKern/hk.h"		/* hk_init/exit: the inline-hook engine, resolved through the same table */
 #include "lsm_hook.h"
 #include "susfs.h"
 #include "susfs_opath.h"	/* SUSFS_OPATH_NODE + the layer's init/exit */
@@ -293,41 +294,41 @@ static struct susfs_layer {
 } susfs_layers[] = {
     /* Only asks whether the RKP branch-patch helper resolves; nothing is patched here, so a
      * kernel without RKP simply reports the table route and load carries on. */
-    { "rkp_branch",	susfs_rkp_init,			susfs_rkp_exit,		false, -1 },
+    { "rkp_branch",	susfs_rkp_init,			susfs_rkp_exit,		false, false, -1 },
     /* First of the fp-hook layers, and FATAL: every fp-hook layer below (create_gate, opath, dirent, kstat, ...)
      * installs its entries through this cache.  A module that loaded without it would accept
      * rules that no fp-hook layer can ever apply - the "loaded but inert" shape this table
      * exists to avoid - so a missing sys_call_table refuses the load.  The init is idempotent
      * (the later layers' own susfs_fp_init() calls are no-ops once the cache is set), and
      * there is no exit: only the pointer is cached, the entries are restored by their owner. */
-    { "fp_hook",	susfs_fp_init,			NULL,			false, -1 },
+    { "fp_hook",	susfs_fp_init,			NULL,			false, false, -1 },
     /* NOT fatal: this layer only decides whether KernelSU's predicate was found at load.
      * When it was not, the gates answer the pre-#34 way and every other layer still works - so a
      * failure here is a degradation, not a reason to refuse the module.  Skipping this init entirely
      * (fail_layer=3) is safe for the same reason: the flag it sets defaults to the pre-#34 answer. */
-    { "ksu_umount_gate", susfs_ksu_umount_gate_init,	NULL,			false, -1 },
-    { "ksu_allow_gate",	susfs_ksu_allow_gate_init,	NULL,			false, -1 },
+    { "ksu_umount_gate", susfs_ksu_umount_gate_init,	NULL,			false, false, -1 },
+    { "ksu_allow_gate",	susfs_ksu_allow_gate_init,	NULL,			false, false, -1 },
     /* FATAL: every LSM layer below (sus_path first) inserts through this file's table hooks.
      * A module that loads without it would accept rules no LSM layer can apply - the same
      * "loaded but inert" shape fp_hook is fatal for.  ksu_lsm_hook_init() itself only
      * reports; the refusal lives here, where a failure can fail the load. */
-    { "lsm_hook",	layer_lsm_hook_init,		ksu_lsm_hook_exit,	false, -1 },
-    { "sus_path",	sus_path_init,			sus_path_exit,		false, SUSFS_FEAT_SUS_PATH },
+    { "lsm_hook",	layer_lsm_hook_init,		ksu_lsm_hook_exit,	false, false, -1 },
+    { "sus_path",	sus_path_init,			sus_path_exit,		false, false, SUSFS_FEAT_SUS_PATH },
     /* After sus_path, whose rule table and per-caller gate it asks.  NOT fatal: when it
      * cannot arm, the create family keeps answering the kernel's own way (EEXIST for a
      * hidden name) - the read paths are unaffected. */
-    { "create_gate",	susfs_create_gate_init,		susfs_create_gate_exit,	false, SUSFS_FEAT_SUS_PATH },
+    { "create_gate",	susfs_create_gate_init,		susfs_create_gate_exit,	false, false, SUSFS_FEAT_SUS_PATH },
     /* After sus_path, because this layer asks sus_path's rule table for every open it
      * post-checks - arming it first would install table entries that answer from a table
      * nobody has filled in yet.  NOT fatal: a failure here only means open(..., O_PATH) keeps
      * answering the pre-layer way (which is what the layer exists to fix, not what makes the
      * module useful), and every entry carries its own reason in the log. */
-    { "opath",		susfs_opath_init,		susfs_opath_exit,	false, SUSFS_FEAT_SUS_PATH },
+    { "opath",		susfs_opath_init,		susfs_opath_exit,	false, false, SUSFS_FEAT_SUS_PATH },
     /* After sus_path, whose rule table it asks.  NOT fatal: when it does not arm the
      * post-hoc filter still hides, it is only detectable while doing so. */
-    { "dirent",		susfs_sus_dirent_init,		susfs_sus_dirent_exit,	false, SUSFS_FEAT_SUS_PATH },
-    { "uname",		susfs_uname_init,		susfs_uname_exit,	false, SUSFS_FEAT_SPOOF_UNAME },
-    { "kstat",		susfs_kstat_init,		susfs_kstat_exit,	false, SUSFS_FEAT_SUS_KSTAT },
+    { "dirent",		susfs_sus_dirent_init,		susfs_sus_dirent_exit,	false, false, SUSFS_FEAT_SUS_PATH },
+    { "uname",		susfs_uname_init,		susfs_uname_exit,	false, false, SUSFS_FEAT_SPOOF_UNAME },
+    { "kstat",		susfs_kstat_init,		susfs_kstat_exit,	false, false, SUSFS_FEAT_SUS_KSTAT },
     /* sus_map MUST stay after kstat.  Both put a probe on show_map_vma - kstat a kretprobe (it
      * rewrites the printed dev:ino), sus_map a kprobe whose pre_handler returns 1 to skip the whole
      * function for a hidden inode.  kprobes aggregates probes on one address and walks the list
@@ -338,14 +339,14 @@ static struct susfs_layer {
      * skip that arrived *after* it would leave the instance allocated forever (the function never
      * returns through the trampoline).  kstat's pool is maxactive=16, and once it is drained its
      * return handler silently stops running.  Reversing these two lines reintroduces exactly that. */
-    { "sus_map",	susfs_sus_map_init,		susfs_sus_map_exit,	false, SUSFS_FEAT_SUS_MAP },
-    { "sus_mount",	susfs_sus_mount_init,		susfs_sus_mount_exit,	false, SUSFS_FEAT_SUS_MOUNT },
-    { "cmdline",	susfs_spoof_cmdline_init,	susfs_spoof_cmdline_exit, false, SUSFS_FEAT_SPOOF_CMDLINE },
-    { "open_redirect",	susfs_open_redirect_init,	susfs_open_redirect_exit, false, SUSFS_FEAT_OPEN_REDIRECT },
-    { "enable_log",	susfs_enable_log_init,		susfs_enable_log_exit,	false, SUSFS_FEAT_ENABLE_LOG },
-    { "avc_spoof",	susfs_avc_spoof_init,		susfs_avc_spoof_exit,	false, SUSFS_FEAT_AVC_SPOOF },
-    { "supercall",	susfs_supercall_init,		susfs_supercall_exit,	false, -1 },
-    { "hide_syms",	susfs_hide_syms_init,		susfs_hide_syms_exit,	false, SUSFS_FEAT_HIDE_SYMS },
+    { "sus_map",	susfs_sus_map_init,		susfs_sus_map_exit,	false, false, SUSFS_FEAT_SUS_MAP },
+    { "sus_mount",	susfs_sus_mount_init,		susfs_sus_mount_exit,	false, false, SUSFS_FEAT_SUS_MOUNT },
+    { "cmdline",	susfs_spoof_cmdline_init,	susfs_spoof_cmdline_exit, false, false, SUSFS_FEAT_SPOOF_CMDLINE },
+    { "open_redirect",	susfs_open_redirect_init,	susfs_open_redirect_exit, false, false, SUSFS_FEAT_OPEN_REDIRECT },
+    { "enable_log",	susfs_enable_log_init,		susfs_enable_log_exit,	false, false, SUSFS_FEAT_ENABLE_LOG },
+    { "avc_spoof",	susfs_avc_spoof_init,		susfs_avc_spoof_exit,	false, false, SUSFS_FEAT_AVC_SPOOF },
+    { "supercall",	susfs_supercall_init,		susfs_supercall_exit,	false, false, -1 },
+    { "hide_syms",	susfs_hide_syms_init,		susfs_hide_syms_exit,	false, false, SUSFS_FEAT_HIDE_SYMS },
 };
 
 /* ---- /proc/susfs_status: the route the table-entry layers took, and which layers are up ----
@@ -702,6 +703,16 @@ static void susfs_skip_resolve(void)
             (void *)hit, hit - addr);
 }
 
+/* HooKern resolves its text writer through the same table the rest of the module uses, so it
+ * has to come up after ksu_init_symbol_resolver().  .write stays NULL: the engine then takes
+ * the kernel's own aarch64_insn_patch_text, which is the primitive the branch patch already
+ * writes through, so both carriers poke text the same way and are invisible to RKP for the
+ * same reason. */
+static const struct hk_cfg susfs_hk_cfg = {
+    .resolve = find_kernel_symbol_exact_any,
+    .write = NULL,
+};
+
 static int __init susfs_init(void)
 {
     int i;
@@ -719,6 +730,14 @@ static int __init susfs_init(void)
      * would accept rules that nothing can apply. */
     if (ksu_init_symbol_resolver())
         return -ENODATA;
+
+    /* The inline-hook engine, now that the resolver can answer.  Not fatal: a kernel where it
+     * cannot find its text writer simply has no inline hooks, and every site that asks for one
+     * says so in its own log rather than failing the load. */
+    if (hk_init(&susfs_hk_cfg))
+        pr_warn("susfs_samsung_lkm: HooKern did not come up - inline hooks stay unavailable\n");
+    else
+        SUSFS_LOGN("susfs hk: inline-hook engine ready\n");
 
     /* Now that kallsyms answers, find where a skipped syscall has to resume.  Not fatal by
      * itself: the supercall layer refuses to arm when this comes back empty, because the
@@ -803,6 +822,9 @@ static void __exit susfs_exit(void)
     /* Removed first: the node is 0777 and sus_path's LSM layer is what answers ENOENT for it. */
     susfs_status_node_down();
     susfs_layers_down((int)ARRAY_SIZE(susfs_layers) - 1);
+    /* After the layers: one of them may have owned an inline hook, and its exit is what
+     * takes that hook out.  This only frees what is left. */
+    hk_exit();
     SUSFS_LOGI("susfs_samsung_lkm: exit\n");
 }
 

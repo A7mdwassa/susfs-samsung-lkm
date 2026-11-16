@@ -130,10 +130,12 @@ bool susfs_arm64_kernel_has_bti(void)
  * A request past this table returns -ENOMEM and the callers only warn, so a hook added
  * upstream without widening the table stops working with nothing in dmesg that names it.
  * The stub page is the second ceiling (SUSFS_RKP_STUBS_PER_PAGE). */
-/* 30 today, and 44 once the LSM hooks move off kprobes onto this carrier.  A site that does not
- * fit is dropped with a pr_warn and nothing else, so the table has to stay ahead of the sites
- * rather than level with them - 40 was already one carrier away from silent loss. */
-#define SUSFS_RKP_MAX_SITES 48
+/* 30 today, and 35 once the five kretprobes that a BTI kernel refuses move onto this carrier.
+ * A site that does not fit is dropped with a pr_warn and nothing else, so the table has to stay
+ * ahead of the sites rather than level with them - 40 was already one carrier away from silent
+ * loss.  64 leaves room for the seq_show enumeration, which can find up to eight instances per
+ * consumer on the newer trees. */
+#define SUSFS_RKP_MAX_SITES 64
 
 /*
  * One stub is 16 bytes, entry at +4:
@@ -169,11 +171,12 @@ static unsigned int rkp_site_count;
 static DEFINE_MUTEX(rkp_site_lock);
 static void *rkp_stub_page;
 static unsigned int rkp_stub_next;
-static bool rkp_armed;
+static bool rkp_armed;		/* the patcher resolved: the branch route is usable */
+static bool rkp_present;	/* this kernel actually has RKP */
 
 bool susfs_rkp_active(void)
 {
-	return READ_ONCE(rkp_armed);
+	return READ_ONCE(rkp_present);
 }
 
 /* A B instruction, or 0 when @to is out of the +/-128 MB a B can reach. */
@@ -332,7 +335,12 @@ int susfs_rkp_branch_patch_callthru(void *dst, void *src, void **callthru)
 	bool restoring;
 	int ret;
 
-	if (!susfs_rkp_active() || !dst || !src)
+	/* rkp_armed, not susfs_rkp_active(): the route is a text write through the kernel's own
+	 * patcher, which every kernel has.  RKP is why this route exists, not what makes it work,
+	 * so a caller that has no table slot to rewrite (the kallsyms probes) can use it on a
+	 * kernel without RKP too.  ksu_patch_text()'s router keeps its own susfs_rkp_active()
+	 * check, so the table path is unchanged. */
+	if (!READ_ONCE(rkp_armed) || !dst || !src)
 		return -EOPNOTSUPP;
 
 	fn = *(void **)dst;
@@ -540,7 +548,7 @@ void *susfs_rkp_get_stub(void *fn)
 	struct rkp_site *site;
 	void *stub = NULL;
 
-	if (!susfs_rkp_active() || !fn)
+	if (!READ_ONCE(rkp_armed) || !fn)
 		return NULL;
 
 	mutex_lock(&rkp_site_lock);
@@ -561,20 +569,25 @@ int susfs_rkp_init(void)
 		return 0;
 	}
 
-	/* RKP is the reason the direct route is unavailable; without it the plain route is both
-     * cheaper and better tested, so the branch route stays off. */
-	if (!find_kernel_symbol_exact("rkp_started")) {
-		SUSFS_LOGI("rkp: no RKP on this kernel, the direct route is used\n");
-		return 0;
-	}
-
 	/* Optional: ksu_patch_text() forwards any 8-byte write here, so the slot's target is
 	 * only known at run time (see susfs_rkp_branch_patch_callthru()). */
 	rkp_kernel_text = (bool (*)(unsigned long))find_kernel_symbol_exact("kernel_text_address");
 	if (!rkp_kernel_text)
 		SUSFS_LOGI("rkp: kernel_text_address is not reachable, slot targets are not checked\n");
 
+	/* Armed whenever the patcher resolved, not only under RKP: the branch route is a text
+	 * write through the kernel's own patcher, so a caller with no table slot to rewrite (the
+	 * kallsyms probes) can use it anywhere.  rkp_present is the separate answer to "does this
+	 * kernel have RKP", and it is what ksu_patch_text()'s router asks - without RKP the plain
+	 * and better tested slot route stays in charge of table patches. */
 	WRITE_ONCE(rkp_armed, true);
+
+	if (!find_kernel_symbol_exact("rkp_started")) {
+		SUSFS_LOGI("rkp: no RKP on this kernel, table patches keep the plain route\n");
+		return 0;
+	}
+
+	WRITE_ONCE(rkp_present, true);
 	SUSFS_LOGI("rkp: RKP detected, function slots are served by branch patching\n");
 	return 0;
 }
@@ -612,6 +625,7 @@ void susfs_rkp_exit(void)
 	}
 
 	WRITE_ONCE(rkp_armed, false);
+	WRITE_ONCE(rkp_present, false);
 	mutex_unlock(&rkp_site_lock);
 }
 

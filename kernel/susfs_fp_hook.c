@@ -44,7 +44,13 @@
 #include "susfs_fp_hook.h"
 #include "susfs.h"	/* susfs_note_denied() */
 #include "susfs_rkp.h"
-#include "susfs_arm64.h"	/* the landing-pad test */
+
+/* The BTI landing pad of an indirect call target: 'bti c' (an unallocated HINT
+ * on cores without BTI, so checking for it is correct either way). */
+#define SUSFS_ARM64_BTI_C	0xd503245fu
+#define SUSFS_ARM64_BTI_JC	0xd50324dfu
+#define SUSFS_ARM64_PACIASP	0xd503233fu
+#define SUSFS_ARM64_PACIBSP	0xd503237fu
 
 static susfs_syscall_fn_t *sys_call_table_ptr;
 static susfs_syscall_fn_t *compat_sys_call_table_ptr;
@@ -213,6 +219,8 @@ void susfs_fp_dump_entry(int nr, const char *sym)
 		((READ_ONCE(sys_call_table_ptr[nr]) == (susfs_syscall_fn_t)plain) ? "plain match" : "neither"));
 }
 
+static bool fp_has_landing_pad(const void *fn);
+
 void susfs_fp_dump_wrapper(const char *name, const void *fn)
 {
 	if (!fn) {
@@ -221,7 +229,51 @@ void susfs_fp_dump_wrapper(const char *name, const void *fn)
 	}
 	pr_info("susfs_fp: %s at %px first insn 0x%08x (%s)\n", name, fn,
 		READ_ONCE(*(const u32 *)fn),
-		susfs_arm64_fn_has_landing_pad(fn) ? "CALL LANDING PAD" : "NO LANDING PAD");
+		fp_has_landing_pad(fn) ? "CALL LANDING PAD" : "NO LANDING PAD");
+}
+
+static bool fp_has_landing_pad(const void *fn)
+{
+	switch (READ_ONCE(*(const u32 *)fn)) {
+	case SUSFS_ARM64_BTI_C:
+	case SUSFS_ARM64_BTI_JC:
+	case SUSFS_ARM64_PACIASP:
+	case SUSFS_ARM64_PACIBSP:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Whether our wrapper must start with a landing pad, decided by what the table holds now.
+ *
+ * invoke_syscall() reaches the entry with an indirect call, and that call faults only when the
+ * kernel enforces BTI for its own text (CONFIG_ARM64_BTI_KERNEL on a core with BTI).  In that case
+ * every entry the kernel put in the table starts with a landing pad.  When the current entry does
+ * not, the same call site already lands on a target without one, so a wrapper without one is
+ * equally safe.  Measured on a Pixel 6a (GS101, android14-6.1): ARM64_BTI_KERNEL is not set, the
+ * cores report no bti, and the wrappers start with the shadow call stack push
+ * (0xf800865e, str x30, [x18], #8).  Before this check every table entry (kstat, the getdents64
+ * listing filter, opath, create) was refused there.
+ *
+ * Every entry the hook would replace is checked; if any of them has a landing pad, ours needs one.
+ */
+static bool fp_pad_required(const struct susfs_fp_hook *h, int cnr)
+{
+	susfs_syscall_fn_t cur;
+
+	if (h->nr >= 0 && sys_call_table_ptr) {
+		cur = READ_ONCE(sys_call_table_ptr[h->nr]);
+		if (!cur || fp_has_landing_pad((const void *)cur))
+			return true;
+	}
+	if (cnr >= 0 && compat_sys_call_table_ptr) {
+		cur = READ_ONCE(compat_sys_call_table_ptr[cnr]);
+		if (!cur || fp_has_landing_pad((const void *)cur))
+			return true;
+	}
+	return false;
 }
 
 static int fp_install_one(struct susfs_fp_hook *h)
@@ -254,12 +306,17 @@ static int fp_install_one(struct susfs_fp_hook *h)
 		pr_warn("susfs_fp: %s: no native entry and no compat entry\n", h->name);
 		return -EINVAL;
 	}
-	if (!h->wrapper || !susfs_arm64_fn_has_landing_pad((const void *)h->wrapper)) {
-		pr_warn("susfs_fp: %s has no valid call landing pad (0x%08x) - not installed\n",
-			h->name, h->wrapper ? READ_ONCE(*(const u32 *)h->wrapper) : 0);
+	if (!h->wrapper) {
+		pr_warn("susfs_fp: %s has no wrapper - not installed\n", h->name);
 		return -EINVAL;
 	}
-	if (h->wrapper_compat && !susfs_arm64_fn_has_landing_pad((const void *)h->wrapper_compat)) {
+	if (fp_pad_required(h, cnr) && !fp_has_landing_pad((const void *)h->wrapper)) {
+		pr_warn("susfs_fp: %s has no valid call landing pad (0x%08x) - not installed\n",
+			h->name, READ_ONCE(*(const u32 *)h->wrapper));
+		return -EINVAL;
+	}
+	if (h->wrapper_compat && fp_pad_required(h, cnr) &&
+	    !fp_has_landing_pad((const void *)h->wrapper_compat)) {
 		pr_warn("susfs_fp: %s compat wrapper has no valid call landing pad (0x%08x) - not installed\n",
 			h->name, READ_ONCE(*(const u32 *)h->wrapper_compat));
 		return -EINVAL;

@@ -159,6 +159,7 @@ static atomic_t n_keep_rescans = ATOMIC_INIT(0);
 #include "sus_mount_ns_iter.h"
 #include "ksu_allow_gate.h"	/* the control-node gate is su's own */
 #include "susfs_kprobe.h"
+#include "HooKern/hk_inline.h"
 
 /* ---- the "which mounts are ours" prefix list: state ----
  * Up here, not next to the control surface further down, because mount_stat() between
@@ -257,6 +258,34 @@ static bool sus_mount_ida_ready(void)
  * the other optional symbols this LKM uses. */
 static void (*pfn_security_cred_getsecid)(const struct cred *cred, u32 *secid);
 static char *(*pfn_d_path)(const struct path *path, char *buf, int buflen);
+
+/*
+ * Samsung KDP does not use the vfsmount embedded in struct mount.  Every mount
+ * gets a shadow vfsmount, the kernel hands that one out (vfs_create_mount()
+ * returns mount->[0x160], not &mount->mnt), and the embedded copy is left zero
+ * from allocation.  Reading through &mount->mnt therefore yields a vfsmount
+ * whose mnt_root and mnt_sb are NULL - which is what silently skipped every
+ * mount in the scan, and what made d_path() fault on the NULL dentry.
+ *
+ * The shadow pointer sits at mount+0x160, past the end of a stock struct mount.
+ * Treat it as a candidate: only a kernel pointer whose first two words look like
+ * a dentry and a superblock is believed, otherwise fall back to the embedded
+ * copy so this stays correct on a kernel that does not do the shadow trick.
+ */
+static struct vfsmount *sus_mount_live_mnt(struct mount *m)
+{
+    struct vfsmount *live;
+
+    if (!m)
+        return NULL;
+    live = READ_ONCE(*(struct vfsmount **)((char *)m + 0x160));
+    if ((unsigned long)live >= 0xffffff8000000000UL &&
+        READ_ONCE(live->mnt_root) &&
+        READ_ONCE(live->mnt_sb))
+        return live;
+    return &m->mnt;
+}
+
 
 /* __nocfi on every function that reaches a resolved kernel symbol through a function
  * pointer: kCFI validates the type hash at such a call site and panics with
@@ -469,7 +498,7 @@ static void sus_mount_note_id(struct mount *r)
         return;
     shown = sus_mount_shown_id_from(r, SUS_MOUNT_KSU_ID_MIN, sus_mount_path_is_ours);
     if (shown > 0 && shown != (int)r->mnt_id) {
-        sus_mount_idmap_add((int)r->mnt_id, shown, r->mnt.mnt_sb->s_dev);
+        sus_mount_idmap_add((int)r->mnt_id, shown, sus_mount_live_mnt(r)->mnt_sb->s_dev);
         atomic_inc(&n_ident_learned);
     }
 }
@@ -530,7 +559,7 @@ static void sus_mount_learn_ns(struct mnt_namespace *ns)
          * mnt_root == NULL; below 6.12 the walk relies on MNT_CURSOR to keep it out
          * and that bit is not set on every vendor kernel - measured on a 5.15
          * Samsung one, where d_path() faulted on the NULL dentry. */
-        if (!r->mnt.mnt_root || !r->mnt.mnt_sb)
+        if (!sus_mount_live_mnt(r)->mnt_root || !sus_mount_live_mnt(r)->mnt_sb)
             continue;
 
         if (!sus_mount_is_ours(r, SUS_MOUNT_KSU_ID_MIN, sus_mount_path_is_ours))
@@ -539,7 +568,7 @@ static void sus_mount_learn_ns(struct mnt_namespace *ns)
             continue;
         shown = sus_mount_shown_id_from(r, SUS_MOUNT_KSU_ID_MIN, sus_mount_path_is_ours);
         if (shown > 0 && shown != (int)r->mnt_id) {
-            sus_mount_idmap_add((int)r->mnt_id, shown, r->mnt.mnt_sb->s_dev);
+            sus_mount_idmap_add((int)r->mnt_id, shown, sus_mount_live_mnt(r)->mnt_sb->s_dev);
             learned++;
         }
     }
@@ -598,7 +627,7 @@ static int sus_mount_learn_ns_walk(struct mnt_namespace *ns)
          * mnt_root == NULL; below 6.12 the walk relies on MNT_CURSOR to keep it out
          * and that bit is not set on every vendor kernel - measured on a 5.15
          * Samsung one, where d_path() faulted on the NULL dentry. */
-        if (!r->mnt.mnt_root || !r->mnt.mnt_sb)
+        if (!sus_mount_live_mnt(r)->mnt_root || !sus_mount_live_mnt(r)->mnt_sb)
             continue;
 
         if (seen++ >= SUS_MOUNT_MAX_SCAN)
@@ -609,7 +638,7 @@ static int sus_mount_learn_ns_walk(struct mnt_namespace *ns)
             continue;
         shown = sus_mount_shown_id_from(r, SUS_MOUNT_KSU_ID_MIN, sus_mount_path_is_ours);
         if (shown > 0 && shown != (int)r->mnt_id) {
-            sus_mount_idmap_add((int)r->mnt_id, shown, r->mnt.mnt_sb->s_dev);
+            sus_mount_idmap_add((int)r->mnt_id, shown, sus_mount_live_mnt(r)->mnt_sb->s_dev);
             learned++;
         }
     }
@@ -763,8 +792,8 @@ static bool sus_mount_should_record(struct mount *r, char *buf, int buflen, char
     } else {
         if (!pfn_d_path)
             return false;
-        p.mnt = &r->mnt;
-        p.dentry = r->mnt.mnt_root;
+        p.mnt = sus_mount_live_mnt(r);
+        p.dentry = sus_mount_live_mnt(r)->mnt_root;
         dp = sus_mount_d_path(&p, buf, buflen);
         if (IS_ERR_OR_NULL(dp)) {
             atomic_inc(&n_newmnt_pathfail);
@@ -844,17 +873,33 @@ struct sus_mount_kretprobe_state {
 static atomic_t n_fdinfo_entry = ATOMIC_INIT(0);
 static atomic_t n_fdinfo_nolabel = ATOMIC_INIT(0);
 
-static int sus_mount_fdinfo_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    struct sus_mount_kretprobe_state *st = (struct sus_mount_kretprobe_state *)ri->data;
+/* seq_show is reached through seq_operations.show, an indirect call, so its entry is a landing
+ * pad with a signature behind it and a kretprobe can sit at neither offset.  The branch patch
+ * keeps the pad and hands back a stub per instance; the wrapper finds the right one through
+ * m->op->show, which still holds the original address the branch was put on - seq_read() never
+ * calls show without an op, and single_open() stores the callback there unchanged. */
+typedef int (*sus_mount_seqshow_fn)(struct seq_file *m, void *v);
 
-    atomic_inc(&n_fdinfo_entry);
-    /* Not dereferenced here - the return handler checks it - but an implausible
-     * value means this kretprobe sits on a function that does not take a seq_file,
-     * and the rewrite below would then read an unrelated object. */
-    st->m = susfs_ptr_plausible((void *)regs->regs[0])
-               ? (struct seq_file *)regs->regs[0] : NULL;
-    return 0;
+#define SUS_MOUNT_FDINFO_MAX 8
+
+static sus_mount_seqshow_fn fdinfo_call[SUS_MOUNT_FDINFO_MAX];
+static struct hk_inline fdinfo_site[SUS_MOUNT_FDINFO_MAX];
+/* the address each site was installed on, as kallsyms gave it: m->op->show
+ * holds that same pointer, not the body the branch chain walk lands on */
+static unsigned long fdinfo_addr[SUS_MOUNT_FDINFO_MAX];
+static int n_fdinfo_probes;
+static bool kr_fdinfo_ok;
+
+static sus_mount_seqshow_fn sus_mount_fdinfo_original(struct seq_file *m)
+{
+    int i;
+
+    if (!m || !m->op)
+        return NULL;
+    for (i = 0; i < n_fdinfo_probes; i++)
+        if (fdinfo_addr[i] && fdinfo_addr[i] == (unsigned long)m->op->show)
+            return fdinfo_call[i];
+    return NULL;
 }
 
 /* Replaces the decimal after the mnt_id label in the seq_file's already formatted buffer
@@ -916,29 +961,34 @@ static bool sus_mount_fdinfo_replace_mntid(struct seq_file *m)
     return true;
 }
 
-static int sus_mount_fdinfo_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+int __nocfi sus_mount_fdinfo_wrap(struct seq_file *m, void *v)
 {
-    struct sus_mount_kretprobe_state *st = (struct sus_mount_kretprobe_state *)ri->data;
-    struct seq_file *m = st->m;
+    sus_mount_seqshow_fn orig;
+    int ret;
 
-    if (!m || (long)regs_return_value(regs) != 0)
-        return 0;
-    if (!m->buf || !m->count)
-        return 0;
-    /* Only fdinfo's own file is rewritten, and above 5.15 this probe sits on ALL FOUR
-     * functions named seq_show (see the note at kr_fdinfo[]): the file being read is
+    atomic_inc(&n_fdinfo_entry);
+    orig = sus_mount_fdinfo_original(m);
+    if (!orig) {
+        pr_warn_once("sus_mount: fdinfo wrapper could not find the show it replaced\n");
+        return -ENOSYS;
+    }
+    ret = orig(m, v);
+    if (ret || !m || !m->buf || !m->count)
+        return ret;
+    /* Only fdinfo's own file is rewritten, and above 5.15 this branch sits on ALL FOUR
+     * functions named seq_show (see the note above the site table): the file being read is
      * m->file, and /proc/<pid>/fdinfo/<fd> (and .../task/<tid>/fdinfo/<fd>) has a dentry
      * whose parent is named "fdinfo".  The mnt_id label test below already makes the scan a
      * no-op for another file, so this only keeps it off other files' buffers. */
     if (!m->file || !m->file->f_path.dentry || !m->file->f_path.dentry->d_parent ||
         strcmp(m->file->f_path.dentry->d_parent->d_name.name, "fdinfo") != 0) {
         atomic_inc(&n_fdinfo_nolabel);
-        return 0;
+        return ret;
     }
     /* The su/ksu domain keeps seeing its own mounts' real ids, exactly like the
      * mount-line skip above. */
     if (sus_mount_is_su_domain())
-        return 0;
+        return ret;
 
     atomic_inc(&n_fdinfo_hits);
 
@@ -946,7 +996,7 @@ static int sus_mount_fdinfo_ret(struct kretprobe_instance *ri, struct pt_regs *r
         atomic_inc(&n_fdinfo_rewrites);
     else
         atomic_inc(&n_fdinfo_nolabel);
-    return 0;
+    return ret;
 }
 
 /* fs/proc/fd.c's fdinfo callback is registered through single_open(file, seq_show, inode), so
@@ -957,12 +1007,6 @@ static int sus_mount_fdinfo_ret(struct kretprobe_instance *ri, struct pt_regs *r
  * while /proc/<pid>/fdinfo/N printed the real one - a one-file oracle).  So: enumerate every
  * match and hook all of them; the return handler decides by the file it sees, which makes an
  * unrelated seq_show cost one comparison and change nothing. */
-#define SUS_MOUNT_FDINFO_MAX 8
-
-static struct kretprobe kr_fdinfo[SUS_MOUNT_FDINFO_MAX];
-static int n_fdinfo_probes;
-static bool kr_fdinfo_ok;
-
 static int sus_mount_fdinfo_arm(void)
 {
     unsigned long addrs[SUS_MOUNT_FDINFO_MAX];
@@ -974,25 +1018,17 @@ static int sus_mount_fdinfo_arm(void)
         return -ENOENT;
     }
     for (i = 0; i < n; i++) {
-        struct kretprobe *kr = &kr_fdinfo[i];
         int rc;
 
-        rc = susfs_kr_set_indirect_addr_at(kr, addrs[i], "seq_show");
+        rc = hk_inline_hook_at(&fdinfo_site[n_fdinfo_probes], addrs[i],
+                               "seq_show", "sus_mount_fdinfo_wrap");
         if (rc) {
-            pr_warn("sus_mount: seq_show @%px is not probeable %d - that file keeps printing the real mnt_id\n",
+            pr_warn("sus_mount: seq_show @%px could not take a branch %d - that file keeps printing the real mnt_id\n",
                     (void *)addrs[i], rc);
             continue;
         }
-        kr->entry_handler = sus_mount_fdinfo_entry;
-        kr->handler = sus_mount_fdinfo_ret;
-        kr->data_size = sizeof(struct sus_mount_kretprobe_state);
-        kr->maxactive = 16;
-        rc = register_kretprobe(kr);
-        if (rc) {
-            pr_warn("sus_mount: register_kretprobe(seq_show @%px) failed %d\n", (void *)addrs[i], rc);
-            susfs_krp_forget_addr(kr);
-            continue;
-        }
+        fdinfo_call[n_fdinfo_probes] = (sus_mount_seqshow_fn)fdinfo_site[n_fdinfo_probes].orig;
+        fdinfo_addr[n_fdinfo_probes] = addrs[i];
         n_fdinfo_probes++;
     }
     if (!n_fdinfo_probes)
@@ -1006,11 +1042,10 @@ static void sus_mount_fdinfo_disarm(void)
 {
     int i;
 
-    for (i = 0; i < SUS_MOUNT_FDINFO_MAX; i++) {
-        if (!kr_fdinfo[i].kp.addr)
-            continue;
-        unregister_kretprobe(&kr_fdinfo[i]);
-        susfs_krp_forget_addr(&kr_fdinfo[i]);
+    for (i = 0; i < n_fdinfo_probes; i++) {
+        hk_inline_unhook(&fdinfo_site[i]);
+        fdinfo_call[i] = NULL;
+        fdinfo_addr[i] = 0;
     }
     n_fdinfo_probes = 0;
     kr_fdinfo_ok = false;
@@ -1041,45 +1076,31 @@ static atomic_t n_statx_err = ATOMIC_INIT(0);
 static atomic_t n_statx_copyfail = ATOMIC_INIT(0);
 static atomic_t n_statx_nomap = ATOMIC_INIT(0);
 
-static int sus_mount_statx_entry_sys(struct kretprobe_instance *ri, struct pt_regs *regs)
+/* Both landing points are reached through a pointer - __arm64_sys_statx is what sys_call_table[]
+ * holds, do_statx is called by it - so their entries are landing pads with a signature behind
+ * them and neither takes a kretprobe.  The branch patch keeps the pad and hands back a stub; the
+ * wrappers below call that stub and then rewrite the uapi struct.  What the kretprobe kept in
+ * its instance (which landing point, which user buffer) is a local here. */
+typedef long (*sus_mount_statx_sys_fn)(const struct pt_regs *regs);
+typedef long (*sus_mount_statx_do_fn)(int dfd, const char __user *filename, unsigned flags,
+                                      unsigned int mask, struct statx __user *buffer);
+
+static sus_mount_statx_sys_fn statx_sys_call;
+static sus_mount_statx_do_fn statx_do_call;
+static struct hk_inline statx_sys_site;
+static struct hk_inline statx_do_site;
+
+static int sus_mount_statx_rewrite(unsigned long ubuf, char where)
 {
-    struct sus_mount_kretprobe_state *st = (struct sus_mount_kretprobe_state *)ri->data;
-    const struct pt_regs *uregs = (const struct pt_regs *)regs->regs[0];
-
-    atomic_inc(&n_statx_entry);
-    st->where = 's';
-    st->ubuf = uregs ? (unsigned long)uregs->regs[4] : 0;
-    return 0;
-}
-
-static int sus_mount_statx_entry_do(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    struct sus_mount_kretprobe_state *st = (struct sus_mount_kretprobe_state *)ri->data;
-
-    atomic_inc(&n_statx_entry);
-    st->where = 'd';
-    st->ubuf = regs->regs[4];
-    return 0;
-}
-
-static int sus_mount_statx_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    struct sus_mount_kretprobe_state *st = (struct sus_mount_kretprobe_state *)ri->data;
-    unsigned long ubuf = st->ubuf;
     u64 id = 0, shown;
     int new_id;
 
-    atomic_inc(&n_statx_ret);
-    if ((long)regs_return_value(regs) != 0) {
-        atomic_inc(&n_statx_err);
-        return 0;
-    }
     if (!ubuf) {
         /* Named, because "which landing point had no pointer" is the difference
          * between a wrong register and a wrong understanding of the call. */
         atomic_inc(&n_statx_nobuf);
         pr_info_ratelimited("sus_mount: statx landing point %c had no buffer\n",
-                            st->where);
+                            where);
         return 0;
     }
     if (sus_mount_is_su_domain())
@@ -1106,21 +1127,44 @@ static int sus_mount_statx_ret(struct kretprobe_instance *ri, struct pt_regs *re
     return 0;
 }
 
-static struct kretprobe kr_statx = {
-    .entry_handler = sus_mount_statx_entry_sys,
-    .handler = sus_mount_statx_ret,
-    .data_size = sizeof(struct sus_mount_kretprobe_state),
-    .maxactive = 16,
-};
-static bool kr_statx_ok;
+long __nocfi sus_mount_statx_sys_wrap(const struct pt_regs *regs)
+{
+    long ret;
 
-static struct kretprobe kr_statx_do = {
-    .kp.symbol_name = "do_statx",
-    .entry_handler = sus_mount_statx_entry_do,
-    .handler = sus_mount_statx_ret,
-    .data_size = sizeof(struct sus_mount_kretprobe_state),
-    .maxactive = 16,
-};
+    if (!statx_sys_call)
+        return -ENOSYS;
+    atomic_inc(&n_statx_entry);
+    ret = statx_sys_call(regs);
+    atomic_inc(&n_statx_ret);
+    if (ret) {
+        atomic_inc(&n_statx_err);
+        return ret;
+    }
+    /* A branch-patch wrapper is entered with the syscall's own pt_regs, so
+     * the buffer is regs->regs[4] directly - no extra dereference. */
+    sus_mount_statx_rewrite((unsigned long)regs->regs[4], 's');
+    return ret;
+}
+
+long __nocfi sus_mount_statx_do_wrap(int dfd, const char __user *filename, unsigned flags,
+                                     unsigned int mask, struct statx __user *buffer)
+{
+    long ret;
+
+    if (!statx_do_call)
+        return -ENOSYS;
+    atomic_inc(&n_statx_entry);
+    ret = statx_do_call(dfd, filename, flags, mask, buffer);
+    atomic_inc(&n_statx_ret);
+    if (ret) {
+        atomic_inc(&n_statx_err);
+        return ret;
+    }
+    sus_mount_statx_rewrite((unsigned long)buffer, 'd');
+    return ret;
+}
+
+static bool kr_statx_ok;
 static bool kr_statx_do_ok;
 
 /* Reachability/effect counters, one line per hook: "installed" says nothing about
@@ -1200,8 +1244,8 @@ static int sus_mount_show_pre(struct kprobe *kp, struct pt_regs *regs)
          * what sus_mount_is_ours() compared. */
         if (mount_dbg && atomic_inc_return(&n_dbg_logged) <= 40)
             SUSFS_LOGI("sus_mount: hook: NOT ours id=%d s_dev=%u root=%px devname=%s\n",
-                    r->mnt_id, (unsigned int)r->mnt.mnt_sb->s_dev,
-                    r->mnt.mnt_root, r->mnt_devname ? r->mnt_devname : "none");
+                    r->mnt_id, (unsigned int)sus_mount_live_mnt(r)->mnt_sb->s_dev,
+                    sus_mount_live_mnt(r)->mnt_root, r->mnt_devname ? r->mnt_devname : "none");
         return 0;
     }
     /* domain gate, upstream patch:1561-1585: the su/ksu domain is not
@@ -1829,7 +1873,7 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
          * mnt_root == NULL; below 6.12 the walk relies on MNT_CURSOR to keep it out
          * and that bit is not set on every vendor kernel - measured on a 5.15
          * Samsung one, where d_path() faulted on the NULL dentry. */
-        if (!r->mnt.mnt_root || !r->mnt.mnt_sb)
+        if (!sus_mount_live_mnt(r)->mnt_root || !sus_mount_live_mnt(r)->mnt_sb)
             continue;
 
         if (seen++ >= SUS_MOUNT_MAX_SCAN) {
@@ -1848,7 +1892,7 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
          * next namespace (measured: 2000000000 here, 1111 in the zygote's). */
         if ((unsigned int)r->mnt_id >= SUS_MOUNT_KSU_ID_MIN) {
             n_skipped_marked++;
-            sus_mount_idmap_add((int)r->mnt_id, sus_mount_shown_id(r), r->mnt.mnt_sb->s_dev);
+            sus_mount_idmap_add((int)r->mnt_id, sus_mount_shown_id(r), sus_mount_live_mnt(r)->mnt_sb->s_dev);
             sus_mount_ident_add(r, mount_dbg);
             continue;
         }
@@ -1866,8 +1910,8 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
                 /* meta-overlayfs style: the source is /dev/block/loopNN, so only the
                  * mount point says /data/adb/... .  d_path() of {mnt, mnt_root} is the
                  * mountpoint path show_mountinfo() prints. */
-                mnt_path.mnt = &r->mnt;
-                mnt_path.dentry = r->mnt.mnt_root;
+                mnt_path.mnt = sus_mount_live_mnt(r);
+                mnt_path.dentry = sus_mount_live_mnt(r)->mnt_root;
                 dp = sus_mount_d_path(&mnt_path, buf, PATH_MAX);
                 /* Diagnostic while the matching rule is being validated: the first few
                  * mounts show what d_path() actually renders for them. */
@@ -1909,7 +1953,7 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
         /* After the id is replaced, exactly like upstream: the climb starts at a
          * mount that now carries a KSU-range id and stops at the first ancestor
          * that does not - i.e. the id mountinfo still prints for the host. */
-        sus_mount_idmap_add(new_id, sus_mount_shown_id(r), r->mnt.mnt_sb->s_dev);
+        sus_mount_idmap_add(new_id, sus_mount_shown_id(r), sus_mount_live_mnt(r)->mnt_sb->s_dev);
         /* And the identity, so the same filesystem mounted in another namespace
          * (where this scan cannot reach) is recognised by the hide hooks. */
         sus_mount_ident_add(r, mount_dbg);
@@ -2207,13 +2251,13 @@ static void sus_mount_unregister(void)
     if (kr_fdinfo_ok)
         sus_mount_fdinfo_disarm();
     if (kr_statx_ok) {
-        unregister_kretprobe(&kr_statx);
-        susfs_krp_forget_addr(&kr_statx);
+        hk_inline_unhook(&statx_sys_site);
+        statx_sys_call = NULL;
         kr_statx_ok = false;
     }
     if (kr_statx_do_ok) {
-        unregister_kretprobe(&kr_statx_do);
-        susfs_krp_forget_addr(&kr_statx_do);
+        hk_inline_unhook(&statx_do_site);
+        statx_do_call = NULL;
         kr_statx_do_ok = false;
     }
     if (kp_sb_down_ok) {
@@ -2312,20 +2356,19 @@ static int sus_mount_register(void)
     rc = sus_mount_fdinfo_arm();
     if (rc)
         pr_warn("sus_mount: the fdinfo probe could not be armed %d - /proc/<pid>/fdinfo keeps printing the real mnt_id\n", rc);
-    rc = susfs_kr_set_indirect_addr(&kr_statx, "__arm64_sys_statx");
-    if (!rc)
-        rc = register_kretprobe(&kr_statx);
+    rc = hk_inline_hook(&statx_sys_site, "__arm64_sys_statx",
+                        "sus_mount_statx_sys_wrap");
     if (rc) {
-        susfs_krp_forget_addr(&kr_statx);
-        pr_warn("sus_mount: register_kretprobe(__arm64_sys_statx) failed %d - statx keeps returning the real stx_mnt_id\n", rc);
+        pr_warn("sus_mount: branch patch on __arm64_sys_statx failed %d - statx keeps returning the real stx_mnt_id\n", rc);
     } else {
+        statx_sys_call = (sus_mount_statx_sys_fn)statx_sys_site.orig;
         kr_statx_ok = true;
     }
-    rc = register_kretprobe(&kr_statx_do);
+    rc = hk_inline_hook(&statx_do_site, "do_statx", "sus_mount_statx_do_wrap");
     if (rc) {
-        susfs_krp_forget_addr(&kr_statx_do);
-        pr_warn("sus_mount: register_kretprobe(do_statx) failed %d - the second statx landing point is not armed\n", rc);
+        pr_warn("sus_mount: branch patch on do_statx failed %d - the second statx landing point is not armed\n", rc);
     } else {
+        statx_do_call = (sus_mount_statx_do_fn)statx_do_site.orig;
         kr_statx_do_ok = true;
     }
     /* Optional too, but it is the ONLY thing that invalidates a record when its
