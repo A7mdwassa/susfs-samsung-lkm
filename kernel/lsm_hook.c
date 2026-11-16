@@ -259,6 +259,99 @@ static bool ksu_lsm_hook_slot_is_impl(struct ksu_lsm_hook *hook, struct security
 	return false;
 }
 
+/* Measure the four field offsets of struct security_hook_list from a live entry.
+ *
+ * The head has already been identified by walking security_hook_heads; what is left is to place
+ * the fields inside one entry.  The entry is 40 bytes and holds an 8-byte hook word, a 16-byte
+ * hlist_node, an 8-byte lsm and an 8-byte head.  `first` is &entry->list, so a window around it
+ * finds the hook word (the implementation address) and the head (the hlist_head we came from);
+ * those two known positions pin the 16-byte block, and the remaining slot is lsm.
+ *
+ * Everything here exists because both structs are __randomize_layout on retail Samsung kernels:
+ * offsetof() from our headers names 24 for the hook word where the kernel has 0. */
+static void *ksu_lsm_entry_head(struct ksu_lsm_hook *hook, struct security_hook_list *e)
+{
+    void *v = NULL;
+
+    if (!hook->layout_ok)
+        return NULL;
+    if (ksu_lsm_read_ptr((const char *)e + hook->layout.head_field, &v))
+        return NULL;
+    return v;
+}
+
+static bool ksu_lsm_resolve_layout(struct ksu_lsm_hook *hook, unsigned long heads_addr,
+                                   struct hlist_head *head, struct security_hook_list *first)
+{
+    unsigned long addrs[8];
+    char want[64];
+    long hook_rel = -1, head_rel = -1;
+    size_t list_off = 0;
+    int n, i, k, hits = 0;
+
+    snprintf(want, sizeof(want), "selinux_%s", hook->head_name);
+    n = ksu_find_symbol_all(want, addrs, (int)ARRAY_SIZE(addrs));
+    if (n <= 0)
+        return false;
+
+    for (i = 0; i < 8; i++) {
+        unsigned long v = 0;
+        long rel = (long)i * 8 - 32;
+
+        if (ksu_lsm_read_ptr((const char *)first + rel, &v))
+            continue;
+        for (k = 0; k < n; k++) {
+            if (v == addrs[k] && hook_rel < 0)
+                hook_rel = rel;
+        }
+        if (v == (unsigned long)head && head_rel < 0)
+            head_rel = rel;
+    }
+    if (hook_rel < 0 || head_rel < 0)
+        return false;
+
+    for (i = 0; i < 4; i++) {
+        long cand = (long)i * 8;
+        long h = hook_rel + cand;
+        long d = head_rel + cand;
+
+        if (h < 0 || h >= 40 || d < 0 || d >= 40)
+            continue;
+        if ((h >= cand && h < cand + 16) || (d >= cand && d < cand + 16))
+            continue;
+        list_off = (size_t)cand;
+        hits++;
+    }
+    if (hits != 1)
+        return false;
+
+    hook->layout.list = list_off;
+    hook->layout.hook = (size_t)(hook_rel + (long)list_off);
+    hook->layout.head_field = (size_t)(head_rel + (long)list_off);
+
+    for (i = 0; i < 5; i++) {
+        size_t cand = (size_t)i * 8;
+
+        if (cand == hook->layout.hook || cand == hook->layout.head_field)
+            continue;
+        if (cand >= hook->layout.list && cand < hook->layout.list + 16)
+            continue;
+        hook->layout.lsm = cand;
+        break;
+    }
+    if (i == 5)
+        return false;
+
+    hook->hook_offset = hook->layout.hook;
+    hook->head_offset = (size_t)((char *)head - (char *)heads_addr);
+    hook->layout_ok = true;
+    SUSFS_LOGI("lsm_hook: %s: entry layout hook=%zu list=%zu head=%zu lsm=%zu (offsetof() names %zu)\n",
+            hook->head_name ?: "unknown", hook->layout.hook, hook->layout.list,
+            hook->layout.head_field, hook->layout.lsm,
+            (size_t)offsetof(struct security_hook_list, hook));
+    return true;
+}
+
 static int ksu_lsm_hook_head_at(unsigned long heads_addr, struct ksu_lsm_hook *hook,
                                 struct hlist_head **out)
 {
@@ -280,9 +373,14 @@ static int ksu_lsm_hook_head_at(unsigned long heads_addr, struct ksu_lsm_hook *h
                     hook->head_name ?: "unknown", head);
             return -ENOENT;
         }
-        if (first->head != head) {
+        if (!ksu_lsm_resolve_layout(hook, heads_addr, head, first)) {
+            pr_err("lsm_hook: %s: could not measure this kernel's struct security_hook_list layout - refusing to patch\n",
+                    hook->head_name ?: "unknown");
+            return -EINVAL;
+        }
+        if (ksu_lsm_entry_head(hook, first) != head) {
             pr_err("lsm_hook: %s: identified head %px but its first entry reports %px - refusing\n",
-                    hook->head_name ?: "unknown", head, first->head);
+                    hook->head_name ?: "unknown", head, ksu_lsm_entry_head(hook, first));
             return -EINVAL;
         }
         if ((unsigned long)head != heads_addr + hook->head_offset) {
@@ -315,9 +413,14 @@ static int ksu_lsm_hook_head_at(unsigned long heads_addr, struct ksu_lsm_hook *h
                 hook->head_name ?: "unknown");
         return -ENOENT;
     }
-    if (first->head != head) {
+    if (!ksu_lsm_resolve_layout(hook, heads_addr, head, first)) {
+        pr_err("lsm_hook: %s: the offsetof() slot holds no entry whose fields match this kernel - refusing to patch\n",
+                hook->head_name ?: "unknown");
+        return -EINVAL;
+    }
+    if (ksu_lsm_entry_head(hook, first) != head) {
         pr_err("lsm_hook: %s: entry at %px reports head %px, computed %px - struct security_hook_heads layout mismatch, refusing to patch\n",
-                hook->head_name ?: "unknown", first, first->head, head);
+                hook->head_name ?: "unknown", first, ksu_lsm_entry_head(hook, first), head);
         return -EINVAL;
     }
 
@@ -352,12 +455,17 @@ static int ksu_lsm_hook_insert_head(struct ksu_lsm_hook *hook, struct hlist_head
 
     /* Set the hook word through the offset the slot path uses (the per-hook initialiser
      * need not name the union member); `lsm` is char * on 5.10/5.15, const char * on 6.1. */
+    if (!hook->layout_ok) {
+        pr_err("lsm_hook: %s: the entry layout was never measured - refusing to build a node\n",
+                hook->head_name ?: "unknown");
+        return -EINVAL;
+    }
     memset(node, 0, sizeof(*node));
-    *(void **)((char *)node + hook->hook_offset) = hook->replacement;
-    node->head = head;
-    node->lsm = "susfs";
-    node->list.next = first;
-    node->list.pprev = &head->first;
+    *(void **)((char *)node + hook->layout.hook) = hook->replacement;
+    *(void **)((char *)node + hook->layout.head_field) = head;
+    *(void **)((char *)node + hook->layout.lsm) = (void *)"susfs";
+    *(void **)((char *)node + hook->layout.list) = first;
+    *(void **)((char *)node + hook->layout.list + sizeof(void *)) = &head->first;
 
     /* 1. head->first, in __lsm_ro_after_init memory: this write publishes the node. */
     ret = ksu_lsm_hook_patch_slot((void **)&head->first, node);
@@ -366,7 +474,8 @@ static int ksu_lsm_hook_insert_head(struct ksu_lsm_hook *hook, struct hlist_head
 
     /* 2. the displaced node's back pointer, inside selinux_hooks[] (also RO after init):
      *    a later removal of THAT node must not unlink from a stale pointer into ours. */
-    ret = ksu_lsm_hook_patch_slot((void **)&first->pprev, &node->list.next);
+    ret = ksu_lsm_hook_patch_slot((void **)((char *)first + hook->layout.list + sizeof(void *)),
+                                  (void *)((char *)node + hook->layout.list));
     if (ret) {
         /* Roll back the publication - a wrong-way neighbour corrupts the list. */
         if (ksu_lsm_hook_patch_slot((void **)&head->first, first))
@@ -375,7 +484,7 @@ static int ksu_lsm_hook_insert_head(struct ksu_lsm_hook *hook, struct hlist_head
         /* Leave ->next alone for the same reason as in the unlink path below: a walker can still
          * be inside this node, and a NULL there ends its walk early - every LSM after us
          * (SELinux included) goes unasked. */
-        node->list.pprev = NULL;
+        *(void **)((char *)node + hook->layout.list + sizeof(void *)) = NULL;
         return ret;
     }
 
@@ -388,11 +497,25 @@ static int ksu_lsm_hook_insert_head(struct ksu_lsm_hook *hook, struct hlist_head
 /* Unlink our node; the words it writes live in memory only ksu_patch_text() may touch. */
 static int ksu_lsm_hook_remove_head(struct ksu_lsm_hook *hook)
 {
-    struct hlist_node **pprev = hook->list.list.pprev;
-    struct hlist_node *next = READ_ONCE(hook->list.list.next);
+    struct hlist_node **pprev = NULL;
+    struct hlist_node *next = NULL;
+    struct hlist_node *self;
     int ret;
 
-    if (!pprev || READ_ONCE(*pprev) != &hook->list.list) {
+    if (!hook->layout_ok) {
+        pr_err("lsm_hook: %s: the entry layout was never measured - refusing to unlink\n",
+                hook->head_name ?: "unknown");
+        return -EINVAL;
+    }
+    self = (struct hlist_node *)((char *)&hook->list + hook->layout.list);
+    if (ksu_lsm_read_ptr((char *)self + sizeof(void *), &pprev) ||
+        ksu_lsm_read_ptr(self, &next)) {
+        pr_err("lsm_hook: %s: could not read our own node's links - refusing to unlink\n",
+                hook->head_name ?: "unknown");
+        return -EINVAL;
+    }
+
+    if (!pprev || READ_ONCE(*pprev) != self) {
         pr_err("lsm_hook: %s: back pointer %px does not point at our node - refusing to unlink\n",
                 hook->head_name ?: "unknown", pprev);
         return -EINVAL;
@@ -405,10 +528,11 @@ static int ksu_lsm_hook_remove_head(struct ksu_lsm_hook *hook)
     /* 2. the successor's back pointer: not needed for the walk, but a later removal of
      *    THAT node must not write through a pointer into this module's memory. */
     if (next) {
-        ret = ksu_lsm_hook_patch_slot((void **)&next->pprev, pprev);
+        ret = ksu_lsm_hook_patch_slot((void **)((char *)next + hook->layout.list + sizeof(void *)),
+                                      pprev);
         if (ret) {
             /* Our node is already out; re-link rather than leave a stale back pointer. */
-            if (ksu_lsm_hook_patch_slot((void **)pprev, &hook->list.list))
+            if (ksu_lsm_hook_patch_slot((void **)pprev, self))
                 pr_err("lsm_hook: %s: failed to re-link our node after a failed unlink\n",
                         hook->head_name ?: "unknown");
             return ret;
@@ -420,7 +544,7 @@ static int ksu_lsm_hook_remove_head(struct ksu_lsm_hook *hook)
      * still inside our node would read NULL, end the walk, and leave every LSM after us
      * (SELinux included) unasked, with call_int_hook() returning our own LSM_RET_DEFAULT.
      * Re-publishing does not need it: ksu_lsm_hook_insert_head() memsets the node first. */
-    hook->list.list.pprev = NULL;
+    *(void **)((char *)&hook->list + hook->layout.list + sizeof(void *)) = NULL;
     hook->entry = NULL;
     SUSFS_LOGI("lsm_hook: removed %s node from its list\n", hook->head_name ?: "unknown");
     return 0;
@@ -1292,12 +1416,18 @@ int ksu_lsm_hook(struct ksu_lsm_hook *hook)
                     selected_slot = (void **)((char *)selected_entry + hook->hook_offset);
                     selected_origin = *selected_slot;
                 } else {
+                    if (!hook->layout_ok) {
+                        pr_err("lsm_hook: %s: the entry layout was never measured - refusing to build a node\n",
+                                hook->head_name ?: "unknown");
+                        ret = -EINVAL;
+                        goto out_unlock;
+                    }
                     selected_entry = &hook->list;
-                    hook->list.head = head;
-                    hook->list.list.next = NULL;
-                    hook->list.list.pprev = &head->first;
-                    hook->list.lsm = "ksu";
-                    *(void **)((char *)selected_entry + hook->hook_offset) = hook->replacement;
+                    *(void **)((char *)selected_entry + hook->layout.head_field) = head;
+                    *(void **)((char *)selected_entry + hook->layout.list) = NULL;
+                    *(void **)((char *)selected_entry + hook->layout.list + sizeof(void *)) = &head->first;
+                    *(void **)((char *)selected_entry + hook->layout.lsm) = (void *)"ksu";
+                    *(void **)((char *)selected_entry + hook->layout.hook) = hook->replacement;
                     selected_slot = (void **)&head->first;
                     selected_origin = NULL;
                 }

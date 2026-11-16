@@ -34,6 +34,7 @@
 #include "ksu_umount_gate.h"	/* susfs_is_current_proc_umounted_app (issue #34) */
 #include "ksu_allow_gate.h"	/* susfs_control_visible(): the node gate is su's own */
 #include "susfs_kprobe.h"
+#include "HooKern/hk_inline.h"
 #include "patch_memory.h"
 #include "susfs_fp_hook.h"	/* susfs_fp_drain: wait out in-flight wrappers */
 
@@ -725,41 +726,47 @@ static int sus_map_path_put_soon(const struct path *p)
 	return 0;
 }
 
-static int sus_map_maplink_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    /* struct path *path is an output argument, filled only at return: save it here. */
-    *(unsigned long *)ri->data = regs->regs[1];
-    return 0;
-}
+/* inode->i_op->get_link is an indirect call, so the entry word is the landing pad and the word
+ * after it signs x30: a kretprobe can sit at neither offset.  The branch patch keeps the pad and
+ * moves the signature into the stub, and the wrapper below calls that stub to run the original.
+ * The output argument the kretprobe saved in its instance is just a parameter here. */
+typedef int (*sus_map_maplink_fn)(struct dentry *dentry, struct path *path);
 
-static int sus_map_maplink_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+static sus_map_maplink_fn maplink_call;
+static struct hk_inline maplink_site;
+
+int __nocfi maplink_wrap(struct dentry *dentry, struct path *path)
 {
-    unsigned long outp = *(unsigned long *)ri->data;
     const struct path *p;
     struct inode *inode;
+    int ret;
+
+    if (!maplink_call)
+        return -ENOSYS;
+    ret = maplink_call(dentry, path);
 
     atomic_inc(&n_getlink_calls);
-    if ((long)regs_return_value(regs) != 0 || !outp) {
+    if (ret || !path) {
         atomic_inc(&n_getlink_skip);
-        return 0;
+        return ret;
     }
     if (!sus_map_gate_ok()) {
         atomic_inc(&n_getlink_skip);
-        return 0;
+        return ret;
     }
-    p = (const struct path *)outp;
+    p = path;
     if (!p->dentry) {
         atomic_inc(&n_getlink_skip);
-        return 0;
+        return ret;
     }
     inode = d_inode(p->dentry);
     if (!inode) {
         atomic_inc(&n_getlink_skip);
-        return 0;
+        return ret;
     }
     if (!sus_map_lookup(inode->i_ino, inode->i_sb->s_dev)) {
         atomic_inc(&n_getlink_nomatch);
-        return 0;
+        return ret;
     }
 
     atomic_inc(&n_map_files_hides);
@@ -776,23 +783,13 @@ static int sus_map_maplink_ret(struct kretprobe_instance *ri, struct pt_regs *re
      * silent leak is not. */
     if (sus_map_path_put_soon(p)) {
         atomic_inc(&n_map_files_putfail);
-        return 0;
+        return ret;
     }
     pr_info_ratelimited("sus_map: hid map_files symlink to ino=%lu (uid=%u)\n",
                         inode->i_ino, current_uid().val);
-    regs_set_return_value(regs, (unsigned long)(long)-ENOENT);
-    return 0;
+    return -ENOENT;
 }
 
-/* No .kp.symbol_name: map_files_get_link is reached through inode->i_op->get_link, an indirect
- * call that checks the target's landing pad, and a kretprobe cannot sit on such a target at
- * either offset - see susfs_kr_set_indirect_addr() in susfs_kprobe.h. */
-static struct kretprobe kr_map_files = {
-    .entry_handler = sus_map_maplink_entry,
-    .handler = sus_map_maplink_ret,
-    .data_size = sizeof(unsigned long),	/* the output struct path * */
-    .maxactive = 16,
-};
 static bool kr_map_files_ok;
 
 /* Kept in one table so init and exit cannot drift apart. */
@@ -964,19 +961,18 @@ static int sus_map_register_probes(void)
         SUSFS_LOGI("sus_map: %d/%d probes armed (%d rules)\n",
                 n, (int)N_MAP_PROBES, nmap);
 
-    /* The map_files hook is a kretprobe, so it lives outside map_probes[] (which
-     * holds struct kprobe *) and is tracked on its own; optional like the rest. */
+    /* The map_files hook is a branch patch rather than a kprobe, so it lives outside
+     * map_probes[] (which holds struct kprobe *) and is tracked on its own; optional like
+     * the rest. */
     if (!kr_map_files_ok) {
-        int rc = susfs_kr_set_indirect_addr(&kr_map_files, "map_files_get_link");
-
-        if (!rc)
-            rc = register_kretprobe(&kr_map_files);
+        int rc = hk_inline_hook(&maplink_site, "map_files_get_link",
+                                "maplink_wrap");
 
         if (rc) {
-            susfs_krp_forget_addr(&kr_map_files);
-            pr_warn("sus_map: register_kretprobe(proc_map_files_get_link) failed %d - readlink on a hidden mapping still names the file\n",
+            pr_warn("sus_map: branch patch on map_files_get_link failed %d - readlink on a hidden mapping still names the file\n",
                     rc);
         } else {
+            maplink_call = (sus_map_maplink_fn)maplink_site.orig;
             kr_map_files_ok = true;
         }
     }
@@ -1213,8 +1209,8 @@ void susfs_sus_map_exit(void)
         map_probe_armed[i] = false;
     }
     if (kr_map_files_ok) {
-        unregister_kretprobe(&kr_map_files);
-        susfs_krp_forget_addr(&kr_map_files);
+        hk_inline_unhook(&maplink_site);
+        maplink_call = NULL;
         kr_map_files_ok = false;
     }
     if (sus_map_show_armed) {

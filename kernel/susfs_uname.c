@@ -18,6 +18,7 @@
 #include "susfs_log.h"
 #include "susfs.h"	/* susfs_abi_path_ok */
 #include "susfs_kprobe.h"
+#include "HooKern/hk_inline.h"
 
 #define SUSFS_UNAME_LEN (__NEW_UTS_LEN + 1)
 
@@ -33,51 +34,40 @@ MODULE_PARM_DESC(release, "fake uname release (insmod override)");
 MODULE_PARM_DESC(version, "fake uname version (insmod override)");
 MODULE_PARM_DESC(uname_spoof_enabled, "enable uname spoofing (insmod override)");
 
-struct uname_args {
-    struct new_utsname __user *name;
-};
+/* __arm64_sys_newuname is what sys_call_table[] holds, so invoke_syscall() reaches it through a
+ * pointer: the entry word is the landing pad and the word after it signs x30, which is why a
+ * kretprobe could not be armed here at either offset.  The branch patch keeps the pad at +0, puts
+ * the branch at +4, and hands back a stub that runs the signature and the displaced instruction -
+ * that stub is what the wrapper calls to run the original.  Everything the kretprobe kept in its
+ * instance is a local here. */
+typedef long (*uname_syscall_fn)(const struct pt_regs *regs);
 
-static int kr_newuname_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+static uname_syscall_fn uname_call;
+static struct hk_inline uname_site;
+
+long __nocfi uname_wrap(const struct pt_regs *regs)
 {
-    struct uname_args *a = (struct uname_args *)ri->data;
-    struct pt_regs *user = (struct pt_regs *)regs->regs[0];
+    /* A branch-patch wrapper is entered with the syscall's own pt_regs, so
+     * regs->regs[0] IS the user's struct new_utsname *.  (The kretprobe this
+     * replaced saw the same value in x0, but through a probe frame, which is
+     * why it had to dereference once more.) */
+    struct new_utsname __user *name = (struct new_utsname __user *)regs->regs[0];
+    long ret;
 
-    /* this GKI kernel does NOT auto-adjust syscall-wrapper probe regs:
-     * regs->regs[0] is the struct pt_regs* argument, not the user arg */
-    if (!user)
-        return 1;   /* no return handler: ri->data would be left stale */
-
-    a->name = (struct new_utsname __user *)user->regs[0];
-    return 0;
-}
-
-static int kr_newuname_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    struct uname_args *a = (struct uname_args *)ri->data;
-
-    if (regs_return_value(regs) != 0)
-        return 0;
-    if (!uname_spoof_enabled || !a->name)
-        return 0;
-
-    if (copy_to_user((char __user *)a->name + offsetof(struct new_utsname, release),
+    if (!uname_call)
+        return -ENOSYS;
+    ret = uname_call(regs);
+    if (ret || !name || !uname_spoof_enabled)
+        return ret;
+    /* the original copy_to_user just faulted the pages in, so this one cannot fault */
+    if (copy_to_user((char __user *)name + offsetof(struct new_utsname, release),
                      fake_release, SUSFS_UNAME_LEN))
-        return 0;
-    if (copy_to_user((char __user *)a->name + offsetof(struct new_utsname, version),
+        return ret;
+    if (copy_to_user((char __user *)name + offsetof(struct new_utsname, version),
                      fake_version, SUSFS_UNAME_LEN))
-        return 0;
-    return 0;
+        return ret;
+    return ret;
 }
-
-/* No .kp.symbol_name: __arm64_sys_newuname is what sys_call_table[] holds, so invoke_syscall()
- * reaches it through a pointer.  A kretprobe cannot be armed there at either offset - see
- * susfs_kr_set_indirect_addr() in susfs_kprobe.h - so the uname spoof reports itself off. */
-static struct kretprobe krp = {
-    .entry_handler = kr_newuname_entry,
-    .handler = kr_newuname_ret,
-    .data_size = sizeof(struct uname_args),
-    .maxactive = 32,
-};
 
 static bool uname_registered;
 
@@ -97,17 +87,12 @@ static int uname_register(void)
         mutex_unlock(&uname_ctl_lock);
         return 0;
     }
-    rc = susfs_kr_set_indirect_addr(&krp, "__arm64_sys_newuname");
-    if (!rc)
-        rc = register_kretprobe(&krp);
+    rc = hk_inline_hook(&uname_site, "__arm64_sys_newuname", "uname_wrap");
     if (rc) {
-        /* CMD_SUSFS_SET_UNAME can be sent again after a failure, and the address the kernel
-         * resolved is already in the struct: without this the retry is refused with -EINVAL
-         * and the spoof can never be turned on - see susfs_kprobe.h.  Safe under the lock. */
-        susfs_krp_forget_addr(&krp);
         mutex_unlock(&uname_ctl_lock);
         return rc;
     }
+    uname_call = (uname_syscall_fn)uname_site.orig;
     uname_registered = true;
     mutex_unlock(&uname_ctl_lock);
     SUSFS_LOGI("uname spoof armed: release=%s version=%s\n",
@@ -122,8 +107,10 @@ static void uname_unregister(void)
         mutex_unlock(&uname_ctl_lock);
         return;
     }
-    unregister_kretprobe(&krp);
-    susfs_krp_forget_addr(&krp);
+    /* Restore the entry first: after this no new call enters the wrapper, and one already
+     * inside still sees a valid uname_call. */
+    hk_inline_unhook(&uname_site);
+    uname_call = NULL;
     uname_registered = false;
     mutex_unlock(&uname_ctl_lock);
 }

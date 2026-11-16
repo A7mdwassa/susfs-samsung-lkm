@@ -14,8 +14,7 @@ susfs_samsung_lkm-objs := susfs_main.o patch_memory.o symbol_resolver.o lsm_hook
               susfs_avc_spoof.o susfs_supercall.o susfs_hide_syms.o imports_guard.o \
               ksu_umount_gate.o ksu_allow_gate.o susfs_fp_hook.o susfs_opath.o susfs_or_entry.o \
               susfs_create_gate.o susfs_create_vfs.o susfs_create_data.o susfs_create_policy.o \
-              sus_mount_identity.o sus_mount_idmap.o sus_mount_prefix.o sus_mount_policy.o \
-              sus_mount_view.o sus_mount_ns_iter.o \
+              sus_mount_identity.o sus_mount_idmap.o sus_mount_prefix.o sus_mount_policy.o sus_mount_view.o sus_mount_ns_iter.o \
               fsnotify_lifetime.o btf_layout.o sus_dirent.o \
               susfs_samsung_cred.o susfs_rkp.o
 
@@ -25,6 +24,39 @@ susfs_samsung_lkm-objs := susfs_main.o patch_memory.o symbol_resolver.o lsm_hook
 susfs_samsung_lkm-objs += kallrecon/lib/core.o kallrecon/lib/access.o kallrecon/lib/discover.o \
               kallrecon/lib/symbol.o kallrecon/lib/slide.o kallrecon/lib/fastboot.o \
               kallrecon/lib/hint.o kallrecon/lib/variant.o kallrecon/lib/anchor.o
+
+# HooKern: the inline-hook engine vendored from upstream (kernel/HooKern, GPL-2.0,
+# Copyright (C) 2026 dere3046).  Only the five objects the module needs are built; the
+# kprobe, kretprobe, pointer, sighook and redirect families are compiled out with the
+# HK_NO_* switches, which is the same set upstream's own Makefile builds.
+#
+# One local change against upstream: HK_ALLOW_PTE_WRITE is 0, so the engine never writes a
+# page table to clear the BTI guarded bit.  That write is the only thing in HooKern that a
+# Samsung EL2 would have to allow, and it is optional - with it off the trampoline returns
+# through `ret x17` instead of `br x17`, measured working on the S9180 kernel.
+susfs_samsung_lkm-objs += HooKern/hk.o HooKern/hk_ksym.o HooKern/hk_patch.o \
+              HooKern/hk_flush.o HooKern/hk_inline.o
+ccflags-y += -DHK_NO_KPROBE -DHK_NO_KRETPROBE -DHK_NO_PTR -DHK_NO_SIGHOOK -DHK_NO_REDIR
+ccflags-y += -I$(src)/HooKern
+CFLAGS_hk.o := -fno-sanitize=cfi
+CFLAGS_hk_ksym.o := -fno-sanitize=cfi
+CFLAGS_hk_patch.o := -fno-sanitize=cfi
+CFLAGS_hk_flush.o := -fno-sanitize=cfi
+CFLAGS_hk_inline.o := -fno-sanitize=cfi
+
+# Samsung (RKP) target: a Samsung kernel protects its read-only-after-init text and
+# rodata at EL2, so every mechanism that installs a hook by rewriting that memory -
+# the LSM hook slot (lsm_hook.c) and the sys_call_table entry (susfs_fp_hook.c) -
+# faults instead of landing.  With this on, ksu_patch_text() refuses the write and
+# both layers are reached another way: a kprobe on the hook's dispatcher for the LSM
+# layer, a kretprobe on the syscall symbol for the O_PATH layer.
+#
+# ON by default, the same way KernelSU's Samsung builds always pass
+# CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y: this fork builds for Samsung, so the safe path is the
+# one you get unless you ask for the other.  Build the upstream behaviour with
+# `make ... SUSFS_SAMSUNG_NO_PATCH_TEXT=0` (verify.sh does, to diff the two).
+SUSFS_SAMSUNG_NO_PATCH_TEXT ?= 1
+ccflags-y += -DSUSFS_SAMSUNG_NO_PATCH_TEXT=$(SUSFS_SAMSUNG_NO_PATCH_TEXT)
 
 # The dcache/icache flush helper is NOT picked at build time any more: which spelling a kernel
 # carries is not decided by its version number (a vendor kernel can keep the pre-5.14 name, measured
@@ -61,20 +93,6 @@ endif
 ifneq ($(KSU_KERNEL_HAS_PER_TASK_GUARD),yes)
 ccflags-y += -fno-stack-protector
 endif
-
-# Samsung (RKP) target: a Samsung kernel protects its read-only-after-init text and
-# rodata at EL2, so every mechanism that installs a hook by rewriting that memory -
-# the LSM hook slot (lsm_hook.c) and the sys_call_table entry (susfs_fp_hook.c) -
-# faults instead of landing.  With this on, ksu_patch_text() refuses the write and
-# both layers are reached another way: a kprobe on the hook's dispatcher for the LSM
-# layer, a kretprobe on the syscall symbol for the O_PATH layer.
-#
-# ON by default, the same way KernelSU's Samsung builds always pass
-# CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y: this fork builds for Samsung, so the safe path is the
-# one you get unless you ask for the other.  Build the upstream behaviour with
-# `make ... SUSFS_SAMSUNG_NO_PATCH_TEXT=0` (verify.sh does, to diff the two).
-SUSFS_SAMSUNG_NO_PATCH_TEXT ?= 1
-ccflags-y += -DSUSFS_SAMSUNG_NO_PATCH_TEXT=$(SUSFS_SAMSUNG_NO_PATCH_TEXT)
 
 # SELinux private headers are not needed: the LSM layer reaches SELinux through the live
 # security_hook_heads / static_calls_table (see kernel/lsm_hook.c), not through ss/ or flask.h,

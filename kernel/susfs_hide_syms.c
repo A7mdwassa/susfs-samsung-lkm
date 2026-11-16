@@ -22,6 +22,7 @@
 #include "susfs.h"		/* sus_path_add_self_hidden / sus_path_del_path */
 #include "symbol_resolver.h"	/* find_kernel_symbol_exact (kallsyms_op) */
 #include "susfs_kprobe.h"	/* susfs_kp_forget_addr: a probe struct must be usable twice */
+#include "susfs_rkp.h"	/* the branch-patch route the s_show/m_show detour rides */
 #include "ksu_allow_gate.h"	/* the control-node gate is su's own */
 
 /* ---- hide_modules: filter other kernel modules out of /proc/modules ----
@@ -559,8 +560,8 @@ static const struct seq_operations *modules_op_target;
  * fills `type` from its own alphabet, and `name` is NUL-terminated within the field.
  * With this gate the string walk below is bounded either way, and a
  * mismatch is counted and reported instead of silently mis-hiding.
- * A probe is armed only after hide_syms_resolve_show() has proven that the table value is the body
- * of the named function, so this gate is a second, cheap check rather than the only identity test. */
+ * On the fallback path - the probe was registered BY NAME because the table value could not be
+ * validated (see hide_syms_resolve_show()) - this gate is the only identity test there is. */
 static bool hide_syms_iter_plausible(const struct kallsym_iter_local *it)
 {
 	if (!it->type || !strchr("aAbBdDgGijNnRrSsTtUuVvWw", it->type))
@@ -569,6 +570,67 @@ static bool hide_syms_iter_plausible(const struct kallsym_iter_local *it)
 		return false;
 	/* Empty for a core-kernel symbol, a short module name otherwise - never unterminated. */
 	return strnlen(it->module_name, sizeof(it->module_name)) < sizeof(it->module_name);
+}
+
+/* The s_show/m_show detour is a branch patch, not a kprobe: the wrapper replaces the function's
+ * entry, so a hidden call simply returns and a visible one calls the stub the patch published,
+ * which runs the displaced instruction and continues in the original.  susfs_rkp_branch_patch_
+ * callthru() takes pointers to function pointers - ksu_patch_text()'s shape - so the target and
+ * the wrapper each need a writable cell of their own. */
+typedef int (*hide_syms_show_fn)(struct seq_file *, void *);
+static hide_syms_show_fn hide_s_orig;
+static hide_syms_show_fn hide_m_orig;
+static void *hide_s_slot;
+static void *hide_m_slot;
+static void *hide_s_wrap_slot;
+static void *hide_m_wrap_slot;
+
+static bool hide_s_should_hide(struct seq_file *m)
+{
+	struct kallsym_iter_local *iter;
+
+	atomic_inc(&hide_enter_count);
+	if (!m || (kallsyms_op_target && m->op != kallsyms_op_target) || !m->private)
+		return false;
+	iter = (struct kallsym_iter_local *)m->private;
+	if (!hide_syms_iter_plausible(iter) || !iter->name[0])
+		return false;
+	if (name_should_hide(iter->name)) {
+		atomic_inc(&hide_hit_count);
+		return true;
+	}
+	if (iter->module_name[0] && hide_module_name_match(iter->module_name)) {
+		atomic_inc(&n_kallsyms_mod_skipped);
+		return true;
+	}
+	return false;
+}
+
+static bool hide_m_should_hide(struct seq_file *m, void *p)
+{
+	struct module *mod;
+
+	if (!m || (modules_op_target && m->op != modules_op_target) || !p)
+		return false;
+	mod = (struct module *)((char *)p - offsetof(struct module, list));
+	if (!hide_module_name_match(mod->name))
+		return false;
+	atomic_inc(&n_modlines_skipped);
+	return true;
+}
+
+int __nocfi hide_syms_s_show_wrap(struct seq_file *m, void *p)
+{
+	if (hide_s_should_hide(m))
+		return 0;
+	return hide_s_orig ? hide_s_orig(m, p) : 0;
+}
+
+int __nocfi hide_syms_m_show_wrap(struct seq_file *m, void *p)
+{
+	if (hide_m_should_hide(m, p))
+		return 0;
+	return hide_m_orig ? hide_m_orig(m, p) : 0;
 }
 
 /* s_show(m, p): m is arg #1 (x0), read through the same accessor the m_show handler below uses
@@ -580,16 +642,22 @@ static int hide_syms_s_show_pre(struct kprobe *kp, struct pt_regs *regs)
 	struct kallsym_iter_local *iter;
 
 	atomic_inc(&hide_enter_count);
-	/* The probe is armed only when the table was resolved, so kallsyms_op_target is never NULL
-	 * on an armed probe; the check stays as a cheap guard, not as a mode switch. */
+	/* The identity check applies only when the table was resolved: with kallsyms_op_target NULL
+	 * this probe was registered BY NAME (see susfs_hide_syms_init()), and then the gate below is
+	 * the only thing between a wrong s_show and the string walk - the pre-identity behaviour. */
 	if (!m || (kallsyms_op_target && m->op != kallsyms_op_target) || !m->private)
 		return 0;
 	iter = (struct kallsym_iter_local *)m->private;
 	if (!hide_syms_iter_plausible(iter)) {
-		/* The probe is armed only on a validated s_show body, so a caller that is not a
-		 * struct kallsym_iter means the mirror drifted under us. */
-		if (atomic_inc_return(&hide_layout_bad) == 1)
-			pr_err("susfs_hide_syms: kallsyms m->private is not a struct kallsym_iter - the mirror drifted; /proc/kallsyms is NOT being filtered\n");
+		/* A rejected caller proves neither state: on the by-name path it may be a shared s_show
+		 * body (hiding still on) or another s_show (hiding off); with the identity resolved it is
+		 * a real mirror drift.  Only the unload counters can settle it. */
+		if (atomic_inc_return(&hide_layout_bad) == 1) {
+			if (kallsyms_op_target)
+				pr_err("susfs_hide_syms: kallsyms m->private is not a struct kallsym_iter - the mirror drifted; /proc/kallsyms is NOT being filtered\n");
+			else
+				pr_warn("susfs_hide_syms: non-kallsyms caller on the by-name path (m->private is not a struct kallsym_iter) - skipping it; this alone proves neither that hiding is off nor that it is on - check the unload counters\n");
+		}
 		return 0;
 	}
 	if (!iter->name[0])
@@ -600,16 +668,14 @@ static int hide_syms_s_show_pre(struct kprobe *kp, struct pt_regs *regs)
 	 * module symbols carry their own spelling (e.g. __kstrtab_foo) with the module's name in module_name. */
 	if (name_should_hide(iter->name)) {
 		atomic_inc(&hide_hit_count);
-		if (!susfs_kp_skip_call(regs))  /* skip the line */
-			return 0;
 		regs->regs[0] = 0;              /* s_show returns 0 */
+		regs->pc = regs->regs[30];      /* skip the line */
 		return 1;
 	}
 	if (iter->module_name[0] && hide_module_name_match(iter->module_name)) {
 		atomic_inc(&n_kallsyms_mod_skipped);
-		if (!susfs_kp_skip_call(regs))
-			return 0;
 		regs->regs[0] = 0;
+		regs->pc = regs->regs[30];
 		return 1;
 	}
 	return 0;
@@ -623,13 +689,15 @@ static int hide_syms_s_show_pre(struct kprobe *kp, struct pt_regs *regs)
  * used to crash the device on the first read of /proc/kallsyms; the cause was never established,
  * which is why the body is validated rather than assuming every mismatch is a CFI jump-table thunk.
  *
- * Validation failure does NOT fall back to the name: that fallback was measured to filter kallsyms
- * on one device (grep -cE 'susfs_|ksu_' /proc/kallsyms went 257 -> 0), but the name selects another
- * s_show on some kernels, and then the probe sits on an unrelated /proc file and can skip one of its
- * lines - silently, on a file the operator never asked about.  Failing closed costs only the hiding,
- * which the log line and the unload counters report; arming the wrong s_show costs correctness with
- * no signal.  kallsyms_op_target is therefore never NULL on an armed probe, and the m->op check in
- * the handler is always in force. */
+ * Validation failure falls back to registration BY NAME, not to doing nothing: that path was
+ * measured to filter kallsyms on one device (grep -cE 'susfs_|ksu_' /proc/kallsyms went 257 -> 0),
+ * and it is the fallback rather than the primary path only because the name selects another s_show
+ * on some kernels.  On that path kallsyms_op_target stays NULL, which is how the handler knows to
+ * SKIP the m->op check - so the only gate left is hide_syms_iter_plausible(), and that is a
+ * bounded-read heuristic, not an identity proof: it keeps the string walk inside the object, but it
+ * cannot protect the dereference of a wild m, and a probe sitting on another s_show can still skip
+ * one line of an unrelated /proc file.  That is exactly the exposure this probe had before it was
+ * changed at all; the m->op check is what removes it, and it is off precisely on this path. */
 static struct kprobe kp_s_show = {
 	.pre_handler = hide_syms_s_show_pre,
 };
@@ -643,8 +711,9 @@ static int hide_syms_m_show_pre(struct kprobe *kp, struct pt_regs *regs)
 	struct module *mod;
 	void *p = (void *)regs_get_kernel_argument(regs, 1);
 
-	/* Same rule as the s_show handler: the probe is armed only when modules_op was resolved, so
-	 * the identity check is always in force. */
+	/* Same rule as the s_show handler: the identity check is in force only when modules_op was
+	 * resolved; with modules_op_target NULL the probe was armed BY NAME (see init) and only the
+	 * name decides which m_show this is. */
 	if (!m || (modules_op_target && m->op != modules_op_target) || !p)
 		return 0;
 
@@ -654,9 +723,8 @@ static int hide_syms_m_show_pre(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 
 	atomic_inc(&n_modlines_skipped);
-	if (!susfs_kp_skip_call(regs))
-		return 0;
 	regs_set_return_value(regs, 0);		/* no output for this entry */
+	regs->pc = regs->regs[30];
 	return 1;
 }
 
@@ -691,6 +759,7 @@ static int __nocfi noinline hide_syms_resolve_show(struct kprobe *kp,
 	const struct seq_operations *op;
 	unsigned long addr = find_kernel_symbol_exact(table_name);
 	unsigned long show, target, pc;
+	u32 insn;
 
 	*table_out = NULL;
 	if (!addr)
@@ -703,7 +772,6 @@ static int __nocfi noinline hide_syms_resolve_show(struct kprobe *kp,
 
 	target = show;
 	if (!ksu_symbol_is_start(show, symbol_name)) {
-		u32 insn;
 
 		pc = show;
 		if (copy_from_kernel_nofault(&insn, (void *)pc, sizeof(insn)))
@@ -722,19 +790,17 @@ static int __nocfi noinline hide_syms_resolve_show(struct kprobe *kp,
 				table_name, (void *)show, (void *)target);
 	}
 
-	if (target != show) {
-		/* A body behind an entry stub is reached by a direct branch, so it has no landing
-		 * pad of its own and the probe belongs on its first instruction. */
-		kp->addr = (kprobe_opcode_t *)target;
-	} else {
-		/* .show names the function itself, which makes it the word the table's indirect
-		 * call lands on - arming at offset 0 would replace its pad.  susfs_kprobe.h owns
-		 * that rule, including the refusal when the word behind the pad is signed. */
-		int rc = susfs_kp_set_indirect_addr_at(kp, target, symbol_name);
-
-		if (rc)
-			return rc;
+	/* The indirect call that reaches this function is BTI-checked.  A kprobe
+	 * breakpoint placed on the first instruction would overwrite the `bti c`
+	 * landing pad and turn every seq_read() of the file into a BTI fault.
+	 * Keep the landing pad and probe the instruction after it. */
+	if (!copy_from_kernel_nofault(&insn, (void *)target, sizeof(insn)) &&
+	    insn == 0xd503245f) {
+		target += sizeof(insn);
+		SUSFS_LOGI("susfs_hide_syms: %s.show BTI landing pad kept, probing %px\n",
+				table_name, (void *)target);
 	}
+	kp->addr = (kprobe_opcode_t *)target;
 	*table_out = op;
 	SUSFS_LOGI("susfs_hide_syms: %s.show=%px, probe body=%px\n",
 			table_name, (void *)show, (void *)target);
@@ -773,28 +839,42 @@ int susfs_hide_syms_init(void)
 	rc = hide_syms_resolve_show(&kp_s_show, "kallsyms_op", "s_show",
 			&kallsyms_op_target);
 	if (rc) {
-		/* Fail closed, same rule as m_show below: a name-only fallback would arm an
-		 * unvalidated function and cannot tell kallsyms' s_show from another same-named
-		 * callback.  kallsyms_op_target stays NULL and .addr is cleared explicitly, so the
-		 * two fields are never set at once (that pair is what the kernel refuses with
-		 * -EINVAL) and nothing is armed. */
-		susfs_kp_forget_addr(&kp_s_show);
-		kallsyms_op_target = NULL;
-		SUSFS_LOGI("susfs_hide_syms: kallsyms_op.show could not be validated (%d) - NOT arming s_show; /proc/kallsyms keeps listing susfs_/ksu_ symbols\n",
+		/* Identity resolution failed: the table is not there, or its .show is not the body of a
+		 * function named s_show (see hide_syms_resolve_show()).  Register BY NAME instead of
+		 * hiding nothing - the name-based path was measured to work on a device where the table
+		 * check does not.  kallsyms_op_target stays NULL, which is how the handler knows the
+		 * m->op identity check is off and that hide_syms_iter_plausible() is the only gate; and
+		 * .addr is cleared explicitly so the two fields are never set at once (that pair is what
+		 * the kernel refuses with -EINVAL). */
+		SUSFS_LOGI("susfs_hide_syms: kallsyms_op.show could not be validated (%d) - arming s_show BY NAME instead: the m->op check is OFF for this probe, so hide_syms_iter_plausible() is the only gate (if the name selects another s_show, that file can lose a line, and kallsyms hiding stays off)\n",
 				rc);
-	} else {
-		rc = register_kprobe(&kp_s_show);
+		kp_s_show.addr = NULL;
+		kp_s_show.symbol_name = "s_show";
+	}
+	{
+		/* The BY NAME fallback cleared .addr, so the name is the only handle left. */
+		void *target = kp_s_show.addr ? (void *)kp_s_show.addr
+					      : (void *)find_kernel_symbol_exact("s_show");
+
+		if (!target) {
+			pr_warn("susfs_hide_syms: s_show not found, not arming\n");
+			return -ENOENT;
+		}
+		hide_s_slot = target;
+		hide_s_wrap_slot = (void *)hide_syms_s_show_wrap;
+		rc = susfs_rkp_branch_patch_callthru(&hide_s_slot, &hide_s_wrap_slot,
+						     (void **)&hide_s_orig);
 		if (rc) {
-			pr_warn("susfs_hide_syms: cannot arm kallsyms s_show (%d) - /proc/kallsyms keeps listing susfs_/ksu_ symbols\n",
-					rc);
-			susfs_kp_forget_addr(&kp_s_show);
+			pr_warn("susfs_hide_syms: s_show branch patch failed %d\n", rc);
+			hide_s_orig = NULL;
 			return rc;
 		}
 		hide_registered = true;
-		SUSFS_LOGI("susfs_hide_syms: s_show armed at %px (by table identity)\n",
-				(void *)kp_s_show.addr);
+		SUSFS_LOGI("susfs_hide_syms: s_show branch at %px (%s), callthru %px\n",
+				hide_s_slot,
+				kallsyms_op_target ? "by table identity" : "BY NAME",
+				(void *)hide_s_orig);
 	}
-
 	/* Separate probe, separate failure: hiding symbol names and hiding module entries are independent. */
 	rc = hide_syms_resolve_show(&kp_m_show, "modules_op", "m_show",
 			&modules_op_target);
@@ -806,18 +886,19 @@ int susfs_hide_syms_init(void)
 		SUSFS_LOGI("susfs_hide_syms: modules_op.show could not be validated (%d) - NOT arming m_show; /proc/modules keeps listing the hidden modules\n",
 				rc);
 	} else {
-		rc = register_kprobe(&kp_m_show);
+		hide_m_slot = (void *)kp_m_show.addr;
+		hide_m_wrap_slot = (void *)hide_syms_m_show_wrap;
+		rc = susfs_rkp_branch_patch_callthru(&hide_m_slot, &hide_m_wrap_slot,
+						     (void **)&hide_m_orig);
 		if (rc) {
-			susfs_kp_forget_addr(&kp_m_show);
-			pr_warn("susfs_hide_syms: cannot arm modules m_show (%d) - /proc/modules keeps listing the modules in hide_modules\n",
-				rc);
+			pr_warn("susfs_hide_syms: m_show branch patch failed %d\n", rc);
+			hide_m_orig = NULL;
 		} else {
 			m_show_registered = true;
-			SUSFS_LOGI("susfs_hide_syms: m_show armed at %px (by table identity)\n",
-					(void *)kp_m_show.addr);
+			SUSFS_LOGI("susfs_hide_syms: m_show branch at %px, callthru %px\n",
+					hide_m_slot, (void *)hide_m_orig);
 		}
 	}
-
 	/* hide_modules starts with just this module in its list: a built-in SUSFS has no module entry, so leaving ours visible
 	 * would be a trace upstream does not have.  The sysfs rule can only be registered now, because sus_path is up (this
 	 * layer is last in the init table).
@@ -864,13 +945,18 @@ void susfs_hide_syms_exit(void)
 		hide_modules_entry = NULL;
 	}
 	if (m_show_registered) {
-		unregister_kprobe(&kp_m_show);
-		susfs_kp_forget_addr(&kp_m_show);	/* after the call, never before: susfs_kprobe.h */
+		/* Handing the stub back is what marks this as a restore rather than a retarget. */
+		void *orig = (void *)hide_m_orig;
+
+		susfs_rkp_branch_patch(&hide_m_slot, &orig);
+		hide_m_orig = NULL;
 		m_show_registered = false;
 	}
 	if (hide_registered) {
-		unregister_kprobe(&kp_s_show);
-		susfs_kp_forget_addr(&kp_s_show);
+		void *orig = (void *)hide_s_orig;
+
+		susfs_rkp_branch_patch(&hide_s_slot, &orig);
+		hide_s_orig = NULL;
 		hide_registered = false;
 	}
 	modules_op_target = NULL;
