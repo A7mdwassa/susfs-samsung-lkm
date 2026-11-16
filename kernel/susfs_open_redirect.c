@@ -12,10 +12,11 @@
  * filesystem that does not maintain it reports 0, which is no worse than matching the number alone).  The rule table
  * is a fixed array of SUS_OR_MAX slots that ARE reused: deleting or replacing a rule retires its slot, and the slot is
  * cleared and handed out again once a grace period has passed (or_reclaim_slot() - every reader copies what it needs
- * out of an entry under rcu_read_lock, which is what makes that safe).  susfs_open_redirect_rules counts live rules, so
+ * out of an entry under rcu_read_lock, which is what makes that safe).  Two fixed hash indexes (forward target and
+ * reverse redirected) keep the open/inode lookups O(1) average; the slot array itself stays the stable storage.  susfs_open_redirect_rules counts live rules, so
  * the name layer stops paying a lookup once the last rule is gone.
  * uid_scheme: enum UID_SCHEME (susfs_abi.h:67-73), all five values with upstream's predicates (susfs.c:941-964); two of
- * the five need state an LKM cannot read - see or_uid_matches() / or_in_su_domain().
+ * the five need state an LKM cannot read - see the open view / or_in_su_domain().
  * Reverse disguise: upstream registers TWO hash entries per rule (susfs.c:844-863), the second with
  * reversed_lookup_only = true and the two pathnames swapped, and every "where did this file come from" reporter answers
  * from it - vfs_readlink() patch:510-548, do_proc_readlink() (/proc/<pid>/fd/N, exe, cwd, root) patch:1062-1083, fdinfo
@@ -52,6 +53,7 @@
 #include <linux/mm.h>		/* struct vm_area_struct (the maps reverse face) */
 #include <linux/kdev_t.h>	/* MAJOR/MINOR, to render dev:ino the way proc does */
 #include <linux/kernel.h>	/* scnprintf, for the same rendering */
+#include <linux/hash.h>	/* hash_64 for the rule indexes */
 #include <linux/security.h>	/* security_secctx_to_secid */
 #include "susfs_abi.h"
 #include "susfs_log.h"
@@ -60,9 +62,16 @@
 #include "ksu_umount_gate.h"	/* susfs_is_current_proc_umounted_app (issue #34) */
 #include "ksu_allow_gate.h"	/* the control-node gate is su's own */
 #include "susfs_kprobe.h"
+#include "HooKern/hk_inline.h"
 #include "susfs_or_entry.h"	/* susfs_or_entry_armed(): the forward direction lives there now */
+#include "susfs_open_data.h"
 
-#define SUS_OR_MAX 64
+#define SUS_OR_MAX 512
+#define OR_HASH_BITS 10
+#define OR_HASH_BUCKETS (1U << OR_HASH_BITS)
+#define OR_BUCKET_MAX 13
+#define OR_INDEX_COUNT 2
+#define OR_REHASH_MAX 20
 /* The ABI fields are char[256]; matching that width stops a legal long path from being truncated into a rule for a
  * different path. */
 #define OR_PATH_MAX 256
@@ -139,8 +148,19 @@ struct sus_or_entry {
 	bool dead;
 };
 
+struct or_index {
+	u32 seed;
+	int buckets[OR_HASH_BUCKETS];
+	int rev_buckets[OR_HASH_BUCKETS];
+	int next[SUS_OR_MAX];
+	int rnext[SUS_OR_MAX];
+};
+
 static struct sus_or_entry or_entries[SUS_OR_MAX];
-static int nor;		/* highest index ever handed out, plus one: the scan bound */
+static struct or_index or_indexes[OR_INDEX_COUNT];
+static struct or_index *or_active_index;
+static unsigned int or_rehash_count;
+static int nor;		/* highest index ever handed out, plus one: the allocation bound */
 /* Slots that were handed out and have been taken back (or_reclaim_slot()).  A slot returns here once
  * a grace period has passed, which is what turns the UPPER BOUND into "how many rules exist at the
  * same time" instead of "how many times a rule was ever added". */
@@ -206,33 +226,6 @@ static bool or_reverse_visible(void)
 }
 
 /* uid_scheme decision, mirroring upstream's switch in susfs_open_redirect_spoof_do_sys_openat() (susfs.c:941-964). */
-static bool or_uid_matches(int scheme)
-{
-	switch (scheme) {
-	case UID_NON_APP_PROC:			/* susfs.c:942-945 */
-		return current_uid().val % 100000 < 10000;
-	case UID_ROOT_PROC_EXCEPT_SU_PROC:	/* susfs.c:946-949 */
-		return current_uid().val == 0 && !or_in_su_domain();
-	case UID_NON_SU_PROC:			/* susfs.c:950-953 */
-		return !or_in_su_domain();
-	case UID_UMOUNTED_APP_PROC:		/* susfs.c:954-957 */
-		/* Upstream: TIF_PROC_UMOUNTED && uid >= 10000 (susfs_def.h:122-125).  The flag is set
-		 * by the SUSFS-patched KernelSU and this kernel has no such patch, so the same
-		 * question is put to KernelSU by uid instead (ksu_umount_gate.h, issue #34).  What
-		 * that substitution cannot reproduce is the flag's per-THREAD grain: a process of an
-		 * umounted uid that was not forked from zygote answers yes here and no upstream. */
-		return susfs_is_current_proc_umounted_app();
-	case UID_UMOUNTED_PROC:			/* susfs.c:958-961 */
-		/* Upstream: TIF_PROC_UMOUNTED alone, with no uid condition at all - which is how it
-		 * covers init-derived processes.  Same substitution as above, and the uid half is
-		 * deliberately NOT added here: that is the whole difference between this scheme and
-		 * the one above. */
-		return susfs_is_current_proc_umounted();
-	default:				/* susfs.c:962-963 */
-		return false;
-	}
-}
-
 static struct sus_or_entry *or_find_by_path(const char *target)
 {
 	int i;
@@ -246,22 +239,177 @@ static struct sus_or_entry *or_find_by_path(const char *target)
 	return NULL;
 }
 
-static struct sus_or_entry *or_find_by_inode(unsigned long ino, dev_t dev, unsigned int gen)
+static u32 or_hash_key(const struct or_index *idx, unsigned long ino, dev_t dev)
+{
+	return (u32)hash_64((u64)ino ^ ((u64)dev << 32) ^ idx->seed, OR_HASH_BITS);
+}
+
+static void or_index_reset(struct or_index *idx, u32 seed)
 {
 	int i;
 
-	for (i = 0; i < READ_ONCE(nor); i++) {
+	idx->seed = seed;
+	for (i = 0; i < OR_HASH_BUCKETS; i++) {
+		idx->buckets[i] = -1;
+		idx->rev_buckets[i] = -1;
+	}
+	for (i = 0; i < SUS_OR_MAX; i++) {
+		idx->next[i] = -1;
+		idx->rnext[i] = -1;
+	}
+}
+
+/* Rebuild the inactive index from the live slots, then publish it and wait for the readers that
+ * were still using the old one.  Entries are unchanged, so the two indexes can coexist. */
+static void or_rehash_locked(void)
+{
+	struct or_index *old = or_active_index;
+	struct or_index *new;
+	u32 seed;
+	int attempt;
+
+	if (or_rehash_count >= OR_REHASH_MAX)
+		return;
+	or_rehash_count++;
+	if (or_rehash_count == OR_REHASH_MAX)
+		SUSFS_LOGI("open_redirect: rehash limit reached (%u) - keeping the current index until rmmod\n",
+			OR_REHASH_MAX);
+
+	new = (old == &or_indexes[0]) ? &or_indexes[1] : &or_indexes[0];
+	seed = old->seed;
+	for (attempt = 0; attempt < 4; attempt++) {
+		bool too_big = false;
+		int i;
+
+		seed = seed * 1664525u + 1013904223u;
+		or_index_reset(new, seed);
+		for (i = 0; i < nor; i++) {
+			struct sus_or_entry *e = &or_entries[i];
+			u32 h, rh;
+
+			if (READ_ONCE(e->dead))
+				continue;
+			h = or_hash_key(new, e->target_ino, e->target_dev);
+			new->next[i] = new->buckets[h];
+			new->buckets[h] = i;
+			rh = or_hash_key(new, e->redirected_ino, e->redirected_dev);
+			new->rnext[i] = new->rev_buckets[rh];
+			new->rev_buckets[rh] = i;
+		}
+		for (i = 0; i < OR_HASH_BUCKETS; i++) {
+			int chain = 0;
+			int j;
+
+			for (j = new->buckets[i]; j >= 0; j = new->next[j])
+				chain++;
+			if (chain >= OR_BUCKET_MAX) {
+				too_big = true;
+				break;
+			}
+		}
+		if (!too_big) {
+			for (i = 0; i < OR_HASH_BUCKETS; i++) {
+				int chain = 0;
+				int j;
+
+				for (j = new->rev_buckets[i]; j >= 0; j = new->rnext[j])
+					chain++;
+				if (chain >= OR_BUCKET_MAX) {
+					too_big = true;
+					break;
+				}
+			}
+		}
+		if (!too_big)
+			break;
+	}
+
+	rcu_assign_pointer(or_active_index, new);
+	synchronize_rcu();
+}
+
+/* Called with or_lock held. */
+static void or_unlink(struct sus_or_entry *e)
+{
+	struct or_index *idx = or_active_index;
+	u32 h = or_hash_key(idx, e->target_ino, e->target_dev);
+	u32 rh = or_hash_key(idx, e->redirected_ino, e->redirected_dev);
+	int *pp;
+	int i;
+
+	pp = &idx->buckets[h];
+	for (i = READ_ONCE(*pp); i >= 0; i = READ_ONCE(idx->next[i])) {
+		if (&or_entries[i] == e) {
+			WRITE_ONCE(*pp, idx->next[i]);
+			break;
+		}
+		pp = &idx->next[i];
+	}
+
+	pp = &idx->rev_buckets[rh];
+	for (i = READ_ONCE(*pp); i >= 0; i = READ_ONCE(idx->rnext[i])) {
+		if (&or_entries[i] == e) {
+			WRITE_ONCE(*pp, idx->rnext[i]);
+			break;
+		}
+		pp = &idx->rnext[i];
+	}
+}
+
+/* Append, never prepend: the old linear scan returned the oldest matching slot for rules that
+ * share one inode (hard links), and that order is observable through which rule wins. */
+static void or_link(struct sus_or_entry *e)
+{
+	struct or_index *idx = or_active_index;
+	u32 h = or_hash_key(idx, e->target_ino, e->target_dev);
+	u32 rh = or_hash_key(idx, e->redirected_ino, e->redirected_dev);
+	int *pp;
+	int count_f = 0, count_r = 0;
+	int slot = (int)(e - or_entries);
+
+	idx->next[slot] = -1;
+	idx->rnext[slot] = -1;
+	pp = &idx->buckets[h];
+	while (READ_ONCE(*pp) >= 0) {
+		pp = &idx->next[READ_ONCE(*pp)];
+		count_f++;
+	}
+	smp_store_release(pp, slot);
+
+	pp = &idx->rev_buckets[rh];
+	while (READ_ONCE(*pp) >= 0) {
+		pp = &idx->rnext[READ_ONCE(*pp)];
+		count_r++;
+	}
+	smp_store_release(pp, slot);
+
+	if ((count_f + 1 >= OR_BUCKET_MAX || count_r + 1 >= OR_BUCKET_MAX) &&
+	    READ_ONCE(or_rehash_count) < OR_REHASH_MAX)
+		or_rehash_locked();
+}
+
+static struct sus_or_entry *or_find_by_inode(unsigned long ino, dev_t dev, unsigned int gen)
+{
+	struct or_index *idx = rcu_dereference(or_active_index);
+	struct sus_or_entry *e;
+	u32 h = or_hash_key(idx, ino, dev);
+	int best = -1;
+	int i;
+
+	for (i = smp_load_acquire(&idx->buckets[h]); i >= 0; i = smp_load_acquire(&idx->next[i])) {
+		e = &or_entries[i];
 		/* dead is cleared LAST by the writer, so skipping dead entries also skips any entry whose
 		 * fields are still being written. */
-		if (READ_ONCE(or_entries[i].dead))
+		if (READ_ONCE(e->dead))
 			continue;
 		smp_rmb();
-		if (or_entries[i].target_ino == ino &&
-		    or_entries[i].target_dev == dev &&
-		    or_entries[i].target_igen == gen)
-			return &or_entries[i];
+		if (e->target_ino == ino &&
+		    e->target_dev == dev &&
+		    e->target_igen == gen &&
+		    (best < 0 || i < best))
+			best = i;
 	}
-	return NULL;
+	return best < 0 ? NULL : &or_entries[best];
 }
 
 /* The name-layer entry hook asks this one, with the path the caller is about to open: true when a live
@@ -273,42 +421,67 @@ static struct sus_or_entry *or_find_by_inode(unsigned long ino, dev_t dev, unsig
  * counts as "no rule" - the caller then runs the original syscall, which is always correct.
  * The table read is lockless for the same reason the probes' is: `dead` is cleared LAST by the
  * writer, so a non-dead entry has complete fields. */
-bool susfs_open_redirect_match_path(const struct path *path, char *buf, size_t buflen)
+bool susfs_open_redirect_in_su_domain(void)
+{
+	return or_in_su_domain();
+}
+
+int susfs_open_rule_facts_path(const struct path *path,
+			       struct susfs_open_rule_facts *facts)
 {
 	struct inode *inode;
 	struct sus_or_entry *e;
-	bool hit = false;
 
-	if (!READ_ONCE(nor) || !path->dentry)
-		return false;
+	if (!facts)
+		return -EINVAL;
+	memset(facts, 0, sizeof(*facts));
+	if (!READ_ONCE(nor) || !path || !path->dentry)
+		return 0;
 	inode = d_inode(path->dentry);
 	if (!inode)
-		return false;
+		return 0;
 
 	rcu_read_lock();
 	e = or_find_by_inode(inode->i_ino, inode->i_sb->s_dev, inode->i_generation);
-	if (e && or_uid_matches(e->uid_scheme) && e->redirected_pathname[0] &&
-	    strscpy(buf, e->redirected_pathname, buflen) >= 0)
-		hit = true;
+	if (e && e->redirected_pathname[0]) {
+		facts->matched = true;
+		facts->uid_scheme = e->uid_scheme;
+		strscpy(facts->redirected, e->redirected_pathname,
+			sizeof(facts->redirected));
+	}
 	rcu_read_unlock();
-	return hit;
+	return 0;
+}
+
+bool susfs_open_redirect_match_path(const struct path *path, char *buf, size_t buflen)
+{
+	struct susfs_open_rule_facts f;
+
+	susfs_open_rule_facts_path(path, &f);
+	return f.matched && strscpy(buf, f.redirected, buflen) >= 0;
 }
 
 /* Reverse direction: keyed on the redirected (really opened) inode, published like or_find_by_inode(). */
 static struct sus_or_entry *or_find_by_redirected_inode(unsigned long ino, dev_t dev, unsigned int gen)
 {
+	struct or_index *idx = rcu_dereference(or_active_index);
+	struct sus_or_entry *e;
+	u32 h = or_hash_key(idx, ino, dev);
+	int best = -1;
 	int i;
 
-	for (i = 0; i < READ_ONCE(nor); i++) {
-		if (READ_ONCE(or_entries[i].dead))
+	for (i = smp_load_acquire(&idx->rev_buckets[h]); i >= 0; i = smp_load_acquire(&idx->rnext[i])) {
+		e = &or_entries[i];
+		if (READ_ONCE(e->dead))
 			continue;
 		smp_rmb();
-		if (or_entries[i].redirected_ino == ino &&
-		    or_entries[i].redirected_dev == dev &&
-		    or_entries[i].redirected_igen == gen)
-			return &or_entries[i];
+		if (e->redirected_ino == ino &&
+		    e->redirected_dev == dev &&
+		    e->redirected_igen == gen &&
+		    (best < 0 || i < best))
+			best = i;
 	}
-	return NULL;
+	return best < 0 ? NULL : &or_entries[best];
 }
 
 /* Reverse direction for the one caller that has only numbers: /proc/<pid>/fdinfo/N prints "mnt_id:\t<i>" and "ino:\t<j>"
@@ -652,7 +825,6 @@ static int or_maps_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 }
 
 static struct kretprobe kr_or_maps = {
-	.kp.symbol_name = "show_map_vma",	/* fs/proc/task_mmu.c */
 	.entry_handler = or_maps_entry,
 	.handler = or_maps_ret,
 	.data_size = sizeof(struct or_maps_args),
@@ -672,12 +844,30 @@ static bool or_maps_registered;
 static atomic_t or_rev_fdinfo_hits = ATOMIC_INIT(0);
 static atomic_t or_rev_fdinfo_rewrites = ATOMIC_INIT(0);
 
-static int or_fdinfo_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct seq_file **slot = (struct seq_file **)ri->data;
+#define OR_FDINFO_MAX 8
 
-	*slot = (struct seq_file *)regs->regs[0];
-	return 0;
+typedef int (*or_seqshow_fn)(struct seq_file *m, void *v);
+
+static or_seqshow_fn or_fdinfo_call[OR_FDINFO_MAX];
+static struct hk_inline or_fdinfo_site[OR_FDINFO_MAX];
+/* the address each site was installed on, as kallsyms gave it: m->op->show
+ * holds that same pointer, not the body the branch chain walk lands on */
+static unsigned long or_fdinfo_addr[OR_FDINFO_MAX];
+static int n_or_fdinfo_probes;
+
+/* The wrapper is shared by every seq_show the enumeration armed, so it has to know which
+ * original to run.  seq_read() never calls ->show without an op and single_open() stores the
+ * callback verbatim, so m->op->show is exactly the address the branch replaced. */
+static or_seqshow_fn or_fdinfo_original(struct seq_file *m)
+{
+	int i;
+
+	if (!m || !m->op)
+		return NULL;
+	for (i = 0; i < n_or_fdinfo_probes; i++)
+		if (or_fdinfo_addr[i] && or_fdinfo_addr[i] == (unsigned long)m->op->show)
+			return or_fdinfo_call[i];
+	return NULL;
 }
 
 /* Find `label` in the already formatted buffer and parse the decimal that follows it; false when
@@ -743,27 +933,32 @@ static bool or_fdinfo_write_dec(struct seq_file *m, size_t pos, size_t len,
 	return true;
 }
 
-static int or_fdinfo_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+int __nocfi or_fdinfo_wrap(struct seq_file *m, void *v)
 {
-	struct seq_file *m = *(struct seq_file **)ri->data;
+	or_seqshow_fn orig;
 	size_t pos, len;
 	unsigned long old = 0, new_ino = 0, new_mnt = 0;
 	int rewrites = 0;
+	int ret;
 
-	if (!m || (long)regs_return_value(regs) != 0)
-		return 0;
-	if (!m->buf || !m->count)
-		return 0;
+	orig = or_fdinfo_original(m);
+	if (!orig) {
+		pr_warn_once("open_redirect: fdinfo wrapper could not find the show it replaced\n");
+		return -ENOSYS;
+	}
+	ret = orig(m, v);
+	if (ret || !m || !m->buf || !m->count)
+		return ret;
 	/* Only fdinfo's own file is rewritten, and above 5.15 this probe sits on ALL FOUR functions
-	 * named seq_show (see kr_or_fdinfo[]): the file being read is m->file, and
+	 * named seq_show (see the site table): the file being read is m->file, and
 	 * /proc/<pid>/fdinfo/<fd> (and .../task/<tid>/fdinfo/<fd>) has a dentry whose parent is named
 	 * "fdinfo".  The "ino:\t" / "mnt_id:\t" label tests below already make the scan a no-op for
 	 * another file; this keeps it off other files' buffers in the first place. */
 	if (!m->file || !m->file->f_path.dentry || !m->file->f_path.dentry->d_parent ||
 	    strcmp(m->file->f_path.dentry->d_parent->d_name.name, "fdinfo") != 0)
-		return 0;
+		return ret;
 	if (!or_reverse_visible())
-		return 0;
+		return ret;
 
 	atomic_inc(&or_rev_fdinfo_hits);
 
@@ -783,7 +978,7 @@ static int or_fdinfo_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 	if (rewrites)
 		atomic_inc(&or_rev_fdinfo_rewrites);
-	return 0;
+	return ret;
 }
 
 /* fs/proc/fd.c's fdinfo callback is reached through single_open(file, seq_show, inode): no table
@@ -795,11 +990,6 @@ static int or_fdinfo_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
  * the real one - a one-file oracle), and the registration here was the same shape.  So enumerate
  * every match and hook all of them; the return handler decides by the file it sees, which makes an
  * unrelated seq_show cost one comparison and change nothing. */
-#define OR_FDINFO_MAX 8
-
-static struct kretprobe kr_or_fdinfo[OR_FDINFO_MAX];
-static int n_or_fdinfo_probes;
-
 static bool or_registered;
 static bool or_dpath_registered;
 static bool or_statfs_registered;
@@ -862,45 +1052,61 @@ static void or_register_reverse(void)
 		}
 	}
 	if (!or_maps_registered) {
-		rc = register_kretprobe(&kr_or_maps);
-		if (rc) {
-			susfs_krp_forget_addr(&kr_or_maps);
-			pr_warn("open_redirect: register_kretprobe(show_map_vma) failed %d - the maps dev:ino stays the redirected file's\n",
-				rc);
+		/*
+		 * show_map_vma is reached only by direct bl - three of them, from
+		 * show_map and show_smap - and nothing ever takes its address, so its
+		 * entry needs no landing pad and a breakpoint at +0 is safe even on a
+		 * kernel built with BTI.  That is why this one is not routed through
+		 * susfs_kr_set_indirect_addr_at(): that helper refuses +0 on a BTI
+		 * kernel, which would cost us the maps disguise for nothing.
+		 *
+		 * The one thing that would invalidate the reasoning is the compiler
+		 * putting a bare landing pad here: that only happens when something
+		 * does take the address, and then +0 must be left alone.
+		 */
+		unsigned long addr = find_kernel_symbol_exact("show_map_vma");
+		u32 insn = 0;
+
+		if (!addr) {
+			pr_warn("open_redirect: show_map_vma not resolved - the maps dev:ino stays the redirected file's\n");
+		} else if (!copy_from_kernel_nofault(&insn, (void *)addr, sizeof(insn)) &&
+			   (insn == SUSFS_ARM64_BTI || insn == SUSFS_ARM64_BTI_J ||
+			    insn == SUSFS_ARM64_BTI_JC)) {
+			pr_warn("open_redirect: show_map_vma starts with a bare landing pad - something takes its address, so +0 would break that caller\n");
 		} else {
-			or_maps_registered = true;
-			SUSFS_LOGI("susfs_open_redirect: reverse hook installed (show_map_vma)\n");
+			kr_or_maps.kp.addr = (kprobe_opcode_t *)addr;
+			rc = register_kretprobe(&kr_or_maps);
+			if (rc) {
+				susfs_krp_forget_addr(&kr_or_maps);
+				pr_warn("open_redirect: register_kretprobe(show_map_vma) failed %d - the maps dev:ino stays the redirected file's\n",
+					rc);
+			} else {
+				or_maps_registered = true;
+				SUSFS_LOGI("susfs_open_redirect: reverse hook installed (show_map_vma at %px, direct calls only)\n",
+					   (void *)addr);
+			}
 		}
 	}
 	if (!n_or_fdinfo_probes) {
 		unsigned long addrs[OR_FDINFO_MAX];
 		int i, n;
 
-		/* Every symbol with this name - see kr_or_fdinfo[] for why one is not enough. */
+		/* Every symbol with this name - see the site table for why one is not enough. */
 		n = ksu_find_symbol_all("seq_show", addrs, OR_FDINFO_MAX);
 		if (n <= 0)
 			pr_warn("open_redirect: seq_show not resolved - fdinfo names the redirected inode\n");
 		for (i = 0; i < n; i++) {
-			struct kretprobe *kr = &kr_or_fdinfo[i];
-
-			rc = susfs_kr_set_indirect_addr_at(kr, addrs[i], "seq_show");
+			rc = hk_inline_hook_at(&or_fdinfo_site[n_or_fdinfo_probes], addrs[i],
+					       "seq_show", "or_fdinfo_wrap");
 			if (rc) {
-				pr_warn("open_redirect: seq_show @%px is not probeable %d - "
+				pr_warn("open_redirect: seq_show @%px could not take a branch %d - "
 					"fdinfo names the redirected inode\n",
 					(void *)addrs[i], rc);
 				continue;
 			}
-			kr->entry_handler = or_fdinfo_entry;
-			kr->handler = or_fdinfo_ret;
-			kr->data_size = sizeof(struct seq_file *);
-			kr->maxactive = 16;
-			rc = register_kretprobe(kr);
-			if (rc) {
-				pr_warn("open_redirect: register_kretprobe(seq_show @%px) failed %d\n",
-					(void *)addrs[i], rc);
-				susfs_krp_forget_addr(kr);
-				continue;
-			}
+			or_fdinfo_call[n_or_fdinfo_probes] =
+				(or_seqshow_fn)or_fdinfo_site[n_or_fdinfo_probes].orig;
+			or_fdinfo_addr[n_or_fdinfo_probes] = addrs[i];
 			n_or_fdinfo_probes++;
 		}
 		if (n_or_fdinfo_probes)
@@ -920,11 +1126,10 @@ static void or_unregister(void)
 	{
 		int i;
 
-		for (i = 0; i < OR_FDINFO_MAX; i++) {
-			if (!kr_or_fdinfo[i].kp.addr)
-				continue;
-			unregister_kretprobe(&kr_or_fdinfo[i]);
-			susfs_krp_forget_addr(&kr_or_fdinfo[i]);
+		for (i = 0; i < n_or_fdinfo_probes; i++) {
+			hk_inline_unhook(&or_fdinfo_site[i]);
+			or_fdinfo_call[i] = NULL;
+			or_fdinfo_addr[i] = 0;
 		}
 		n_or_fdinfo_probes = 0;
 	}
@@ -976,6 +1181,10 @@ int susfs_open_redirect_init(void)
 	 * the same state, or_add() can publish a slot by simply growing the bound, and no reader has to
 	 * order its load of `nor` against its load of `dead` (arm64 may reorder those two loads, so a
 	 * barrier in the writer would not have been enough - see the note in or_add()). */
+	or_index_reset(&or_indexes[0], (u32)(unsigned long)&or_entries);
+	or_index_reset(&or_indexes[1], (u32)(unsigned long)&or_entries + 1);
+	or_active_index = &or_indexes[0];
+	or_rehash_count = 0;
 	for (i = 0; i < SUS_OR_MAX; i++)
 		WRITE_ONCE(or_entries[i].dead, true);
 
@@ -1040,6 +1249,10 @@ void susfs_open_redirect_exit(void)
 	 * entry's cached struct path. */
 	for (i = 0; i < READ_ONCE(nor); i++)
 		or_entries[i].dead = true;
+	for (i = 0; i < OR_HASH_BUCKETS; i++) {
+		or_active_index->buckets[i] = -1;
+		or_active_index->rev_buckets[i] = -1;
+	}
 	nor = 0;
 	or_free_n = 0;		/* nothing is left to hand out: every slot is dead again */
 	WRITE_ONCE(susfs_open_redirect_rules, 0);	/* the count the name layer reads; hook is already gone */
@@ -1255,8 +1468,9 @@ static int or_add(const char *target, const char *redirected, int scheme)
 	e->redirected_igen = ri->i_generation;
 	e->spoofed_kstatfs = spoofed_kstatfs;
 	e->uid_scheme = scheme;
-	smp_wmb();
-	WRITE_ONCE(e->dead, false);	/* publish last: readers key off this */
+
+	WRITE_ONCE(e->dead, false);	/* fields are complete before the index publishes it */
+	or_link(e);
 
 	/* Both parsed paths are dropped right here: the entry keeps the numbers and the snapshot, and
 	 * the names as strings, so the rule holds nothing that a filesystem teardown would wait for. */
@@ -1309,6 +1523,7 @@ static void or_release_slot(struct sus_or_entry *e)
  * pointer into the table across a sleep. */
 static void or_reclaim_slot(struct sus_or_entry *e)
 {
+	or_unlink(e);
 	WRITE_ONCE(e->dead, true);
 	smp_wmb();
 	synchronize_rcu();
@@ -1322,28 +1537,33 @@ static void or_reclaim_slot(struct sus_or_entry *e)
  * waits once, not once per rule, and never hands a callee the inside of a table it is clearing. */
 static void or_clear_all(void)
 {
-	unsigned long marked = 0;
+	bool marked[SUS_OR_MAX] = { false };
+	bool any = false;
 	int i;
-
-	BUILD_BUG_ON(SUS_OR_MAX > BITS_PER_LONG);
 
 	for (i = 0; i < nor; i++) {
 		if (READ_ONCE(or_entries[i].dead))
 			continue;
 		WRITE_ONCE(or_entries[i].dead, true);
-		marked |= 1UL << i;
+		marked[i] = true;
+		any = true;
 	}
 
 	/* The live count drops before the wait, not after: the name-layer hook reads it on every open, and
 	 * every rule is already dead at this point - a lookup during the grace period would only resolve a
-	 * name to find nothing. */
+	 * name to find nothing.  The buckets are emptied here too; a reader that already took a head keeps
+	 * walking the stable entries until the grace period below. */
 	WRITE_ONCE(susfs_open_redirect_rules, 0);
+	for (i = 0; i < OR_HASH_BUCKETS; i++) {
+		WRITE_ONCE(or_active_index->buckets[i], -1);
+		WRITE_ONCE(or_active_index->rev_buckets[i], -1);
+	}
 
-	if (marked) {
+	if (any) {
 		smp_wmb();
 		synchronize_rcu();
 		for (i = 0; i < nor; i++) {
-			if (marked & (1UL << i))
+			if (marked[i])
 				or_release_slot(&or_entries[i]);
 		}
 	}

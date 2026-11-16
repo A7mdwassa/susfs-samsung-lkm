@@ -54,6 +54,7 @@
 
 #include "symbol_resolver.h"
 #include "susfs_arm64.h"
+#include "susfs_rkp.h"	/* the branch patch: the carrier for what a kprobe cannot take */
 #include "susfs_log.h"	/* the ring: SUSFS_LOGI/LOGW/LOGE store */
 
 /* Call AFTER unregister_kprobe()/unregister_kretprobe() returns, never before: unregister_kprobes()

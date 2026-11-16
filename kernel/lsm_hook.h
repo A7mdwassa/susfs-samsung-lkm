@@ -26,11 +26,27 @@ struct ksu_lsm_hook;
 typedef int (*susfs_lsm_kprobe_fn)(struct ksu_lsm_hook *hook, struct pt_regs *regs);
 #endif
 
+/* Field offsets inside struct security_hook_list, measured on the running kernel.
+ *
+ * Both that struct and security_hook_heads are __randomize_layout on retail Samsung kernels, so
+ * offsetof() from our headers is wrong: on a 5.15 build the hook word sits at 0 rather than 24,
+ * and inode_permission's head at 0x1c0 rather than the value the header computes.  lsm_hook.c
+ * fills this in from a live entry before anything is written; a hook whose layout was never
+ * measured refuses to build or patch a node rather than write at the wrong offset. */
+struct ksu_lsm_layout {
+    size_t hook;		/* the union member holding the function pointer */
+    size_t list;		/* the hlist_node that links the entry into a head */
+    size_t head_field;		/* the hlist_head this entry belongs to */
+    size_t lsm;			/* the owning LSM's name */
+};
+
 struct ksu_lsm_hook {
     const char *head_name;
     const char *target_name;
     size_t head_offset;
     size_t hook_offset;
+    struct ksu_lsm_layout layout;
+    bool layout_ok;
     void *replacement;
     void *original;
     struct security_hook_list *entry;
