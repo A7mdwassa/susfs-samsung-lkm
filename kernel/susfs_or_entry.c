@@ -25,10 +25,10 @@
  * Skipping the original syscall means whatever do_sys_openat2() would have done around the open has
  * to be done here as well.  Two things are: the arm64 O_LARGEFILE bit the syscall adds on the entries
  * that set it (otherwise every redirected fd differs from every other fd in one bit that
- * fcntl(F_GETFL) and the fdinfo `flags:` line both read), and the IN_OPEN notification where the
- * kernel happens to have an out-of-line fsnotify_open() - it is a static inline on every tree, and
- * the log says so where it is missing.  What is deliberately NOT reproduced, and is therefore handed
- * back to the kernel instead:
+ * fcntl(F_GETFL) and the fdinfo `flags:` line both read), and the IN_OPEN notification.  The
+ * kernel's fsnotify_open() is a static inline on every tree we support, so there is no symbol to
+ * call; it is reproduced below from the two symbols it bottoms out in.  What is deliberately NOT
+ * reproduced, and is therefore handed back to the kernel instead:
  *   - the flags openat2 would refuse (it validates its structure field by field, where the older
  *     entries clean invalid values up and carry on), along with its `resolve`/`usize` (EINVAL/E2BIG,
  *     and RESOLVE_* is applied during the walk) - finishing such an open would answer success where
@@ -58,6 +58,8 @@
 #include <linux/err.h>
 #include <linux/atomic.h>
 #include <linux/limits.h>
+#include <linux/stat.h>		/* S_ISDIR */
+#include <linux/fsnotify_backend.h>	/* FS_OPEN, FS_ISDIR, FSNOTIFY_EVENT_PATH */
 #include "susfs.h"
 #include "susfs_log.h"
 #include "symbol_resolver.h"
@@ -145,7 +147,10 @@ static struct file *(*or_filp_open_fn)(const char *name, int flags, umode_t mode
 static int (*or_get_unused_fd_flags_fn)(unsigned flags);
 static void (*or_fd_install_fn)(unsigned int fd, struct file *file);
 static void (*or_put_unused_fd_fn)(unsigned int fd);
-static void (*or_fsnotify_open_fn)(struct file *file);
+static int (*or_fsnotify_parent_fn)(struct dentry *dentry, __u32 mask, const void *data,
+				    int data_type);
+static int (*or_fsnotify_fn)(__u32 mask, const void *data, int data_type, struct inode *dir,
+			     const struct qstr *file_name, struct inode *inode, u32 cookie);
 static int (*or_check_zeroed_user_fn)(const void __user *from, unsigned long count);
 
 static bool or_entry_ready;
@@ -159,14 +164,76 @@ module_param_named(or_entry, or_entry_param, bool, 0600);
 
 susfs_or_entry_fn_t susfs_or_entry_hook;
 
-/* Indirect call into the kernel for the one notification the skipped syscall would have sent, so it
- * sits in a __nocfi noinline function like every other one in this module (tools/cfi_sites.py fails
- * the build on an instrumented call site).  A kernel without the symbol only loses the notification,
- * which is why this one may be NULL. */
+/* The one notification the skipped syscall would have sent.
+ *
+ * fsnotify_open() is a static inline in include/linux/fsnotify.h on every tree we support, so there
+ * is no symbol to call - find_kernel_symbol_exact("fsnotify_open") never matches, which is why this
+ * used to be a no-op and a redirected open was the only open on the system with no IN_OPEN.  It
+ * bottoms out in two real symbols, __fsnotify_parent() and fsnotify(), so the inline chain
+ * (fsnotify_open -> fsnotify_file -> fsnotify_parent) is reproduced here instead.  Keep it in step
+ * with that header: the mask arithmetic and the directory/root branches are the whole of it.
+ *
+ * The calls go through pointers, so this sits in a __nocfi noinline function like every other
+ * indirect call in this module. */
+/* fsnotify_parent(), the inline half: decide whether the parent chain is involved at all, and fall
+ * back to a child-only event when it is not.  Kept separate from or_fsnotify_open() because
+ * fsnotify_file() runs it once per layer - the lower one on overlayfs, then the file's own. */
+static __nocfi noinline void or_notify_parent(struct dentry *dentry, __u32 mask, const void *data,
+					      int data_type)
+{
+	struct inode *inode = d_inode(dentry);
+
+	if (!inode)
+		return;
+
+	/* nothing is watching this superblock */
+	if (atomic_long_read(&inode->i_sb->s_fsnotify_connectors) == 0)
+		return;
+
+	if (S_ISDIR(inode->i_mode)) {
+		mask |= FS_ISDIR;
+		/* sb and mount marks are not interested in the name of a directory */
+		if (!(dentry->d_flags & DCACHE_FSNOTIFY_PARENT_WATCHED))
+			goto notify_child;
+	}
+
+	/* a disconnected dentry cannot notify its parent */
+	if (IS_ROOT(dentry))
+		goto notify_child;
+
+	or_fsnotify_parent_fn(dentry, mask, data, data_type);
+	return;
+
+notify_child:
+	or_fsnotify_fn(mask, data, data_type, NULL, NULL, inode, 0);
+}
+
 static __nocfi noinline void or_fsnotify_open(struct file *file)
 {
-	if (or_fsnotify_open_fn)
-		or_fsnotify_open_fn(file);
+	struct path *path = &file->f_path;
+	__u32 mask = FS_OPEN;
+
+	if (!or_fsnotify_parent_fn || !or_fsnotify_fn)
+		return;
+
+	if (file->f_flags & __FMODE_EXEC)
+		mask |= FS_OPEN_EXEC;
+
+	/* fsnotify_file(): fds fanotify made itself, and O_PATH handles, send nothing. */
+	if (file->f_mode & (FMODE_NONOTIFY | FMODE_PATH))
+		return;
+
+	/* fsnotify_file(): an overlayfs open notifies the lower layer first, and the lower layer
+	 * has its own superblock to consult. */
+	if (path->dentry->d_op && path->dentry->d_op->d_canonical_path) {
+		struct path lower = {};
+
+		path->dentry->d_op->d_canonical_path(path, &lower);
+		if (lower.dentry != (struct dentry *)-ENOSYS && !IS_ERR(lower.dentry))
+			or_notify_parent(lower.dentry, mask, &lower, FSNOTIFY_EVENT_PATH);
+	}
+
+	or_notify_parent(path->dentry, mask, path, FSNOTIFY_EVENT_PATH);
 }
 
 /* Same shape for copy_struct_from_user()'s zero check: it is the helper openat2 uses to accept a
@@ -505,10 +572,15 @@ int susfs_or_entry_init(void)
 	/* Required rather than optional: the descriptor is now taken before the file is opened, and
 	 * without the undo a failed open would leak the descriptor.  Taking the descriptor first is what
 	 * keeps an EMFILE/ENFILE open from having created or truncated the rule's target. */
-	/* Optional: only the inotify/fanotify notification depends on it. */
-	or_fsnotify_open_fn = (void *)find_kernel_symbol_exact("fsnotify_open");
-	if (!or_fsnotify_open_fn)
-		SUSFS_LOGI("or_entry: fsnotify_open not found - a redirected open will not produce IN_OPEN\n");
+	/* Optional: only the IN_OPEN replay depends on them.  Both are real symbols; fsnotify_open()
+	 * itself is not, which is why the replay is open-coded above. */
+	or_fsnotify_parent_fn = (void *)find_kernel_symbol_exact("__fsnotify_parent");
+	or_fsnotify_fn = (void *)find_kernel_symbol_exact("fsnotify");
+	if (!or_fsnotify_parent_fn || !or_fsnotify_fn) {
+		or_fsnotify_parent_fn = NULL;
+		or_fsnotify_fn = NULL;
+		SUSFS_LOGI("or_entry: __fsnotify_parent/fsnotify not found - a redirected open will not produce IN_OPEN\n");
+	}
 	/* Optional too, and only for openat2 calls whose structure is larger than this kernel's: without
 	 * it those go back to the kernel (and are then not redirected). */
 	or_check_zeroed_user_fn = (void *)find_kernel_symbol_exact("check_zeroed_user");
