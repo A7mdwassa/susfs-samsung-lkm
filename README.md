@@ -1,74 +1,54 @@
-[English](README.en.md) 
+[English](README.en.md)
 
-[x64设备兼容](https://github.com/ymuuuu/susfs4ksu-lkm-x64)
+# susfs-lkm-loader L-L
 
-<p align="center">
-  <img src="assets/title.svg" alt="susfs4ksu-lkm — SUSFS 的可加载内核模块版" width="760">
-</p>
+SUSFS 的可加载内核模块（LKM）移植，面向三星 RKP/KDP/DEFEX 设备：不重编译内核即可获得 susfs 隐藏，
+配合 late-load 的 KernelSU 使用。
 
-[![QQ 群 1125256073](https://img.shields.io/badge/QQ-1125256073-12B7F5?logo=qq&logoColor=white)](https://qm.qq.com/q/yMYVB9m0VO)
-![Android 12+](https://img.shields.io/badge/Android-12%2B-3DDC84?logo=android&logoColor=white)
-![arm64-v8a](https://img.shields.io/badge/arm64--v8a-6E7681?logo=arm&logoColor=white)
-![GKI 5.10 ~ 6.18](https://img.shields.io/badge/GKI-5.10%20~%206.18-1F6FEB?logo=linux&logoColor=white)
-[![KernelSU](https://img.shields.io/badge/KernelSU-LKM-12B7F5)](https://github.com/tiann/KernelSU)
-![GPL-2.0-Only](https://img.shields.io/badge/License-GPL--2.0-3DA639?logo=gnu&logoColor=white)
+基于 [inforcqb/susfs4ksu-lkm](https://github.com/inforcqb/susfs4ksu-lkm) ，
+功能源头 [susfs4ksu](https://gitlab.com/simonpunk/susfs4ksu)。
 
-> 🚀 SUSFS 的**可加载内核模块（LKM）移植版**：让 susfs 可以在**不用重编译内核**的情况下运行。
+## 使用
 
-## 📥 加载
+Release 提供：
 
-`.ko` 要选与设备内核对应的那一份，例如 5.15 设备用 `susfs_guard_lkm-android13-5.15.ko`。
+- `susfs_samsung_lkm-<kmi>.ko` —— 按内核 KMI 三选一（android13-5.15 / android14-6.1 / android15-6.6）
+- `susfs-lkm-module-<tag>-arm64.zip` —— KernelSU 模块包：管理器刷入后**软重启**，`late-load.sh`
+  按 `/proc/sys/kernel/osrelease` 自动选 ko 加载（`expose_proc=1`，只加载、不设 susfs 规则；
+  系统已有 susfs 则跳过）。硬重启后两个模块都不在，需重跑 late-load 流程。
 
-**📱 KernelSU 设备**：
+手动加载 / 卸载：
 
 ```sh
-ksud insmod /data/adb/loader/susfs_guard_lkm.ko
+insmod susfs_samsung_lkm.ko   # 非 KernelSU 设备用 release 自带的 bin/susfs_insmod
+rmmod susfs_samsung_lkm
 ```
 
-**🧰 非 KernelSU 设备**：用 release 附带的加载器 `susfs_insmod`：
+`/proc/susfs_*` 控制节点见 [PROC_INTERFACES.md](PROC_INTERFACES.md)。
 
-```sh
-susfs_insmod /data/adb/loader/susfs_guard_lkm.ko
-```
+## 仓库结构
 
-🧹 卸载：
+| 目录 | 内容 |
+|---|---|
+| `kernel/` | 模块源码。`susfs_*.c` 是各功能层；`susfs_rkp.c`、`susfs_arm64.h` 是分支补丁与 AArch64 指令判定；`kallrecon/lib/` 是符号解析（vendored，只编 `lib/`） |
+| `tools/` | 构建期工具。`build-loader.sh` 编 `bin/susfs_insmod`；`pack_module.py` 打模块 zip；`susfs_insmod.c`、`susfs_probe.c` 是 loader 与状态探针的源码 |
+| `module/` | KernelSU 模块骨架。`module.prop`、`customize.sh`、`post-mount.sh`、`late-load.sh`、`lib.sh`、`uninstall.sh`、`emulated-soft-reboot.sh`、`trampoline/` |
+| `bin/` | 预编译的 aarch64 静态程序。`susfs_insmod` 改重定位后加载 ko；`susfs_probe` 读 `/proc/susfs_status` |
 
-```sh
-rmmod susfs_guard_lkm
-```
+编译：`./build.sh`，在 DDK 容器里按三个 KMI 各编一次。
 
-## 🧩 作为 KernelSU 模块刷入
+## 模块状态
 
-想免去手动选 `.ko`，每个 release 还附带打包好的模块 `susfs_guard_lkm-module-<tag>-arm64.zip`：在 KernelSU 管理器里刷入、重启即可。模块会按设备内核（`/proc/sys/kernel/osrelease`）自动选择并加载对应的 `.ko`（带 `expose_proc=1`），只负责加载、不设任何 susfs 规则；若系统已存在 susfs 则跳过。仅 arm64、仅 KernelSU 系管理器。`expose_proc=1` 会建立 `/proc/susfs_*` 控制节点，sus 规则通过这些节点下发。要移除：在管理器里停用或删除本模块（重启后生效），或 `rmmod susfs_guard_lkm` 当场卸载。
+管理器模块列表里 `module.prop` 的描述显示当前状态（判定逻辑在 `module/lib.sh` 的 `status_refresh()`）：
 
-💡 若想手动指定，修改模块下的 `kmi_override` 为指定的 KMI 即可。
+| 状态 | 含义 |
+|---|---|
+| `Worldline Shifting...` | 已停用/待删除；或已安装但从未激活过 |
+| `< 0%` | 试过加载但没成功；或 ko 在内核里但一层都没 armed |
+| `1.0485%` | 部分生效；或状态读不出来 |
+| `1.048596%` | 全部生效，走 B 分支路线 |
+| `1.130205%` | 全部生效，走表项改写路线 |
 
-默认在模块的 `post-fs-data` 阶段加载。若需提前到公共 `post-fs-data.d` 阶段，以 root 执行：
+## License
 
-```sh
-touch /data/adb/modules/susfs_guard_lkm/early_load
-```
-
-重启后生效。删除该文件并重启可恢复默认加载；升级会保留此设置。两个阶段共用加载器，已有 SUSFS 时跳过，并遵守安全模式和模块停用/删除标记。卸载只移除本模块拥有的公共脚本，不会当场卸载正在运行的 LKM。
-
-当 SUSFS 规则或原始 kstat 快照必须在模块 post-fs-data 脚本和挂载之前配置时，请启用提前加载。这样可以及时提供 SUSFS 接口，让这些操作在所需的启动阶段执行。如果管理器在公共脚本之前应用 SUSFS 设置，仍需更早的加载阶段。模块只负责加载 LKM，设置由管理器应用。
-
-## 📚 接口文档
-
-全部 `/proc` 控制节点，见 **[PROC_INTERFACES.md](PROC_INTERFACES.md)**。
-
-## ⚖️ License
-
-GPL-2.0，见 [LICENSE](LICENSE)
-
-移植来源：[susfs4ksu](https://gitlab.com/simonpunk/susfs4ksu)（功能逻辑与 hook 点）
-
-[SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra)（`patch_memory` / `lsm_hook` / `symbol_resolver`）
-
-[KallRecon](https://github.com/Dere3046/KallRecon)  
-
-[HooKern](https://github.com/Dere3046/HooKern)
-
-## ⚠️ 免责声明
-
-仅用于技术研究与学习。在自担风险的前提下使用。
+GPL-3.0。仅用于技术研究与学习，风险自担。
