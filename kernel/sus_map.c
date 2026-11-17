@@ -801,6 +801,39 @@ static struct kprobe *const map_probes[] = {
 static bool map_registered;
 static bool map_probe_armed[N_MAP_PROBES];
 
+/* Not every entry in map_probes[] is a probe we intend to register: the two
+ * seq_operations.show entries are replaced as table slots (a kprobe there would
+ * overwrite the BTI landing pad), and the walk probes are pointless while no walk
+ * ops were resolved.  Counting them in the denominator made a fully armed layer
+ * read "5/7", which looks like two failures. */
+static bool sus_map_probe_eligible(int i)
+{
+    if (map_probes[i] == &kp_map_smap || map_probes[i] == &kp_map_outer)
+        return false;
+    if ((map_probes[i] == &kp_map_walk || map_probes[i] == &kp_map_walk_vma) &&
+        !sus_map_walk_ops_any())
+        return false;
+    return true;
+}
+
+/* Both the log line and /proc/susfs_map report "armed/eligible", and they have to agree: the
+ * registration loop cannot count the probes it skipped as already armed, and the sysfs reader
+ * cannot guess which ones were skipped for a reason.  One pass, one answer. */
+static void sus_map_probe_counts(int *armed, int *eligible)
+{
+    int i;
+
+    *armed = 0;
+    *eligible = 0;
+    for (i = 0; i < (int)N_MAP_PROBES; i++) {
+        if (!sus_map_probe_eligible(i))
+            continue;
+        (*eligible)++;
+        if (READ_ONCE(map_probe_armed[i]))
+            (*armed)++;
+    }
+}
+
 /* maps is covered by the show_map_vma probe (0) or, when that symbol is missing or
  * inlined, by the proc_pid_maps_op.show wrapper.  show_smap is not probed at all: on a BTI
  * kernel its entry cannot be replaced by a kprobe, so the smaps half is the
@@ -822,17 +855,16 @@ static bool sus_map_smaps_armed(void)
  * an inlined call site, not a rule that failed to match. */
 static int sus_map_stat_show(char *buf, const struct kernel_param *kp)
 {
-    int i, armed = 0;
+    int armed, eligible;
 
-    for (i = 0; i < (int)N_MAP_PROBES; i++)
-        armed += map_probe_armed[i] ? 1 : 0;
+    sus_map_probe_counts(&armed, &eligible);
 
     return scnprintf(buf, PAGE_SIZE,
                      "rules=%d armed=%d/%d walk_seen=%d walk_vma=%d walk_skipped=%d "
                      "ops_hit=%d scan_fail=%d nofile=%d nomatch=%d getlink: calls=%d skip=%d nomatch=%d hides=%d putfail=%d line_hides=%d\n"
                      "vm: gup_calls=%d inner_calls=%d hides=%d\n"
                      "ops: smaps=%px smaps_shmem=%px pagemap=%px\n",
-                     sus_map_active(), armed, (int)N_MAP_PROBES,
+                     sus_map_active(), armed, eligible,
                      atomic_read(&n_walk_seen), atomic_read(&n_walk_seen_vma),
                      atomic_read(&n_walk_skip),
                      atomic_read(&n_walk_ops_hit), atomic_read(&n_walk_scan_fail),
@@ -918,7 +950,7 @@ static void sus_map_arm_show_wrappers(void)
 
 static int sus_map_register_probes(void)
 {
-    int i, n = 0, first_err = 0;
+    int i, armed, eligible, first_err = 0;
     int ret;
 
     mutex_lock(&map_ctl_lock);
@@ -930,15 +962,9 @@ static int sus_map_register_probes(void)
     for (i = 0; i < (int)N_MAP_PROBES; i++) {
         int rc;
 
+        if (!sus_map_probe_eligible(i))
+            continue;
         if (map_probe_armed[i])
-            continue;
-        if ((map_probes[i] == &kp_map_walk || map_probes[i] == &kp_map_walk_vma) &&
-            !sus_map_walk_ops_any())
-            continue;
-        /* Both outer entries are seq_operations.show, reached through seq_read()'s
-         * indirect call: a kprobe there loses the BTI landing pad.  They are replaced by
-         * sus_map_arm_show_wrappers() above instead. */
-        if (map_probes[i] == &kp_map_smap || map_probes[i] == &kp_map_outer)
             continue;
         rc = register_kprobe(map_probes[i]);
         if (rc) {
@@ -953,13 +979,12 @@ static int sus_map_register_probes(void)
                 first_err = rc;
             continue;
         }
-        map_probe_armed[i] = true;
-        n++;
+        WRITE_ONCE(map_probe_armed[i], true);
     }
 
-    if (n)
-        SUSFS_LOGI("sus_map: %d/%d probes armed (%d rules)\n",
-                n, (int)N_MAP_PROBES, nmap);
+    sus_map_probe_counts(&armed, &eligible);
+    if (armed)
+        SUSFS_LOGI("sus_map: %d/%d probes armed (%d rules)\n", armed, eligible, nmap);
 
     /* The map_files hook is a branch patch rather than a kprobe, so it lives outside
      * map_probes[] (which holds struct kprobe *) and is tracked on its own; optional like
@@ -1206,7 +1231,7 @@ void susfs_sus_map_exit(void)
             continue;
         unregister_kprobe(map_probes[i]);
         susfs_kp_forget_addr(map_probes[i]);
-        map_probe_armed[i] = false;
+        WRITE_ONCE(map_probe_armed[i], false);
     }
     if (kr_map_files_ok) {
         hk_inline_unhook(&maplink_site);
