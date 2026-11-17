@@ -18,7 +18,7 @@
 # Removal: uninstall.sh deletes this file before the module directory goes away, and the fallback
 # below deletes it when it finds the directory already gone - a leftover here would be harmless
 # (it would try to rmmod something that is not loaded) but there is no reason to leave one.
-MODDIR=/data/adb/modules/susfs_lkm_loader_lateload
+MODDIR=/data/adb/modules/susfs_samsung_lkm
 
 # Enabled and present: the module's own scripts run, and they are what load the LKM.
 if [ -d "$MODDIR" ] && [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ]; then

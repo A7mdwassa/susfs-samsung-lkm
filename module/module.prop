@@ -1,5 +1,5 @@
-id=susfs_lkm_loader_lateload
-name=SUSFS LKM Loader L-L
+id=susfs_samsung_lkm
+name=SUSFS SAMSUNG LKM L-L
 version=v2.3.0-r18.8
 versionCode=1
 author=yettocom; base by inforcqb

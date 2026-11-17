@@ -26,6 +26,7 @@
 #include "btf_layout.h"		/* the SELinux inode_security_struct.sid offset, by BTF */
 #include "susfs_abi.h"		/* SUSFS_VERSION_STR / SUSFS_VARIANT_STR: what /proc/susfs_status prints */
 #include "susfs_rkp.h"		/* susfs_rkp_init/exit, susfs_rkp_active(): the branch route */
+#include "susfs_samsung_cred.h"	/* susfs_samsung_cred_init: the KDP-safe credential pair */
 #include "HooKern/hk.h"		/* hk_init/exit: the inline-hook engine, resolved through the same table */
 #include "lsm_hook.h"
 #include "susfs.h"
@@ -730,6 +731,12 @@ static int __init susfs_init(void)
      * would accept rules that nothing can apply. */
     if (ksu_init_symbol_resolver())
         return -ENODATA;
+
+    /* The credential pair sus_path uses.  On a Samsung kernel the inline get_cred()/
+     * put_cred() write a usecount that KDP keeps at EL2, which is the fault behind the
+     * original S25U panic; this resolves Samsung's own helpers and stays on the inline
+     * pair when they are absent.  Not fatal: the fallback is upstream's behaviour. */
+    susfs_samsung_cred_init();
 
     /* The inline-hook engine, now that the resolver can answer.  Not fatal: a kernel where it
      * cannot find its text writer simply has no inline hooks, and every site that asks for one

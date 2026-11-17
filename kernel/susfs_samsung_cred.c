@@ -71,6 +71,15 @@ void susfs_samsung_cred_init(void)
 		"kdp_usecount_dec_and_test");
 #endif
 
+	/* A name that resolves to a data symbol would be called as code, and the __nocfi wrapper
+	 * below is exactly what keeps kCFI from catching that.  Reject anything outside the text. */
+	if (kdp_usecount_inc_fn && !kernel_text_address((unsigned long)kdp_usecount_inc_fn))
+		kdp_usecount_inc_fn = NULL;
+	if (kdp_set_cred_non_rcu_fn && !kernel_text_address((unsigned long)kdp_set_cred_non_rcu_fn))
+		kdp_set_cred_non_rcu_fn = NULL;
+	if (kdp_usecount_dec_fn && !kernel_text_address((unsigned long)kdp_usecount_dec_fn))
+		kdp_usecount_dec_fn = NULL;
+
 	if (!kdp_usecount_inc_fn || !kdp_set_cred_non_rcu_fn || !kdp_usecount_dec_fn) {
 		/* Not a degradation worth warning about on every non-Samsung kernel: the standard
 		 * path is what upstream uses and what this module did before this file existed. */

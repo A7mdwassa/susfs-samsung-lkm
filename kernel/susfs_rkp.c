@@ -263,7 +263,14 @@ static int susfs_rkp_fill_stub(void *stub, void *fn, void *resume, u32 displaced
 		return -ERANGE;
 	}
 
-	memcpy(&insns[0], (u8 *)fn - sizeof(u32), sizeof(insns[0]));
+	/* The kCFI type hash sits at fn-4 (see the note on insn_at_fn0 in the header).  A bare
+	 * memcpy would take a fault on an address that is not mapped, and this runs with the
+	 * site lock held and partway through building a stub - a fault here is not survivable.
+	 * copy_from_kernel_nofault() turns that into an error the caller refuses the hook with. */
+	if (copy_from_kernel_nofault(&insns[0], (u8 *)fn - sizeof(u32), sizeof(insns[0]))) {
+		pr_err("rkp: cannot read the kCFI word at %pS-4\n", fn);
+		return -EFAULT;
+	}
 	insns[1] = landing;
 	insns[2] = displaced;
 	insns[3] = b_resume;
