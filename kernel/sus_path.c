@@ -60,6 +60,7 @@
 #include "symbol_resolver.h"	/* find_kernel_symbol_exact, for optional compat probes */
 #include "ksu_umount_gate.h"	/* susfs_is_current_proc_umounted_app (issue #34) */
 #include "ksu_allow_gate.h"	/* the control-node gate is su's own */
+#include "susfs_samsung_cred.h"	/* the only place here that takes its own cred reference */
 
 #include "lsm_hook.h"
 #include "fsnotify_lifetime.h"
@@ -333,7 +334,7 @@ static atomic_t sus_path_used_caller_cred = ATOMIC_INIT(0);
 /* Called from the supercall (process context) when a rule is registered pending. */
 static void sus_path_save_caller_cred(void)
 {
-    const struct cred *new = get_cred(current_cred());
+    const struct cred *new = susfs_samsung_get_cred(current_cred());
     const struct cred *old;
 
     mutex_lock(&sus_path_cred_lock);
@@ -341,7 +342,7 @@ static void sus_path_save_caller_cred(void)
     sus_path_pending_cred = new;
     mutex_unlock(&sus_path_cred_lock);
     if (old)
-        put_cred(old);
+        susfs_samsung_put_cred(old);
 }
 
 /* Returns the cred revert_creds() wants, and stores in @borrowed the reference THIS call took.
@@ -357,7 +358,7 @@ static const struct cred *sus_path_override_creds(const struct cred **borrowed)
     mutex_lock(&sus_path_cred_lock);
     cred = sus_path_pending_cred;
     if (cred)
-        get_cred(cred);
+        susfs_samsung_get_cred(cred);
     mutex_unlock(&sus_path_cred_lock);
     if (!cred)
         return NULL;
@@ -372,7 +373,7 @@ static void sus_path_revert_creds(const struct cred *saved, const struct cred *b
     if (saved)
         revert_creds(saved);
     if (borrowed)
-        put_cred(borrowed);
+        susfs_samsung_put_cred(borrowed);
 }
 
 static void sus_path_drop_caller_cred(void)
@@ -384,7 +385,7 @@ static void sus_path_drop_caller_cred(void)
     sus_path_pending_cred = NULL;
     mutex_unlock(&sus_path_cred_lock);
     if (old)
-        put_cred(old);
+        susfs_samsung_put_cred(old);
 }
 
 /* The saved creds are only needed while a rule is still waiting for its walk.  Release them as
@@ -416,7 +417,7 @@ static void sus_path_maybe_drop_caller_cred(void)
     }
     mutex_unlock(&sus_path_cred_lock);
     if (old)
-        put_cred(old);
+        susfs_samsung_put_cred(old);
 }
 
 /* What the pending machinery did, for hide_list: "still pending" has to be
@@ -1883,12 +1884,6 @@ static atomic_t n_dirent_no_filter[SUS_DIRENT_N];   /* sus_path_filter() found n
 static atomic_t n_dirent_syscall_bad[SUS_DIRENT_N]; /* return <= 0: error, or an empty listing  */
 static atomic_t n_dirent_buf_null[SUS_DIRENT_N];    /* NULL user buffer: nothing to rewrite      */
 static atomic_t n_dirent_no_rule[SUS_DIRENT_N];     /* count==0 and hide_name unset: nothing to hide */
-
-static const char *sus_path_dirent_abi_name(int lay_id)
-{
-    return lay_id == SUS_DIRENT_COMPAT ? "getdents (AArch32 141)"
-                                       : "getdents64 (native 61 + AArch32 217)";
-}
 
 static long sus_path_filter(unsigned long buf, long count,
                             const struct sus_dirent_layout *lay);
