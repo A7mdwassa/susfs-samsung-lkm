@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Independent probes. Existing/unknown implementations are never stacked.
 //
-// Two questions, two modes:
 //   (no arguments)   does something already answer the SUSFS supercalls on this kernel
-//   --status-json    what does the ko we just loaded say about itself
-//
-// The second exists so a controller does not have to parse a human-readable node: /proc/susfs_status
-// already reports the layers, the route and the refusals, and JSON is what a script can trust.
+//   --status-json    what does the ko we just loaded say about itself, as JSON
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,8 +10,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-// Overridable so the JSON reader can be exercised against a captured node on a host that is not
-// the device (the format is the contract; the source of the bytes is not).
+// Overridable so the reader can be exercised against a captured node off-device.
 #ifndef STATUS_PATH
 #define STATUS_PATH "/proc/susfs_status"
 #endif
@@ -27,8 +22,7 @@
 
 struct text_reply { char text[16]; int err; };
 
-// The node's own names are literals, but a value copied from userspace (owner_nonce) is not, so
-// escape rather than emit broken JSON.
+// owner_nonce comes from userspace, so escape it rather than emit broken JSON.
 static void json_value(const char *s)
 {
     putchar('"');
@@ -46,9 +40,8 @@ static void json_value(const char *s)
     putchar('"');
 }
 
-// /proc/susfs_status answers two RKP questions per probe: whether the address sits in a page
-// Samsung's RKP keeps read-only, and whether KDP protects it.  Both are -1 when this kernel
-// exposes no query at all, which is a different answer from 0.
+// Per probe the node answers two RKP questions; -1 means this kernel exposes no query,
+// which is not the same answer as 0.
 #define MAX_RKP_PROBES 8
 
 struct rkp_probe {
@@ -69,9 +62,8 @@ static int status_json(void)
     int first_layer = 1;
     FILE *f;
 
-    // The node is created 0777, but the sus_path layer answers ENOENT to a caller that may not
-    // see it, so from a non-root shell "cannot open" says nothing about whether the module is
-    // loaded.  Say which one it is instead of reporting a false absence.
+    // sus_path answers ENOENT to a caller that may not see the node, so "cannot open"
+    // says nothing about whether the module is loaded.
     if (geteuid() != 0) {
         puts("{\"resource\":\"susfs_status\",\"present\":false,\"reason\":"
              "\"not root - the node answers ENOENT to non-root callers\"}");
@@ -88,8 +80,7 @@ static int status_json(void)
     }
     printf("{\"resource\":\"susfs_status\",\"present\":true,\"layers\":[");
 
-    // The node prints "layer <name> up|down" rows after the scalars; emitting them as they are
-    // read keeps this a single pass and the node's order is stable because it is generated.
+    // The layer rows come after the scalars; emit them as read, in the node's own order.
     while (fgets(line, sizeof(line), f)) {
         char *nl = strchr(line, '\n');
         char *eq;
@@ -111,9 +102,8 @@ static int status_json(void)
             printf(",\"up\":%s}", strcmp(state, "up") ? "false" : "true");
             continue;
         }
-        // rkp_query=<names> and one rkp_<name>=<addr> ro=<n> kdp=<n> row per probe.  The node
-        // prints these between owner= and the layer rows, so they are collected here and
-        // emitted with the rest of the scalars.
+        // rkp_query= and one rkp_<name>=<addr> ro=<n> kdp=<n> row per probe, collected here
+        // and emitted with the rest of the scalars.
         if (!strncmp(line, "rkp_query=", 10)) {
             snprintf(rkp_query, sizeof(rkp_query), "%.*s", (int)sizeof(rkp_query) - 1, line + 10);
             continue;
@@ -125,8 +115,7 @@ static int status_json(void)
 
             if (!eq2)
                 continue;
-            // Read the two trailing fields before the spaces that delimit them are turned
-            // into terminators.
+            // Read the trailing fields before the delimiters become terminators.
             ro_p = strstr(eq2, " ro=");
             kdp_p = strstr(eq2, " kdp=");
             sp = strchr(eq2 + 1, ' ');
@@ -148,9 +137,8 @@ static int status_json(void)
         else if (!strcmp(line, "susfs_variant")) snprintf(variant, sizeof(variant), "%s", eq);
         else if (!strcmp(line, "susfs_implementation")) snprintf(implementation, sizeof(implementation), "%s", eq);
         else if (!strcmp(line, "route")) snprintf(route, sizeof(route), "%s", eq);
-        // The node prints total= and armed= on one line, and denied= with last_denied= on
-        // another; splitting at the first '=' leaves the second field inside the value, so
-        // each of those two lines is read whole.
+        // total= and armed= share a line, as do denied= and last_denied=; splitting at the
+        // first '=' would leave the second field inside the value.
         else if (!strcmp(line, "total")) {
             char *am = strstr(eq, " armed=");
 
@@ -212,9 +200,8 @@ static int wire_probe(void)
             puts("Existing SUSFS control interface detected (not a compatibility guarantee).");
             return WIRE_PRESENT;
         }
-        // Reboot(2) must reject this magic with -EINVAL (or -ENOSYS). Returning success means
-        // something else consumed the call and left the reply untouched, and any other errno
-        // (a seccomp/denial path) hides the truth too: both are "cannot tell", not "absent".
+        // Reboot(2) must reject this magic with -EINVAL (or -ENOSYS). Success means something
+        // else consumed the call; any other errno is a denial.  Both are "cannot tell".
         if (result != -1 || (errno != EINVAL && errno != ENOSYS)) return WIRE_UNKNOWN;
     }
     puts("No responding SUSFS version/variant interface.");

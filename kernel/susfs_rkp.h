@@ -5,21 +5,13 @@
 /*
  * Samsung RKP-aware function replacement.
  *
- * RKP keeps kernel text and rodata away from the kernel at EL2, so ksu_patch_text()'s
- * fixmap write to a table slot is refused and every caller that replaces a *function
- * pointer in a table* loses its route.  This module keeps that route by doing the opposite
- * write: instead of rewriting the (read-only) slot, it puts a branch at the entry of the
- * function the slot points at, so every caller - the table included - reaches the
- * replacement.
+ * RKP refuses ksu_patch_text()'s write to a table slot, so this redirects the callers instead: a
+ * branch at the entry of the function the slot points at, which every caller - the table included -
+ * follows.
  *
- * The replacement is a *wrapper*, not a replacement: susfs_rkp_get_stub() hands back
- * an address that runs the displaced instruction and continues in the original function, so
- * a caller that used to call the saved original keeps working.  Calling the original address
- * itself would re-enter the branch, which is why the stub exists.
- *
- * The stub is not a function of any module, so it must be reached with a plain call: a
- * CFI-checked indirect call to it fails the check and panics the kernel.  Callers that use
- * the stub are marked __nocfi.
+ * The stub is a wrapper, not a copy: it runs the displaced instruction and continues in the
+ * original, since calling the original address would re-enter the branch.  It belongs to no module,
+ * so it must be reached with a plain call, and callers of it are marked __nocfi.
  */
 
 #include <linux/types.h>
@@ -40,12 +32,9 @@ bool susfs_rkp_active(void);
 int susfs_rkp_branch_patch(void *dst, void *src);
 
 /*
- * The same, and on success it also publishes the callable entry for the displaced original into
- * *@callthru (when @callthru is not NULL) - before the branch becomes reachable.  A caller that
- * saved the original function pointer and calls it through that pointer needs this: once the
- * branch is in, the original's entry IS the branch, so calling it re-enters the replacement
- * forever.  What is written is the stub, which is a valid entry before the branch goes in too,
- * so the caller needs no second step and no window.
+ * As above, and on success also publishes the callable entry for the displaced original into
+ * *@callthru (when not NULL), before the branch becomes reachable: a caller holding the original
+ * pointer would otherwise call the branch and re-enter the replacement forever.
  */
 int susfs_rkp_branch_patch_callthru(void *dst, void *src, void **callthru);
 

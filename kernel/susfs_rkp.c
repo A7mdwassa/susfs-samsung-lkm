@@ -2,23 +2,15 @@
 /*
  * Samsung RKP-aware function replacement.
  *
- * See susfs_rkp.h for why this exists.  The short version: on a target whose
- * text and rodata are taken away at EL2, ksu_patch_text()'s fixmap write is refused, so a
- * caller that wants a table entry to point somewhere else cannot write the entry.  This file
- * writes the *function* instead - one B instruction at its entry - which the kernel's own
- * text-patching path (aarch64_insn_patch_text(), the one kprobes use) does allow.
+ * At EL2, text and rodata are taken away, so ksu_patch_text()'s fixmap write to a table entry is
+ * refused.  This writes the *function* instead - one B at its entry - which the kernel's own
+ * text-patching path (aarch64_insn_patch_text(), the one kprobes use) does allow.  A stub keeps
+ * the original callable; it lives in an unowned page, so callers reach it with a plain call and
+ * are marked __nocfi.
  *
- * A stub next to it keeps the original callable.  The stub has to be reached with a plain
- * call: it lives in a page no module owns, so a CFI-checked indirect call to it would fail
- * the check, and callers that reach it are marked __nocfi for that reason.
- *
- * Ported from KernelSU's Samsung patch (kernel/compat/samsung_rkp.c, same tree) and kept as a
- * copy rather than a shared symbol on purpose: sharing would mean resolving the other module's
- * function by name and inheriting its lifetime, and its "replace the target for this slot" API
- * has no chain mode - a second request for the same function would silently replace the first.
- * Two independent implementations instead refuse the second request cleanly: a branch already at
- * fn+0 is PC-relative, and susfs_rkp_is_pc_relative() turns that into -EINVAL instead of a
- * half-armed hook.
+ * Deliberately a copy of KernelSU's samsung_rkp.c rather than a shared symbol: its API has no
+ * chain mode, and a second request would silently replace the first.  Here the second one is
+ * refused with -EINVAL (a branch at fn+0 is PC-relative).
  */
 
 #include <linux/errno.h>
@@ -38,34 +30,19 @@
 #include "susfs_log.h"
 
 /*
- * Is this kernel built with BTI?
+ * Is this kernel built with BTI?  It decides whether a kretprobe may sit at +0 of a function
+ * that signs the link register, and it is a property of the *build*, not the CPU - so neither
+ * /proc/cpuinfo nor the CPU feature bits answer it.
  *
- * The answer decides whether a kretprobe may sit at +0 of a function whose entry signs the
- * link register.  It is a property of the *build*, not of the CPU: a core that implements BTI
- * runs a kernel compiled without it exactly as before, so neither /proc/cpuinfo nor the CPU
- * feature bits answer this question.
- *
- * The build leaves a trace.  -mbranch-protection=bti puts a `bti j` at every compiler-generated
- * jump-table target; a build without it puts none.  Measured over the whole .text of the three
- * retail Samsung images this module is aimed at:
- *
- *   5.15.197 (S9180)   60,084 `bti j`   BTI on
- *   6.1.162  (S9280)        0           BTI off
- *   6.6.127  (S9380)       34           BTI off - all 34 are KVM's hand-written hyp vectors
- *
- * three orders of magnitude apart, so a window of text separates them without a threshold that
- * has to be tuned per build.  A BTI build runs about 2.6 hits per KiB, so 500 hits arrive
- * within 200 KiB; a non-BTI build cannot reach 500 anywhere in the image.  The window is 8 MiB
- * rather than 1 MiB because one hand-written block must not be able to reach the threshold -
- * the 34 above sit 540 KiB into .text.
- *
- * This lives in a .c file rather than in susfs_arm64.h because the scan needs a buffer: as a
- * static inline it put 4 KiB on the stack of every caller, and the callers are module-init
- * functions that already run close to the 2 KiB frame limit (-Wframe-larger-than is fatal on
- * 6.1 and 6.6).
- *
- * Unknown text bounds answer "yes".  Refusing a probe costs a feature; arming one on a BTI
+ * -mbranch-protection=bti puts a `bti j` at every compiler jump-table target.  Measured over the
+ * whole .text of the three retail images: S9180 60,084, S9280 0, S9380 34 (all KVM hyp vectors).
+ * A BTI build averages 2.6 hits per KiB, so 500 arrive within 200 KiB while a non-BTI build
+ * cannot reach 500 anywhere; the window is 8 MiB so that the 34 hand-written ones (540 KiB in)
+ * cannot.  Unknown bounds answer "yes": refusing a probe costs a feature, arming one on a BTI
  * kernel costs the machine.
+ *
+ * A .c file, not a static inline, because the scan needs a 4 KiB buffer and the callers already
+ * run against -Wframe-larger-than=2048.
  */
 #define SUSFS_BTI_SCAN_BYTES	(8UL << 20)
 #define SUSFS_BTI_SCAN_HITS	500
@@ -125,27 +102,13 @@ bool susfs_arm64_kernel_has_bti(void)
 #define susfs_rkp_free(p) vfree(p)
 #endif
 
-/* One entry per branch site, not per hook: a hook that carries both a native and a 32-bit
- * entry installs two branches (kstat 14, create_gate 8, opath 5, sus_map 2, supercall 1 = 30).
- * A request past this table returns -ENOMEM and the callers only warn, so a hook added
- * upstream without widening the table stops working with nothing in dmesg that names it.
- * The stub page is the second ceiling (SUSFS_RKP_STUBS_PER_PAGE). */
-/* 30 today, and 35 once the five kretprobes that a BTI kernel refuses move onto this carrier.
- * A site that does not fit is dropped with a pr_warn and nothing else, so the table has to stay
- * ahead of the sites rather than level with them - 40 was already one carrier away from silent
- * loss.  64 leaves room for the seq_show enumeration, which can find up to eight instances per
- * consumer on the newer trees. */
+/* One entry per branch site, not per hook - a hook with a native and a 32-bit entry installs two
+ * (30 today, 35 once the five kretprobes move here).  An overflow is a pr_warn and nothing else,
+ * so the table stays well ahead of the sites.  The stub page is the second ceiling. */
 #define SUSFS_RKP_MAX_SITES 64
 
-/*
- * One stub is 16 bytes, entry at +4:
- *   [0] the replaced function's kCFI type hash (it sits at fn-4).  Every caller here is
- *       __nocfi so it is never consulted on this kernel; it is what would make the stub a
- *       valid indirect target on a kernel that does check
- *   [4] a landing pad: the PAC instruction that was at fn+0 when it was replaced, or BTI C
- *   [8] the instruction the branch displaced, re-executed before returning to the function
- *  [12] B back to the first instruction after the displaced one
- */
+/* One stub, entry at +4: [0] kCFI hash copied from fn-4, [4] the landing pad from fn+0 or BTI C,
+ * [8] the displaced instruction, [12] B back past it. */
 #define SUSFS_RKP_STUB_SIZE 16
 #define SUSFS_RKP_STUBS_PER_PAGE (PAGE_SIZE / SUSFS_RKP_STUB_SIZE)
 
@@ -162,9 +125,8 @@ struct rkp_site {
 };
 
 static susfs_rkp_insn_patch_t rkp_insn_patch;
-/* kernel_text_address(), optional: it is what keeps an 8-byte slot write from being
- * treated as a function when the slot really holds data.  A kernel without it only
- * loses the check, never the route - see susfs_rkp_branch_patch_callthru(). */
+/* kernel_text_address(), optional: keeps an 8-byte slot write from being treated as a function
+ * when the slot holds data.  Missing only costs the check, never the route. */
 static bool (*rkp_kernel_text)(unsigned long addr);
 static struct rkp_site rkp_sites[SUSFS_RKP_MAX_SITES];
 static unsigned int rkp_site_count;
@@ -193,8 +155,7 @@ static u32 susfs_rkp_encode_b(void *from, void *to)
 	return SUSFS_RKP_INSN_B_OPC | ((u32)imm26 & 0x3FFFFFFu);
 }
 
-/* An instruction whose meaning depends on the address it sits at cannot be moved into a
- * stub: it would compute against the stub instead of the function. */
+/* Address-dependent instructions cannot move into a stub: they would compute against it. */
 static bool susfs_rkp_is_pc_relative(u32 insn)
 {
 	return ((insn & 0x1F000000u) == 0x10000000u) || /* ADR / ADRP        */
@@ -218,10 +179,9 @@ static struct rkp_site *susfs_rkp_find_site(void *fn)
 }
 
 /*
- * Put a site back exactly as it was found.  When fn+0 was replaced, both words go back in one
- * patch - the same way they went in.  Restoring them separately would leave a window in which
- * fn+0 is the original again while the branch is still there, and a caller that arrives then
- * runs the function without its PAC sign and dies at the epilogue.
+ * Both words go back in one patch, the way they went in.  Restoring them separately leaves a
+ * window where fn+0 is the original while the branch is still there, and a caller arriving then
+ * runs the function without its PAC sign.
  */
 static int susfs_rkp_restore_site(struct rkp_site *site)
 {
@@ -246,10 +206,8 @@ static int susfs_rkp_restore_site(struct rkp_site *site)
 }
 
 /*
- * Fill a stub.  The page is read-only and executable, so the words go in through the same
- * path kprobes use for their instruction slots - which also does the cache maintenance a
- * bare store into a fresh executable page would need.  All four words go in as one patch,
- * so a stub is never reachable half-written.
+ * The page is RX, so the words go in through the patcher (which also does the cache work a bare
+ * store would need), all four at once so a stub is never reachable half-written.
  */
 static int susfs_rkp_fill_stub(void *stub, void *fn, void *resume, u32 displaced, u32 landing)
 {
@@ -263,10 +221,8 @@ static int susfs_rkp_fill_stub(void *stub, void *fn, void *resume, u32 displaced
 		return -ERANGE;
 	}
 
-	/* The kCFI type hash sits at fn-4 (see the note on insn_at_fn0 in the header).  A bare
-	 * memcpy would take a fault on an address that is not mapped, and this runs with the
-	 * site lock held and partway through building a stub - a fault here is not survivable.
-	 * copy_from_kernel_nofault() turns that into an error the caller refuses the hook with. */
+	/* The kCFI hash at fn-4 may be unmapped; a fault here, with the site lock held and a stub
+	 * half-built, is not survivable. */
 	if (copy_from_kernel_nofault(&insns[0], (u8 *)fn - sizeof(u32), sizeof(insns[0]))) {
 		pr_err("rkp: cannot read the kCFI word at %pS-4\n", fn);
 		return -EFAULT;
@@ -308,9 +264,7 @@ static int susfs_rkp_ensure_stub_page(void)
 	return ret;
 }
 
-/* The callable entry a site published: 4 bytes into its frame, past the backup of the
- * displaced instruction.  One definition, because the restore check and get_stub() must agree
- * on it exactly. */
+/* The callable entry: +4 into the stub.  One definition so restore and get_stub() agree. */
 static void *rkp_site_stub(const struct rkp_site *site)
 {
 	if (!site || !rkp_stub_page || site->stub_idx >= SUSFS_RKP_STUBS_PER_PAGE)
@@ -319,13 +273,9 @@ static void *rkp_site_stub(const struct rkp_site *site)
 	return (u8 *)rkp_stub_page + site->stub_idx * SUSFS_RKP_STUB_SIZE + 4;
 }
 
-/*
- * Replace the function @dst points at with the function @src points at.
- *
- * Both are pointers to function pointers, which is ksu_patch_text()'s shape; reading through
- * them here is what lets patch_memory.c forward an 8-byte slot write without knowing anything
- * else about the caller.
- */
+/* Replace the function @dst points at with @src's.  Both are pointers to function pointers -
+ * ksu_patch_text()'s shape - which is what lets patch_memory.c forward an 8-byte slot write
+ * without knowing who is calling. */
 int susfs_rkp_branch_patch_callthru(void *dst, void *src, void **callthru)
 {
 	void *fn;
@@ -342,11 +292,8 @@ int susfs_rkp_branch_patch_callthru(void *dst, void *src, void **callthru)
 	bool restoring;
 	int ret;
 
-	/* rkp_armed, not susfs_rkp_active(): the route is a text write through the kernel's own
-	 * patcher, which every kernel has.  RKP is why this route exists, not what makes it work,
-	 * so a caller that has no table slot to rewrite (the kallsyms probes) can use it on a
-	 * kernel without RKP too.  ksu_patch_text()'s router keeps its own susfs_rkp_active()
-	 * check, so the table path is unchanged. */
+	/* rkp_armed, not susfs_rkp_active(): the route only needs a text patcher, which every
+	 * kernel has.  RKP is why the route exists, not what makes it work. */
 	if (!READ_ONCE(rkp_armed) || !dst || !src)
 		return -EOPNOTSUPP;
 
@@ -427,43 +374,35 @@ int susfs_rkp_branch_patch_callthru(void *dst, void *src, void **callthru)
 		return -ENOMEM;
 	}
 
-	/*
-     * shortcut: stub slots are a bump allocator and are never handed back, so a site that is
-     * installed and removed repeatedly (one selinux_hide toggle is four sites) runs the page
-     * out after 64 toggles and the install then fails with -ENOMEM; reclaiming a slot needs a
-     * grace period for callers still inside the old stub.
-     */
+	/* Shortcut: stub slots are never handed back, so a site toggled 64 times (one selinux_hide
+	 * toggle is four sites) runs the page out and the install fails with -ENOMEM.  Reclaiming
+	 * a slot needs a grace period for callers still inside the old stub. */
 	fn0_insn = *(u32 *)fn;
 	displaced = fn0_insn;
 
-	/* Step over the BTI/PAC preamble (at most two instructions) so the branch does not
-     * clobber the landing pad: an indirect call arrives with BLR, and a function whose
-     * fn+0 no longer takes that call raises a BTI violation instead of running. */
+	/* Step over the BTI/PAC preamble (at most two words) so the branch does not clobber the
+	 * landing pad: an indirect call arrives with BLR and a fn+0 that no longer takes it raises
+	 * a BTI violation instead of running. */
 	preamble_skip = 0;
 	while (preamble_skip < 2 && susfs_arm64_insn_is_pad(displaced)) {
-		/* Only fn+0 may be stepped over.  A PAC instruction beyond it - "bti c" immediately
-         * followed by "paciasp", which is what -mbranch-protection=standard emits - has to
-         * take the branch itself: it signs LR in place, so a branch placed after it reaches
-         * the replacement with LR already signed and the replacement's own paciasp leaves
-         * the epilogue's autiasp restoring a poisoned LR.  It is also the instruction the
-         * stub has to re-execute, so stopping here keeps a call through the stub signed once. */
+		/* Only fn+0 may be stepped over.  A PAC beyond it ("bti c" then "paciasp", what
+		 * -mbranch-protection=standard emits) signs LR in place, so a branch after it reaches the
+		 * replacement with LR signed and the replacement's own paciasp makes the epilogue's autiasp
+		 * restore a poisoned LR.  Stopping here also keeps the stub re-executing it, so a call
+		 * through the stub is signed exactly once. */
 		if (preamble_skip > 0 && susfs_arm64_is_pac(displaced))
 			break;
 		preamble_skip++;
 		displaced = *(u32 *)((u8 *)fn + preamble_skip * 4);
 	}
 
-	/* Nothing to step over: fn+0 is the word an indirect call lands on, and replacing it
-	 * with a branch is the one thing this walk exists to prevent.  A BLR onto a branch
-	 * instruction raises a BTI violation, so an entry without a landing pad cannot host a
-	 * site at all - report it and leave the function alone. */
+	/* With nothing to step over, fn+0 is the word an indirect call lands on and a BLR onto a
+	 * branch raises a BTI violation - so an entry without a landing pad cannot host a site. */
 	if (preamble_skip == 0) {
 		mutex_unlock(&rkp_site_lock);
-		/* Print the words themselves: a device showed this on __arm64_sys_reboot while every
-		 * other syscall in the same table carried a landing pad, and the next report has to
-		 * name that word before the pad set here can be widened.  A first word that is itself
-		 * a breakpoint reads the same here - another module reached the entry first - which is
-		 * why the word is printed rather than inferred. */
+		/* Print the words, not the conclusion: a device showed this on __arm64_sys_reboot while
+		 * every other entry in that table carried a pad, and a word that is itself a breakpoint
+		 * (another module got there first) reads the same here. */
 		pr_err("rkp: %pS: no landing pad at the entry (0x%08x 0x%08x), not installing\n",
 		       fn, fn0_insn, *(u32 *)((u8 *)fn + 4));
 		return -EINVAL;
@@ -478,9 +417,9 @@ int susfs_rkp_branch_patch_callthru(void *dst, void *src, void **callthru)
 		return -EINVAL;
 	}
 
-	/* PACIASP/PACIBSP at fn+0 signs LR in place.  Left there, it would sign before the
-     * branch, and a replacement that signs again in its own entry makes AUTXSP fail at its
-     * epilogue - a fatal FPAC exception.  BTI C keeps the landing pad without signing. */
+	/* PACIASP/PACIBSP at fn+0 signs LR in place; left there it signs before the branch and a
+	 * replacement that signs again makes its epilogue's AUTXSP fail (fatal FPAC).  BTI C keeps
+	 * the pad without signing. */
 	landing = SUSFS_ARM64_BTI_C;
 	if (preamble_skip > 0 && susfs_arm64_is_pac(fn0_insn))
 		landing = fn0_insn;
@@ -500,21 +439,19 @@ int susfs_rkp_branch_patch_callthru(void *dst, void *src, void **callthru)
 	}
 
 	/*
-     * Publish the callable entry for the displaced original BEFORE the branch goes live.  A
-     * caller that arrives in between must reach the stub - which runs the instruction the branch
-     * displaced and resumes past it, i.e. the original function - and not the function whose
-     * entry is about to become the branch.  The other order is not a window but a permanent
-     * infinite recursion on whatever path the caller saves its original from, and it is the one
-     * failure this parameter exists to prevent.
-     *
-     * The stub is a valid entry in both states, so a caller that keeps it never has to be told
-     * that the branch write below failed - it just runs the original either way.
-     */
+	 * Publish the callable entry BEFORE the branch goes live.  A caller arriving in between must
+	 * reach the stub (the original) and not the entry about to become the branch; the other order
+	 * is not a window but permanent infinite recursion on whatever path the caller saved its
+	 * original from - the one failure this parameter exists to prevent.
+	 *
+	 * The stub is a valid entry in both states, so a caller that keeps it never has to learn that
+	 * the write below failed.
+	 */
 	if (callthru)
 		WRITE_ONCE(*callthru, (void *)((u8 *)stub + 4));
 
 	/* fn+0 and the branch go in together: a CPU that saw one without the other would either
-     * lose the landing pad or branch from a signed frame. */
+	 * lose the landing pad or branch from a signed frame. */
 	if (landing == fn0_insn && fn0_insn) {
 		void *addrs[2] = {fn, patch_addr};
 		u32 insns[2] = {SUSFS_ARM64_BTI_C, branch};
@@ -621,7 +558,7 @@ void susfs_rkp_exit(void)
 	}
 
 	/* A branch that is still installed reaches into the stub page, so the page has to
-     * outlive the module in that case; the alternative is a jump into freed memory. */
+	 * outlive the module in that case; the alternative is a jump into freed memory. */
 	if (rkp_stub_page && restored) {
 		set_memory_nx((unsigned long)rkp_stub_page, 1);
 		susfs_rkp_free(rkp_stub_page);
