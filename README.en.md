@@ -1,6 +1,6 @@
 [中文](README.md)
 
-# susfs-lkm-loader L-L
+# susfs-samsung-lkm
 
 A loadable kernel module (LKM) port of SUSFS for Samsung RKP/KDP/DEFEX devices: susfs hiding
 without recompiling the kernel, alongside a late-loaded KernelSU.
