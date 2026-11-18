@@ -405,19 +405,41 @@ int susfs_denied_last_err(void)
  *   aarch64_insn_patch_text  .text    - the write the branch patch does, and that works
  *
  * RKP keeps the answer in EL2 and exposes queries only, never a "make it writable": there
- * is no command in its table for that.  is_rkp_ro_buffer() and is_kdp_protect_addr() are
- * two of the queries.  Their prototypes are not guessed - both were read out of this
- * kernel's own BTF (FUNC entries, linkage 0):
+ * is no command in its table for that.  This node reports the three addresses, and what
+ * the kernel's own queries say about them when the operator asks for that.
  *
- *   bool is_rkp_ro_buffer(u64 addr)
- *   int  is_kdp_protect_addr(unsigned long addr)
+ * THE QUERIES ARE NOT FREE.  A symbol that resolves is not a symbol that is safe to call:
+ * on retail 5.15.197 (S9180, CP2A.260605.016) is_kdp_protect_addr() walks a KDP bitmap
+ * whose base is unmapped for kernel-image addresses, so calling it from a procfs read
+ * faults inside the query itself:
  *
- * Both take one argument and have no side effect, so asking is safe on a kernel that turns
- * out not to carry them: an unresolved symbol leaves the pointer NULL and the line says so.
- * Nothing here writes, and nothing here is on a hot path - it runs when the node is read.
+ *   Internal error: Oops: 0000000096000005 [#1] PREEMPT SMP
+ *   pc : is_kdp_protect_addr+0x60/0xbc
+ *   lr : susfs_status_proc_show+0x290/0x498 [susfs_samsung_lkm]
+ *
+ * (ESR 0x96000005 = data abort from EL1, translation fault level 1.)  That is a panic on
+ * a plain `cat`, and it took the module's own post-mount.sh down with it, so:
+ *
+ *   - is_kdp_protect_addr() is NEVER called.  Its address is still reported, because
+ *     knowing the symbol exists is what tells an operator which firmware they are on.
+ *   - is_rkp_ro_buffer() is a pure comparison against two globals - disassembled on
+ *     5.15.197 and 6.1.162, both are `ldr` from the image's own .data, `cmp`, `ret`, with
+ *     no load through the argument - but it is still only called when the operator asks
+ *     with rkp_query_call=1, because reading this node must never be able to fault on a
+ *     firmware nobody has disassembled yet.
+ *
+ * `ro=-1` / `kdp=-1` therefore mean "not queried", which is different from 0 ("queried,
+ * not protected").
  */
 static bool (*susfs_rkp_ro_buffer_fn)(u64 addr);
 static int (*susfs_rkp_kdp_protect_fn)(unsigned long addr);
+
+/* 0 = report the addresses only (default); 1 = also ask is_rkp_ro_buffer().  Neither value
+ * makes the is_kdp_protect_addr() call - see above. */
+static int rkp_query_call;
+module_param_named(rkp_query_call, rkp_query_call, int, 0644);
+MODULE_PARM_DESC(rkp_query_call,
+                 "1 = also call is_rkp_ro_buffer() for the status node's ro= field; the is_kdp_protect_addr() query is never called because it faults on retail firmware");
 
 static const char *const susfs_rkp_probe_name[] = {
     "sys_call_table",
@@ -439,12 +461,21 @@ static void susfs_rkp_query_init(void)
         SUSFS_LOGI("rkp query: this kernel exposes neither is_rkp_ro_buffer nor is_kdp_protect_addr\n");
         return;
     }
-    SUSFS_LOGI("rkp query: ro_buffer=%s kdp_protect=%s\n",
+    /* SUSFS_LOGN: why kdp= is always -1 has to survive enable_log=0, because "the query is
+     * missing" and "the query would fault" otherwise look identical in the node. */
+    SUSFS_LOGN("rkp query: ro_buffer=%s kdp_protect=%s (kdp query not called: it walks a bitmap that is unmapped for kernel addresses on retail firmware)\n",
                susfs_rkp_ro_buffer_fn ? "yes" : "no",
                susfs_rkp_kdp_protect_fn ? "yes" : "no");
 }
 
-/* -1 means "that query is not available on this kernel", which is different from 0. */
+/* -1 = not queried, which is different from 0 = queried and not protected. */
+static int susfs_rkp_ro_value(unsigned long a)
+{
+    if (!susfs_rkp_ro_buffer_fn || !READ_ONCE(rkp_query_call))
+        return -1;
+    return susfs_rkp_ro_buffer_fn(a) ? 1 : 0;
+}
+
 static void susfs_rkp_query_show(struct seq_file *m)
 {
     int i;
@@ -462,9 +493,9 @@ static void susfs_rkp_query_show(struct seq_file *m)
 
         if (!a)
             continue;
-        seq_printf(m, "rkp_%s=%px ro=%d kdp=%d\n", susfs_rkp_probe_name[i], (void *)a,
-                   susfs_rkp_ro_buffer_fn ? (int)susfs_rkp_ro_buffer_fn(a) : -1,
-                   susfs_rkp_kdp_protect_fn ? susfs_rkp_kdp_protect_fn(a) : -1);
+        /* kdp is always -1: the query faults on retail firmware, see the comment above. */
+        seq_printf(m, "rkp_%s=%px ro=%d kdp=-1\n", susfs_rkp_probe_name[i], (void *)a,
+                   susfs_rkp_ro_value(a));
     }
 }
 

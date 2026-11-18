@@ -81,10 +81,12 @@ bool susfs_hide_modules_active(void)
 	return n_hide_modules > 0;
 }
 
-/* Reconcile the /sys/module/<name> rules with the list: one rule per listed name.  Process context. */
-static void hide_modules_sync_sysfs(void)
+/* One reconcile pass.  Returns how many listed names could not be registered, so the caller can
+ * tell "nothing to do" from "a module is not loaded yet".  Process context. */
+static int hide_modules_sync_sysfs_once(void)
 {
 	char path[64];
+	int failed = 0;
 	int i;
 
 	/* sus_path_del_path() is a no-op for a name that was never registered. */
@@ -102,6 +104,7 @@ static void hide_modules_sync_sysfs(void)
 		if (rc) {
 			/* Not fatal: the /proc/modules line is filtered with or without a sysfs directory (-ENOENT: not loaded yet). */
 			atomic_inc(&n_sysfs_rules_failed);
+			failed++;
 			SUSFS_LOGI("hide_modules: %s: no sus_path rule (%d%s)\n", path, rc,
 				rc == -ENOENT ? " - not loaded, so its sysfs directory does not exist yet" : "");
 			continue;
@@ -110,7 +113,68 @@ static void hide_modules_sync_sysfs(void)
 			hide_modules[i], MODULE_NAME_LEN);
 		atomic_inc(&n_sysfs_rules_added);
 	}
+	return failed;
 }
+
+/* -ENOENT here means "that module is not in the kernel yet", and a name can be listed long before
+ * its module is: a temporary-root setup injects kernelsu.ko after boot, and ksud applies its
+ * hidden_modules list from the loader's post-mount stage.  One pass would leave that module's
+ * /sys/module directory visible for the rest of the boot.
+ *
+ * MODULE_STATE_LIVE is raised by do_init_module() after mod_sysfs_setup(), i.e. once
+ * /sys/module/<name> exists, so the pass is driven by the event instead of a timer. */
+/* hide_modules_applied[] has no lock of its own: the command handler and the notifier both rewrite
+ * it.  Serialise the whole pass. */
+static DEFINE_MUTEX(hide_modules_sync_lock);
+
+/* Reconcile the /sys/module/<name> rules with the list: one rule per listed name.  Process context. */
+static void hide_modules_sync_sysfs(void)
+{
+	mutex_lock(&hide_modules_sync_lock);
+	hide_modules_sync_sysfs_once();
+	mutex_unlock(&hide_modules_sync_lock);
+}
+
+/* The notifier runs inside do_init_module(), so it resolves no path and takes no inode lock there:
+ * it queues the pass.  The pending flag is what makes the coalescing safe: a load that lands while a
+ * pass is running cannot be dropped by schedule_work() returning false, because the work re-runs
+ * once more when the flag is set. */
+static atomic_t hide_modules_reconcile_pending = ATOMIC_INIT(0);
+
+static void hide_modules_reconcile_work(struct work_struct *w)
+{
+	do {
+		atomic_set(&hide_modules_reconcile_pending, 0);
+		hide_modules_sync_sysfs();
+	} while (atomic_read(&hide_modules_reconcile_pending));
+}
+
+static DECLARE_WORK(hide_modules_reconcile, hide_modules_reconcile_work);
+
+static int hide_modules_module_notify(struct notifier_block *nb,
+				      unsigned long val, void *data)
+{
+	struct module *mod = data;
+
+	if (val == MODULE_STATE_GOING) {
+		char path[64];
+
+		/* Matched by path string, so this needs no filesystem lookup and is safe here.  A rule
+		 * left behind would pin the old inode and, after a reload, point at a stale one. */
+		snprintf(path, sizeof(path), "/sys/module/%s", mod->name);
+		sus_path_del_path(path);
+		return NOTIFY_DONE;
+	}
+	if (val == MODULE_STATE_LIVE && READ_ONCE(n_hide_modules)) {
+		atomic_set(&hide_modules_reconcile_pending, 1);
+		schedule_work(&hide_modules_reconcile);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block hide_modules_module_nb = {
+	.notifier_call = hide_modules_module_notify,
+};
 
 /* Parse @val into @dst and return the count, or a negative errno.  Separators are spaces, commas and tabs, so both the
  * insmod form (hide_modules=a,b) and the /proc form (a b) work.  @buf is 1136 bytes and the caller below is checked against
@@ -912,6 +976,9 @@ int susfs_hide_syms_init(void)
 	else
 		hide_modules_command("add " SUSFS_LKM_MODULE_NAME, false);
 	hide_modules_sync_sysfs();
+	/* A module that loads later (a temporary-root injection) gets its /sys/module rule from here. */
+	if (register_module_notifier(&hide_modules_module_nb))
+		pr_warn("susfs_hide_syms: register_module_notifier failed - a module loaded after this point keeps its /sys/module directory\n");
 
 	/* The runtime control node: created only when the LSM layer that hides it is installed, so an unprotected
 	 * world-writable node cannot exist (same shape as the other control nodes - see susfs_control_node_allowed()). */
@@ -961,6 +1028,9 @@ void susfs_hide_syms_exit(void)
 	}
 	modules_op_target = NULL;
 	kallsyms_op_target = NULL;
+	unregister_module_notifier(&hide_modules_module_nb);
+	cancel_work_sync(&hide_modules_reconcile);
+
 	/* The /sys/module rules are ours: drop them here, not in sus_path's teardown - this layer cleans up what it registered. */
 	hide_modules_commit(hide_modules_applied, 0);
 	hide_modules_sync_sysfs();

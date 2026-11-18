@@ -2,28 +2,15 @@
 /*
  * susfs_samsung_cred.c - credential references through Samsung's KDP helpers.
  *
- * A Samsung kernel keeps a credential's usecount and its non_rcu flag in memory that is protected
- * at EL2, so the plain inline get_cred()/put_cred() this module compiles out of <linux/cred.h>
- * write to a protected page.  That is not a failed write: it is the fault RMG recorded as the
- * original S25U panic (a generic inline put_cred() in ksu_mark_running_process_locked), and it is
- * why KernelSU's Samsung patch routes every credential release through
- * ksu_samsung_kdp_put_cred() - the same shape this file repeats for susfs.
+ * A Samsung kernel keeps a cred's usecount and non_rcu flag in memory protected at EL2, so the plain
+ * inline get_cred()/put_cred() write to a protected page - the fault behind the original S25U panic.
+ * Samsung's <linux/cred.h> answers those two fields with the kdp_* helpers, which are in kallsyms,
+ * so resolving them by name is enough and nothing has to be exported.
  *
- * Samsung's own <linux/cred.h> answers those two fields with kdp_usecount_inc() /
- * kdp_usecount_dec_and_test() / kdp_set_cred_non_rcu(), and those symbols are in the kernel's
- * kallsyms - measured as `T` in the S24U ZI1 symbol table (24u/ko-build/24u_symtab.txt:47166-47169).
- * Resolving them by name is therefore enough; nothing has to be exported for us.
- *
- * sus_path is the only place in this module that takes or drops a credential reference of its own.
- * override_creds() and revert_creds() are the kernel's own functions, so they already use Samsung's
- * implementation and are not touched here; the two read-only uses of current_cred() (sus_mount.c,
- * susfs_open_redirect.c) never touch a refcount.  Everywhere else, the standard inline pair is
- * exactly right, and on a kernel without the helpers - a non-Samsung one, or a Samsung one built
- * with KDP off - that is what this file falls back to, which is upstream's behaviour verbatim.
- *
- * All-or-nothing: one missing helper puts the whole pair back on the standard path, because a
- * get_cred() that incremented through KDP and a put_cred() that decremented inline would leave the
- * counter somewhere neither implementation agrees on.
+ * sus_path is the only place here that takes or drops its own reference; everywhere else the inline
+ * pair is right, and a kernel without the helpers falls back to it, i.e. upstream's behaviour.
+ * All-or-nothing: a get through KDP with a put inline would leave the counter somewhere neither
+ * implementation agrees on.
  */
 
 #include <linux/kernel.h>
@@ -71,8 +58,7 @@ void susfs_samsung_cred_init(void)
 		"kdp_usecount_dec_and_test");
 #endif
 
-	/* A name that resolves to a data symbol would be called as code, and the __nocfi wrapper
-	 * below is exactly what keeps kCFI from catching that.  Reject anything outside the text. */
+	/* A data symbol would be called as code, and __nocfi keeps kCFI from catching that. */
 	if (kdp_usecount_inc_fn && !kernel_text_address((unsigned long)kdp_usecount_inc_fn))
 		kdp_usecount_inc_fn = NULL;
 	if (kdp_set_cred_non_rcu_fn && !kernel_text_address((unsigned long)kdp_set_cred_non_rcu_fn))
@@ -81,8 +67,7 @@ void susfs_samsung_cred_init(void)
 		kdp_usecount_dec_fn = NULL;
 
 	if (!kdp_usecount_inc_fn || !kdp_set_cred_non_rcu_fn || !kdp_usecount_dec_fn) {
-		/* Not a degradation worth warning about on every non-Samsung kernel: the standard
-		 * path is what upstream uses and what this module did before this file existed. */
+		/* Not a degradation worth warning about: this is what upstream does. */
 		SUSFS_LOGI("susfs: Samsung KDP credential helpers absent (%px/%px/%px) - "
 			   "using the standard credential path\n",
 			   (void *)kdp_usecount_inc_fn, (void *)kdp_set_cred_non_rcu_fn,
@@ -90,9 +75,8 @@ void susfs_samsung_cred_init(void)
 		return;
 	}
 
-	/* WRITE_ONCE, matching the READ_ONCE in the pair below: this flag is what publishes the three
-	 * addresses resolved above, and the module marks both sides of such a flag even where the
-	 * ordering is already given by init running before any hook that uses the pair is armed. */
+	/* WRITE_ONCE pairs with the READ_ONCE in get/put_cred below: this flag publishes the three
+	 * addresses resolved above. */
 	WRITE_ONCE(samsung_cred_ready, true);
 	SUSFS_LOGI("susfs: Samsung KDP credential helpers resolved (inc=%px non_rcu=%px dec=%px)\n",
 		   (void *)kdp_usecount_inc_fn, (void *)kdp_set_cred_non_rcu_fn,
@@ -100,11 +84,8 @@ void susfs_samsung_cred_init(void)
 }
 
 /*
- * Every call through a resolved kernel address carries __nocfi, and is noinline so LTO cannot
- * fold the wrapper back into an instrumented caller - the same shape ksu_umount_gate.c uses for
- * susfs_ksu_umount_ask().  kCFI checks the type id at an indirect call site, and a helper that
- * was compiled without one (or whose signature differs by a word) turns the call into a kernel
- * panic instead of a failed call.  Measured on this kernel: CONFIG_CFI_CLANG=y.
+ * __nocfi, and noinline so LTO cannot fold the wrapper into an instrumented caller: a CFI-checked
+ * indirect call to a helper compiled without a type id is a panic, not a failed call.
  */
 static __nocfi noinline void susfs_kdp_usecount_inc(struct cred *cred)
 {
@@ -132,8 +113,7 @@ const struct cred *susfs_samsung_get_cred(const struct cred *cred)
 	if (!c || !READ_ONCE(samsung_cred_ready))
 		return get_cred(cred);
 
-	/* get_cred() is get_new_cred() plus `non_rcu = 0`, and on this kernel both of those
-	 * fields are the protected ones - so both go through KDP. */
+	/* get_cred() is get_new_cred() plus non_rcu = 0, and both fields are the protected ones. */
 	susfs_kdp_set_cred_non_rcu(c, 0);
 	susfs_kdp_usecount_inc(c);
 	return c;
@@ -151,15 +131,13 @@ void susfs_samsung_put_cred(const struct cred *cred)
 		return;
 	}
 
-	/* __put_cred() only when the count reached zero, exactly as put_cred() does - the kernel
-	 * frees the credential and its ucounts there, which is the half KDP does not replace. */
+	/* __put_cred() only at zero, as put_cred() does - freeing is the half KDP does not replace. */
 	if (susfs_kdp_usecount_dec_and_test(c))
 		__put_cred(c);
 }
 
 #else /* !SUSFS_SAMSUNG_NO_PATCH_TEXT */
 
-/* Not the Samsung target: keep upstream's inline pair, and keep the header's contract. */
 void susfs_samsung_cred_init(void)
 {
 }

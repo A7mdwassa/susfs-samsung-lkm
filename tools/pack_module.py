@@ -2,12 +2,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Pack a flashable KernelSU module for the Samsung LKM build.
 
-This is the Samsung packer, not the upstream one: the module id, the loader
-scripts, the module.prop and the provenance schema all describe the late-load
-SUSFS loader for Samsung RKP kernels, and the ZIP carries the two binaries the
-scripts call (`susfs_insmod` and `susfs_probe`) plus the probe's source, because
-the probe is GPL and is built from this tree rather than shipped as a blob.
-
 Every .ko in --ko-dir is bundled and listed in `kmis`; the loader picks the one
 matching the device kernel at boot.
 """
@@ -20,10 +14,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Every entry is stamped with this instead of its on-disk mtime: the ZIP is a
-# build artifact and two packs of the same inputs must hash the same, otherwise
-# the sha256 in samsung.lock.json identifies the moment of packing and not the
-# build.  1980-01-01 00:00 is the earliest timestamp the ZIP format can store.
+# A build artifact: two packs of the same inputs must hash the same.  1980-01-01
+# is the earliest timestamp the ZIP format can store.
 FIXED_MTIME = (1980, 1, 1, 0, 0, 0)
 
 
@@ -40,12 +32,10 @@ def zip_writestr(z, arcname, data):
     info.compress_type = zipfile.ZIP_DEFLATED
     z.writestr(info, data)
 
-# The KMIs this tree builds.  The loader reads the same list from `kmis` inside
-# the ZIP, so a KMI added here must also be buildable by _build_all.sh.
+# The loader reads the same list from `kmis` inside the ZIP.
 SUPPORTED_KMIS = ("android13-5.15", "android14-6.1", "android15-6.6")
 
-# The scripts the module needs on the device.  late-load.sh is the entry point
-# post-fs-data.sh used to be; the trampoline is what uninstall.sh runs.
+# The scripts the module needs on the device.
 SCRIPTS = (
     "customize.sh",
     "emulated-soft-reboot.sh",
@@ -102,9 +92,8 @@ def main():
     insmod = Path(args.insmod)
     probe = Path(args.probe)
     log = Path(args.log)
-    # The build writes <kmi>_susfs_samsung_lkm.ko; the ZIP stores the KMI the
-    # loader's kmi.sh expects, which is the same string with the module name
-    # moved in front of it.
+    # The build writes <kmi>_susfs_samsung_lkm.ko; the ZIP stores
+    # susfs_samsung_lkm-<kmi>.ko.
     kos = sorted(ko_dir.glob("*_susfs_samsung_lkm.ko"))
     if not kos:
         raise SystemExit(f"no <kmi>_susfs_samsung_lkm.ko in {ko_dir}")
@@ -113,9 +102,8 @@ def main():
             raise SystemExit(f"{what} not found: {path}")
 
     kmis = [p.name[: -len("_susfs_samsung_lkm.ko")] for p in kos]
-    # A build that failed on one KMI leaves the other .ko files in --ko-dir, and
-    # a ZIP missing a KMI boots into "no module for this kernel" on that device
-    # with nothing in the log to explain it.  Refuse to pack a partial set.
+    # A failed KMI leaves the others in --ko-dir; a partial ZIP boots into
+    # "no module for this kernel" with nothing in the log to explain it.
     missing = [k for k in SUPPORTED_KMIS if k not in kmis]
     if missing:
         raise SystemExit(f"missing .ko for {', '.join(missing)} in {ko_dir} "
@@ -142,8 +130,7 @@ def main():
         "supported_kmis": kmis,
         "ddk_images": ddk_images,
         "build_flag": "SUSFS_SAMSUNG_NO_PATCH_TEXT=1",
-        # The loader and the probe are both built from this tree; the probe's
-        # source ships with the ZIP so the binary stays rebuildable.
+        # The probe's source ships too, so the binary stays rebuildable.
         "assets_sha256": {p.name: sha256(p) for p in kos}
         | {"susfs_insmod": sha256(insmod), "susfs_probe": sha256(probe)},
     }
