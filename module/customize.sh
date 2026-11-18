@@ -7,6 +7,11 @@ REAL_KERNEL=$(cat /proc/sys/kernel/osrelease) || abort "Cannot read real kernel 
 KMI=$(select_kmi "$REAL_KERNEL" "$MODPATH") \
   || abort "Unrecognized kernel release: $REAL_KERNEL. No packaged KMI matches it; refusing to guess."
 [ -s "$MODPATH/lib/susfs_samsung_lkm-$KMI.ko" ] || abort "Missing packaged LKM for $KMI."
+
+LKM="$MODPATH/lib/susfs_samsung_lkm-$KMI.ko"
+MODVER=$(sed -n 's/^version=//p' "$MODPATH/module.prop" 2>/dev/null | head -n 1)
+# late-load.sh reads this to tell "installed" from "installed and running".
+printf '%s\n' "${MODVER:-unknown}" > "$MODPATH/.pending"
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/late-load.sh" 0 0 0755
 set_perm "$MODPATH/emulated-soft-reboot.sh" 0 0 0755
@@ -16,6 +21,7 @@ set_perm "$MODPATH/bin/susfs-log" 0 0 0755
 set_perm "$MODPATH/bin/susfs_insmod" 0 0 0755
 set_perm "$MODPATH/lib.sh" 0 0 0755
 set_perm "$MODPATH/post-mount.sh" 0 0 0755
+set_perm "$MODPATH/.pending" 0 0 0644
 set_perm "$MODPATH/trampoline/susfs-lkm-unload.sh" 0 0 0755
 touch "$MODPATH/skip_mount"
 
@@ -33,14 +39,12 @@ fi
 # The initial status is not written here: ksud copies the ZIP's module.prop over the installed one
 # after this script runs.  It ships as module.prop's description and post-mount.sh replaces it.
 
-ui_print "- Loader only: nothing is loaded during installation."
-ui_print "- Selected kernel KMI: $KMI (arm64). Vendor ABI compatibility is not guaranteed."
-ui_print "- Samsung (RKP-safe) LKM builds: no text/rodata patching."
-ui_print "- Activates on a KernelSU soft reboot (the manager prefers one in late-load mode),"
-ui_print "  or on the next 'ksud late-load' of the CVE flow - either way right after kernelsu.ko."
-ui_print "- A hard reboot does NOT activate it: KernelSU itself is late-loaded on this setup."
-ui_print "- Uninstall unloads SUSFS on the soft reboot that applies it, and so does disable:"
-ui_print "  KernelSU runs no script of a disabled module, so one small hook is installed in"
-ui_print "  /data/adb/post-fs-data.d/ to reach this module's unload hook"
-ui_print "  (trampoline/susfs-lkm-unload.sh). Nothing else is put outside the module directory."
-ui_print "- Do not stack this with a built-in SUSFS or another SUSFS LKM."
+ANDROID=${KMI%%-*}
+
+ui_print ""
+ui_print "- SUSFS ${MODVER:-unknown} (arm64) - Android ${ANDROID#android}, kernel ${KMI#*-}"
+ui_print "- Installed. Nothing is loaded yet: reboot to activate it."
+ui_print "  With late-load root use the manager's soft reboot; a full power"
+ui_print "  cycle can skip the load."
+ui_print "- If an older version was already running, reboot to switch to this one."
+ui_print "- Do not install a second SUSFS (built-in or another module)."

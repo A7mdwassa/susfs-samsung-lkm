@@ -6,6 +6,7 @@
 # run finds the existing interface in the probe and leaves it alone.
 MODDIR=${0%/*}
 umask 077
+PENDING="$MODDIR/.pending"
 exec > "$MODDIR/load.log" 2>&1
 echo "SUSFS load: stage=${SUSFS_STAGE:-late-load} $(date)"
 
@@ -31,7 +32,15 @@ echo "Selected kernel KMI: $KMI"
 "$MODDIR/bin/susfs_probe"
 RESULT=$?
 case "$RESULT" in
-  0) echo "SUSFS already detected; leaving it untouched."; exit 0 ;;
+  0)
+    if [ -f "$PENDING" ]; then
+      echo "SUSFS is running, but it is the build from before this install."
+      echo "  installed: $(cat "$PENDING")"
+      echo "A loaded module keeps running until the next boot. Reboot to switch to it."
+    else
+      echo "SUSFS already detected; leaving it untouched."
+    fi
+    exit 0 ;;
   10) ;;
   *) echo "Cannot safely establish SUSFS absence (probe=$RESULT); refusing load."; exit 1 ;;
 esac
@@ -47,3 +56,4 @@ echo "Loaded via susfs_insmod"
 
 "$MODDIR/bin/susfs_probe" || { echo "Load returned success but protocol probe failed."; exit 1; }
 echo "SUSFS detected after loading. No rules were applied by this module."
+rm -f "$PENDING"

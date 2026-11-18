@@ -6,8 +6,6 @@ Every .ko in --ko-dir is bundled and listed in `kmis`; the loader picks the one
 matching the device kernel at boot.
 """
 import argparse
-import hashlib
-import json
 from pathlib import Path
 import re
 import zipfile
@@ -47,10 +45,6 @@ SCRIPTS = (
 TRAMPOLINE = "trampoline/susfs-lkm-unload.sh"
 
 
-def sha256(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def module_prop(tag):
     """The tree's module.prop with the version line replaced by the release tag.
 
@@ -79,10 +73,6 @@ def main():
                     help="path to the susfs-log collector script")
     ap.add_argument("--tag", required=True, help="release tag, used as the module version")
     ap.add_argument("--out", required=True, help="output ZIP path")
-    ap.add_argument("--sha", default="", help="commit the module was built from")
-    ap.add_argument("--run-id", default="", help="build workflow run id")
-    ap.add_argument("--ddk-images", default="",
-                    help="file holding the JSON list of DDK image references")
     args = ap.parse_args()
     # module.prop is one key per line, so a newline in the tag would add a line of its own.
     if not args.tag or any(ord(c) < 0x20 for c in args.tag):
@@ -114,27 +104,6 @@ def main():
             raise SystemExit(f"unexpected KMI name {kmi!r} in {ko_dir}: expected "
                              f"android<release>-<kernel>_susfs_samsung_lkm.ko")
 
-    ddk_images = []
-    if args.ddk_images:
-        ddk_images = json.loads(Path(args.ddk_images).read_text())
-        if not isinstance(ddk_images, list):
-            raise SystemExit(f"ddk images file is not a JSON list: {args.ddk_images}")
-
-    provenance = {
-        "repository": "https://github.com/yettocom/susfs-lkm-L-L-module",
-        "tag": args.tag,
-        "github_sha": args.sha or None,
-        "github_run_id": int(args.run_id) if args.run_id.isdigit() else None,
-        "architecture": "arm64",
-        "load_stage": "late-load",
-        "supported_kmis": kmis,
-        "ddk_images": ddk_images,
-        "build_flag": "SUSFS_SAMSUNG_NO_PATCH_TEXT=1",
-        # The probe's source ships too, so the binary stays rebuildable.
-        "assets_sha256": {p.name: sha256(p) for p in kos}
-        | {"susfs_insmod": sha256(insmod), "susfs_probe": sha256(probe)},
-    }
-
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as z:
@@ -150,9 +119,7 @@ def main():
             zip_write(z, p, "lib/susfs_samsung_lkm-" + kmi + ".ko")
         zip_write(z, ROOT / "tools" / "susfs_probe.c", "source/susfs_probe.c")
         zip_write(z, ROOT / "LICENSE", "LICENSE")
-        zip_writestr(z, "provenance.json", json.dumps(provenance, indent=2) + "\n")
     print(out)
-    print("sha256:", sha256(out))
 
 
 if __name__ == "__main__":
