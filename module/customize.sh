@@ -19,13 +19,9 @@ set_perm "$MODPATH/post-mount.sh" 0 0 0755
 set_perm "$MODPATH/trampoline/susfs-lkm-unload.sh" 0 0 0755
 touch "$MODPATH/skip_mount"
 
-# The unload an UNINSTALL needs is uninstall.sh's job - the soft reboot that applies one runs
-# on_post_fs_data() and prune_modules() lives there - so nothing has to be installed outside the
-# module directory for that.  A DISABLE is different: KernelSU runs no script of a disabled module
-# ("<dir> is disabled, skip", userspace/ksud/src/module.rs), so the only way "disable" can unload
-# the kernel module is an entry point outside the module directory.  That is the single file
-# installed below; all of its logic lives in this module (trampoline/susfs-lkm-unload.sh), and
-# uninstall.sh removes it again.  See README.md, "Flashing as a KernelSU module".
+# KernelSU runs no script of a disabled module, so "disable" can only unload the kernel module from
+# an entry point outside the module directory - the one file installed below.  uninstall.sh removes
+# it again.
 POSTFS_DIR=/data/adb/post-fs-data.d
 if mkdir -p "$POSTFS_DIR" && cp -f "$MODPATH/trampoline/susfs-lkm-unload.sh" \
      "$POSTFS_DIR/susfs-lkm-unload.sh"; then
@@ -34,11 +30,8 @@ else
   ui_print "- warning: $POSTFS_DIR is not writable; disable will not unload the LKM"
 fi
 
-# The "installed but not activated" status is NOT written here: ksud copies the ZIP's module.prop
-# over the installed one after customize.sh has run (module.rs: move the staged dir into place), so
-# anything written here is discarded.  It is therefore shipped as this module's description - see
-# module.prop, which starts life as 0.571024% - and the first post-mount.sh run replaces it with
-# the live status.  See lib.sh's status_refresh for the ladder.
+# The initial status is not written here: ksud copies the ZIP's module.prop over the installed one
+# after this script runs.  It ships as module.prop's description and post-mount.sh replaces it.
 
 ui_print "- Loader only: nothing is loaded during installation."
 ui_print "- Selected kernel KMI: $KMI (arm64). Vendor ABI compatibility is not guaranteed."

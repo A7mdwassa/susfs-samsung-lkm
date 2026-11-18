@@ -2845,7 +2845,7 @@ int sus_path_init(void)
         return rc;
     }
     SUSFS_LOGI("sus_path: getattr hook inserted ahead of the chain (node %px)\n",
-            (void *)sus_path_getattr_hook.entry);
+            susfs_lsm_hook_target(&sus_path_getattr_hook));
 
     rc = ksu_register_lsm_hook(&sus_path_perm_hook);
     if (rc) {
@@ -2856,7 +2856,7 @@ int sus_path_init(void)
         return rc;
     }
     SUSFS_LOGI("sus_path: perm hook inserted ahead of the chain (node %px)\n",
-            (void *)sus_path_perm_hook.entry);
+            susfs_lsm_hook_target(&sus_path_perm_hook));
 
     /* Name-based and metadata operations: without these an app that can write the parent directory
      * can delete or rename a hidden file, and a hidden file can still be probed or modified through
@@ -2886,7 +2886,7 @@ int sus_path_init(void)
                         extra[i]->head_name, rc);
             } else {
                 SUSFS_LOGI("sus_path: %s hook inserted ahead of the chain (node %px)\n",
-                        extra[i]->head_name, (void *)extra[i]->entry);
+                        extra[i]->head_name, susfs_lsm_hook_target(extra[i]));
             }
         }
         if (n_lsm_ext_fail)

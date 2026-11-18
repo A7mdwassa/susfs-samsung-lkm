@@ -40,16 +40,17 @@ Build: `./build.sh`, which builds all three KMIs inside the DDK container.
 
 ## Module status
 
-The description shown in the manager's module list is the live status (decided by
+The description on the manager's module card shows the current state (the ladder is
 `status_refresh()` in `module/lib.sh`):
 
-| Status | Meaning |
+| State | Meaning |
 |---|---|
-| `Worldline Shifting...` | disabled / pending removal; or installed but never activated |
-| `< 0%` | a load was attempted and did not take; or the ko is in the kernel with zero layers armed |
-| `1.0485%` | partially armed; or status unreadable |
-| `1.048596%` | fully armed on the branch route |
-| `1.130205%` | fully armed on the table route |
+| `Worldline Shifting...` | freshly installed, never activated |
+| `< 0%` | disabled / pending removal; or left behind by an uninstall |
+| `0.571024%` | a load was attempted and did not land; or the ko is in the kernel with nothing armed |
+| `0.409431%` | partially armed; or the state cannot be read |
+| `1.130205%` | every layer armed, but not on the branch-patch route |
+| `1.048596%` | every layer armed, on the branch-patch route |
 
 ## License
 
