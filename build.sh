@@ -34,6 +34,12 @@ build() {
             KBUILD_MODPOST_WARN=1 modules -j16 2>&1 |
             grep -E "error|warning|LD \[M\]" | tail -40 || true
         strings /src/kernel/susfs_samsung_lkm.ko | grep -m1 vermagic= || true
+        # A module-directory clean (M=) only reaches /src/kernel itself: objects under
+        # kernel/HooKern and kernel/kallrecon/lib survive it.  Sweep them here so the tree
+        # is clean after every build -- the ko itself is harvested by the caller.
+        find /src/kernel -type f \( -name "*.o" -o -name ".*.cmd" -o -name "*.mod" \
+            -o -name "*.mod.c" -o -name "modules.order" -o -name "Module.symvers" \) -delete
+        rm -rf /src/kernel/.tmp_versions
     '
 
     if [ ! -f "$SRC/kernel/susfs_samsung_lkm.ko" ]; then
