@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * sus_mount_policy.c - sus_mount hide decisions
  */
@@ -12,7 +12,7 @@
 #include "sus_mount_policy.h"
 
 bool __nocfi noinline sus_mount_is_ours(struct mount *r, unsigned int id_min,
-                                        sus_mount_prefix_fn prefix)
+										sus_mount_prefix_fn prefix)
 {
 	if ((unsigned int)r->mnt_id >= id_min)
 		return true;

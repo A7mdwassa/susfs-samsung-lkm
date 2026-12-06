@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * susfs_avc_spoof.c - hide the KernelSU su domain from SELinux AVC audit logs (SUSFS AVC_LOG_SPOOFING), LKM port: upstream
  * prints a priv_app context in place of the su domain, hiding the "denied { ... } tcontext=u:r:su:s0" lines that root-hiding
@@ -23,7 +23,8 @@
 #include "ksu_allow_gate.h"	/* the control-node gate is su's own */
 
 /* module_param overrides for the two domains: the default su domain is the SukiSU variant ("ksu"), stock
- * KernelSU uses "su".  The sid is resolved at init time via security_secctx_to_secid(). */
+ * KernelSU uses "su".  The sid is resolved at init time via security_secctx_to_secid().
+ */
 static char avc_su_ctx[128] = "u:r:ksu:s0";
 static char avc_priv_app_ctx[128] = "u:r:priv_app:s0:c512,c768";
 module_param_string(avc_su_ctx, avc_su_ctx, sizeof(avc_su_ctx), 0644);
@@ -47,7 +48,8 @@ static bool avc_registered;
  *
  * avc_audit_post_callback is static and LTO-inlined into
  * slow_avc_audit (noinline), so its kallsyms symbol is a leftover; slow_avc_audit has a real out-of-line copy.
- * This handler runs in interrupt context (no sleep), so it only rewrites the register. */
+ * This handler runs in interrupt context (no sleep), so it only rewrites the register.
+ */
 static atomic_t avc_hit_count = ATOMIC_INIT(0);
 static atomic_t avc_enter_count = ATOMIC_INIT(0);
 
@@ -67,13 +69,15 @@ static int avc_audit_post_pre(struct kprobe *kp, struct pt_regs *regs)
 
 	/* Either sid unresolved means no spoofing at all: a 0 must not match (it is a real sid
 	 * value here), and writing 0 over a real one makes security_sid_to_context() fail, so
-	 * audit prints "scontext=???" - louder than the domain name being hidden. */
+	 * audit prints "scontext=???" - louder than the domain name being hidden.
+	 */
 	if (!avc_su_sid || !avc_priv_app_sid)
 		return 0;
 
 	/* BOTH ends.  The records a root detector greps for are the ones the su domain CAUSES -
 	 * "avc: denied ... scontext=u:r:ksu:s0" - and there the su sid is the SOURCE; rewriting
-	 * tsid alone left every one of those lines intact. */
+	 * tsid alone left every one of those lines intact.
+	 */
 	if ((u32)regs->regs[AVC_SSID_REG] == avc_su_sid) {
 		regs->regs[AVC_SSID_REG] = avc_priv_app_sid;
 		hit = true;
@@ -100,13 +104,15 @@ static struct kprobe kp_avc = {
  * probe's bottom half `if (kps[i]->addr)`, so the breakpoint then survives the unload with its
  * handler pointing into freed module text.  Two independent entries reach avc_register()
  * (/proc/susfs_avc_spoof and the supercall, which runs in each caller's task_work), which is the
- * same shape sus_mount_ctl_lock and or_lock were added for. */
+ * same shape sus_mount_ctl_lock and or_lock were added for.
+ */
 static DEFINE_MUTEX(avc_ctl_lock);
 
 /* Set by susfs_avc_spoof_exit() while it holds the lock; registration refuses afterwards.  The
  * /proc node holds no module reference, so a write already inside avc_proc_write() can reach
  * avc_register() during teardown and install the probe again after it was disarmed - its handler
- * would then point into a module that is about to be freed. */
+ * would then point into a module that is about to be freed.
+ */
 static bool avc_exiting;
 
 static int avc_register(void)
@@ -123,7 +129,8 @@ static int avc_register(void)
 		return 0;
 	}
 	/* The handler would bail out on every call, so report it here instead of arming a probe
-	 * that can never spoof anything. */
+	 * that can never spoof anything.
+	 */
 	if (!avc_su_sid || !avc_priv_app_sid) {
 		mutex_unlock(&avc_ctl_lock);
 		pr_warn("avc_spoof: su_sid=%u priv_app_sid=%u - both contexts must resolve against this device's policy (override with avc_su_ctx=/avc_priv_app_ctx=)\n",
@@ -135,7 +142,8 @@ static int avc_register(void)
 		/* The failure that matters is reported to the caller, but the address the kernel
 		 * resolved is already in the struct: without this the retry a later enable makes
 		 * would be refused with -EINVAL (see susfs_kprobe.h).  Safe under the lock - no
-		 * other task can be holding a successful registration of this probe. */
+		 * other task can be holding a successful registration of this probe.
+		 */
 		susfs_kp_forget_addr(&kp_avc);
 		mutex_unlock(&avc_ctl_lock);
 		return rc;
@@ -148,7 +156,8 @@ static int avc_register(void)
 
 /* Caller must hold avc_ctl_lock.  Kept separate from avc_unregister() because the exit path has to
  * do the disarm and "refuse further registration" in ONE critical section - something the /proc
- * write path (which also disarms, but must stay re-enablable) must not do. */
+ * write path (which also disarms, but must stay re-enablable) must not do.
+ */
 static void avc_unregister_locked(void)
 {
 	if (!avc_registered)
@@ -156,11 +165,13 @@ static void avc_unregister_locked(void)
 	unregister_kprobe(&kp_avc);
 	/* A successful unregister leaves .addr set (only a probe that was never on a list gets it
 	 * cleared), so "disarmed" has to mean it here too: writing 0 and then 1 is the documented
-	 * way to restart the spoof, and it used to end with the hook permanently gone. */
+	 * way to restart the spoof, and it used to end with the hook permanently gone.
+	 */
 	susfs_kp_forget_addr(&kp_avc);
 	avc_registered = false;
 	/* Reported only for a real disarm: writing '0' when nothing was armed (or a second disable)
-	 * used to be silent and must stay silent. */
+	 * used to be silent and must stay silent.
+	 */
 	SUSFS_LOGI("susfs_avc_spoof: hook removed\n");
 }
 
@@ -179,14 +190,10 @@ static int avc_proc_show(struct seq_file *m, void *v)
 	return 0;
 }
 
-static int avc_proc_open(struct inode *inode, struct file *file)
-{
 	/* 0777 is deliberate (the ENOENT contract comes from sus_path's hidden set, not from the mode), so
-	 * refuse non-root callers here too - see the note in susfs_enable_log.c's log_proc_open(). */
-	if (!susfs_control_visible())
-		return -ENOENT;
-	return single_open(file, avc_proc_show, NULL);
-}
+	 * refuse non-root callers here too - see the note in susfs_enable_log.c's log_proc_open().
+	 */
+	SUSFS_PROC_ONE_OPEN(avc_proc, avc_proc_show)
 
 static ssize_t avc_proc_write(struct file *file, const char __user *buf,
 			      size_t len, loff_t *off)
@@ -218,7 +225,8 @@ static ssize_t avc_proc_write(struct file *file, const char __user *buf,
 		pr_warn("avc_spoof: enable failed %d\n", rc);
 		/* Reported to the writer: a switch that did not take effect must not come back as a
 		 * complete write.  Success still returns len, the same contract kstat_proc_write()
-		 * states for its own commands. */
+		 * states for its own commands.
+		 */
 		return rc;
 	}
 	return len;
@@ -254,7 +262,8 @@ int susfs_avc_spoof_init(void)
 		avc_su_sid, avc_su_ctx, avc_priv_app_sid, avc_priv_app_ctx);
 
 	/* Only the /proc node is optional: avc_register() installs the hook whenever the feature is switched
-	 * on, supercall included.  0777 so DAC passes and sus_path's LSM layer gets to answer ENOENT. */
+	 * on, supercall included.  0777 so DAC passes and sus_path's LSM layer gets to answer ENOENT.
+	 */
 	if (susfs_control_node_allowed()) {
 		avc_proc_entry = proc_create("susfs_avc_spoof", 0777, NULL,
 					     &avc_proc_ops);
@@ -272,7 +281,8 @@ int susfs_avc_spoof_init(void)
 void susfs_avc_spoof_exit(void)
 {
 	/* One critical section for "no more registrations" and the disarm: a /proc write holds no
-	 * module reference and can be inside avc_proc_write() right now. */
+	 * module reference and can be inside avc_proc_write() right now.
+	 */
 	mutex_lock(&avc_ctl_lock);
 	avc_exiting = true;
 	avc_unregister_locked();

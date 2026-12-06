@@ -1,34 +1,15 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+// SPDX-License-Identifier: GPL-2.0-only
 /*
- * susfs_create_gate.c - answer the create family the way an absent name would
+ * susfs_create_gate.c - answer the create family the way an absent name would.
  *
- * Issue #115: sus_path hides a path on every read path, but the create family
- * (mkdirat/symlinkat/mknodat/linkat) used to answer EEXIST, because
- * filename_create() returns EEXIST as soon as the lookup finds a positive
- * dentry - before may_create() checks the parent's write permission.  Nothing
- * registered in the LSM chain can run first.
- *
- * These four entries are therefore replaced at the syscall table (the same
- * fp-hook layer the stat family uses).  When the name resolves to an inode
- * sus_path hides FROM THIS CALLER, the entry answers -EACCES, which is what an
- * absent name produces when the parent is not writable (the case the issue
- * measured).  Everything else - absent names, visible callers, missing
- * arguments - is handed to the kernel's own entry unchanged.
- *
- * It deliberately does not create anything: the dcache whiteout work (which
- * would make the kernel itself take the absent path) is not ready to carry
- * this, and a rule here must not be turned into a file on disk.
- *
- * Side channels considered:
- *  - errno: EACCES for a non-writable parent is what an absent name answers.
- *    A writable parent would make an absent name succeed; that difference is
- *    still there and is documented, not hidden.
- *  - time/cache: the hit path used to skip may_create()'s permission check, so
- *    it ran the same lookup parent permission check the absent path runs and
- *    throws the answer away.
- *  - linkat: the OLD path is checked too (an absent old name answers ENOENT);
- *    a hidden old path answering the new-path EACCES would let a caller link a
- *    hidden inode out of hiding.
+ * filename_create() answers EEXIST for a positive dentry before may_create() checks the parent,
+ * so no LSM hook can hide a path from mkdirat/symlinkat/mknodat/linkat (issue #115).  These four
+ * sys_call_table entries answer -EACCES when the name resolves to an inode sus_path hides from
+ * this caller - what an absent name produces on a non-writable parent.  Everything else goes to
+ * the kernel unchanged, and nothing is ever created (the dcache whiteout work is not ready).
+ * Side channels: a writable parent still shows the difference, the hit path runs and discards the
+ * parent permission check, and linkat checks the OLD name too so a hidden inode cannot be linked
+ * out of hiding.
  */
 
 #include <linux/kernel.h>
@@ -45,7 +26,8 @@
 
 /* The AArch32 table numbers (arch/arm/tools/syscall.tbl); the native ones come
  * from __NR_*.  Kept spelled out for the same reason susfs_fp_hook.h spells the
- * compat indexes out: the two tables do not share a numbering. */
+ * compat indexes out: the two tables do not share a numbering.
+ */
 #define COMPAT_MKNODAT_NR	324
 #define COMPAT_MKDIRAT_NR	323
 #define COMPAT_SYMLINKAT_NR	331
@@ -110,7 +92,8 @@ static __nocfi noinline long create_wrap_linkat(const struct pt_regs *regs)
 {
 	/* linkat(olddfd, oldname, newdfd, newname, flags): both ends matter.  An
 	 * absent old name answers ENOENT; a hidden old name must not let a caller
-	 * link the hidden inode out under a visible name. */
+	 * link the hidden inode out under a visible name.
+	 */
 	susfs_syscall_fn_t orig = create_orig(SUSFS_CREATE_LINKAT);
 
 	if (!orig)
@@ -201,8 +184,15 @@ int susfs_create_gate_init(void)
 	int i;
 
 	rc = susfs_create_vfs_init();
-	if (rc)
-		return rc;
+	if (rc < 0) {
+		/* Not fatal.  An entry that faults inside the kernel is worse than an absent entry:
+		 * the create family simply keeps the kernel's own answer (upstream issue #232).
+		 */
+		pr_warn("create_gate: not ready (%d) - the create family keeps the kernel's own answer\n", rc);
+		return 0;
+	}
+	if (rc == SUSFS_CREATE_VFS_FALLBACK)
+		pr_info("create_gate: lookup_one_len fallback in use\n");
 
 	BUILD_BUG_ON(ARRAY_SIZE(create_hooks) != SUSFS_CREATE_COUNT);
 	for (i = 0; i < (int)ARRAY_SIZE(create_hooks); i++) {
@@ -214,7 +204,8 @@ int susfs_create_gate_init(void)
 
 	/* Unconditional: a supercall can add a rule before/after this layer, so the
 	 * entries must be there whenever the module is.  An entry that cannot be
-	 * installed leaves the others working and the kernel's own answer in place. */
+	 * installed leaves the others working and the kernel's own answer in place.
+	 */
 	for (i = 0; i < (int)ARRAY_SIZE(create_hooks); i++) {
 		struct susfs_fp_hook *h = &create_hooks[i];
 

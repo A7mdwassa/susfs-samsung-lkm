@@ -2,8 +2,9 @@
 /*
  * susfs_samsung_cred.c - credential references through Samsung's KDP helpers.
  *
- * A Samsung kernel keeps a cred's usecount and non_rcu flag in memory protected at EL2, so the plain
- * inline get_cred()/put_cred() write to a protected page - the fault behind the original S25U panic.
+ * A Samsung kernel keeps a cred's usecount and non_rcu flag in memory protected at EL2, so
+ * the plain inline get_cred()/put_cred() write to a protected page - the fault behind the
+ * original S25U panic.
  * Samsung's <linux/cred.h> answers those two fields with the kdp_* helpers, which are in kallsyms,
  * so resolving them by name is enough and nothing has to be exported.
  *
@@ -68,15 +69,15 @@ void susfs_samsung_cred_init(void)
 
 	if (!kdp_usecount_inc_fn || !kdp_set_cred_non_rcu_fn || !kdp_usecount_dec_fn) {
 		/* Not a degradation worth warning about: this is what upstream does. */
-		SUSFS_LOGI("susfs: Samsung KDP credential helpers absent (%px/%px/%px) - "
-			   "using the standard credential path\n",
+		SUSFS_LOGI("susfs: Samsung KDP credential helpers absent (%px/%px/%px) - using the standard credential path\n",
 			   (void *)kdp_usecount_inc_fn, (void *)kdp_set_cred_non_rcu_fn,
 			   (void *)kdp_usecount_dec_fn);
 		return;
 	}
 
 	/* WRITE_ONCE pairs with the READ_ONCE in get/put_cred below: this flag publishes the three
-	 * addresses resolved above. */
+	 * addresses resolved above.
+	 */
 	WRITE_ONCE(samsung_cred_ready, true);
 	SUSFS_LOGI("susfs: Samsung KDP credential helpers resolved (inc=%px non_rcu=%px dec=%px)\n",
 		   (void *)kdp_usecount_inc_fn, (void *)kdp_set_cred_non_rcu_fn,

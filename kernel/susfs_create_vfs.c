@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * susfs_create_vfs.c - VFS primitives for the create gate
  */
@@ -30,16 +30,30 @@
 
 static struct filename *(*create_getname_fn)(const char __user *name, int flags, int *empty);
 static void (*create_putname_fn)(struct filename *name);
+/* Every tree this module ships for (5.15, 6.1, 6.6) has the 5.12-era helper:
+ * `static int filename_parentat(int dfd, struct filename *name, ...)` and fs/namei.c says
+ * "Note: this does not consume name".  The struct-filename-returning form upstream switched
+ * to (commit 3b4c4ad) belongs to trees where the helper consumes the name and hands back
+ * ERR_PTR(); using it here would read the errno as a pointer, drop the caller's reference on
+ * success and putname() a freed name on failure.  Keep the kernel's own contract.
+ */
 static int (*create_filename_parentat_fn)(int dfd, struct filename *name,
                                           unsigned int flags, struct path *parent,
                                           struct qstr *last, int *type,
                                           const struct path *root);
 static struct dentry *(*create_lookup_one_qstr_excl_fn)(const struct qstr *name,
-                                                        struct dentry *base,
-                                                        unsigned int flags);
+														struct dentry *base,
+														unsigned int flags);
+/* lookup_one_qstr_excl() is missing on some 5.15 trees (upstream issue #232: the pointer stayed
+ * NULL and the create path called it).  lookup_one_len() is the same single-component lookup
+ * through a helper every supported tree exports, and the qstr already carries what it needs, so it
+ * is the fallback rather than a second mechanism.
+ */
+static struct dentry *(*create_lookup_one_len_fn)(const char *name,
+                                                  struct dentry *base, int len);
 static char *(*create_d_path_fn)(const struct path *path, char *buf, int buflen);
 static int (*create_security_path_mkdir_fn)(const struct path *path,
-                                            struct dentry *dentry, umode_t mode);
+											struct dentry *dentry, umode_t mode);
 static void (*create_done_path_create_fn)(struct path *path, struct dentry *dentry);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
 static int (*create_vfs_mkdir_fn)(struct mnt_idmap *idmap, struct inode *dir,
@@ -60,29 +74,34 @@ int susfs_create_vfs_init(void)
 	create_putname_fn = (void *)find_kernel_symbol_exact("putname");
 	if (!create_getname_fn || !create_putname_fn) {
 		pr_warn("create_gate: missing getname_flags/putname - the create family keeps answering the kernel's own way\n");
-		return -ENOENT;
+		return SUSFS_CREATE_VFS_UNAVAILABLE;
 	}
 
 	create_filename_parentat_fn = (void *)find_kernel_symbol_exact("filename_parentat");
 	if (!create_filename_parentat_fn)
 		create_filename_parentat_fn = (void *)find_kernel_symbol_exact("__filename_parentat");
 	create_lookup_one_qstr_excl_fn = (void *)find_kernel_symbol_exact("lookup_one_qstr_excl");
+	if (!create_lookup_one_qstr_excl_fn)
+		create_lookup_one_len_fn = (void *)find_kernel_symbol_exact("lookup_one_len");
 	create_d_path_fn = (void *)find_kernel_symbol_exact("d_path");
 	create_security_path_mkdir_fn = (void *)find_kernel_symbol_exact("security_path_mkdir");
 	create_done_path_create_fn = (void *)find_kernel_symbol_exact("done_path_create");
 	create_vfs_mkdir_fn = (void *)find_kernel_symbol_exact("vfs_mkdir");
 	create_takeover_ready = create_filename_parentat_fn &&
-				create_lookup_one_qstr_excl_fn &&
+				(create_lookup_one_qstr_excl_fn || create_lookup_one_len_fn) &&
 				create_done_path_create_fn &&
 				create_vfs_mkdir_fn;
-	if (!create_takeover_ready)
-		pr_warn("create_gate: mkdirat takeover unavailable (parentat=%px lookup_one=%px done_path_create=%px vfs_mkdir=%px)\n",
+	if (!create_takeover_ready) {
+		pr_warn("create_gate: mkdirat takeover unavailable (parentat=%px lookup_one_qstr_excl=%px lookup_one_len=%px done_path_create=%px vfs_mkdir=%px)\n",
 			create_filename_parentat_fn, create_lookup_one_qstr_excl_fn,
-			create_done_path_create_fn, create_vfs_mkdir_fn);
-	else
-		SUSFS_LOGI("create_gate: mkdirat takeover armed (path_mkdir=%s)\n",
-			   create_security_path_mkdir_fn ? "yes" : "no");
-	return 0;
+			create_lookup_one_len_fn, create_done_path_create_fn,
+			create_vfs_mkdir_fn);
+		return SUSFS_CREATE_VFS_UNAVAILABLE;
+	}
+	SUSFS_LOGI("create_gate: mkdirat takeover armed (path_mkdir=%s, lookup=%s)\n",
+		   create_security_path_mkdir_fn ? "yes" : "no",
+		   create_lookup_one_qstr_excl_fn ? "lookup_one_qstr_excl" : "lookup_one_len");
+	return create_lookup_one_qstr_excl_fn ? SUSFS_CREATE_VFS_OK : SUSFS_CREATE_VFS_FALLBACK;
 }
 
 static __nocfi noinline struct filename *create_getname(const char __user *name)
@@ -154,14 +173,21 @@ static __nocfi noinline int create_parentat(int dfd, struct filename *name,
 					     struct path *parent, struct qstr *last,
 					     int *type)
 {
+	/* Returns the kernel's errno and does not consume `name`: op->name stays ours and
+	 * susfs_create_vfs_end() releases it exactly once on both paths.
+	 */
 	return create_filename_parentat_fn(dfd, name, 0, parent, last, type, NULL);
 }
 
 static __nocfi noinline struct dentry *create_lookup_excl(const struct qstr *last,
 							  struct dentry *parent)
 {
-	return create_lookup_one_qstr_excl_fn(last, parent,
-					      LOOKUP_CREATE | LOOKUP_EXCL);
+	if (create_lookup_one_qstr_excl_fn)
+		return create_lookup_one_qstr_excl_fn(last, parent,
+						      LOOKUP_CREATE | LOOKUP_EXCL);
+
+	/* lookup_one_len() wants the parent's inode lock, which both callers hold. */
+	return create_lookup_one_len_fn(last->name, parent, (int)last->len);
 }
 
 struct susfs_create_op *susfs_create_vfs_begin(int dfd, const char __user *path,
@@ -255,14 +281,23 @@ int susfs_create_vfs_status(struct susfs_create_op *op,
 		view->state = SUSFS_CREATE_ST_NOT_NAME;
 		return 1;
 	}
-	if (op->state != CREATE_OP_LOCKED)
+	if (op->state != CREATE_OP_LOCKED) {
+		memset(view, 0, sizeof(*view));
+		view->state = SUSFS_CREATE_ST_ERROR;
 		return op->err ? op->err : 0;
-	if (!d_is_positive(op->dentry))
+	}
+	if (!d_is_positive(op->dentry)) {
+		memset(view, 0, sizeof(*view));
+		view->state = SUSFS_CREATE_ST_ABSENT;
 		return 0;
+	}
 
 	inode = d_inode(op->dentry);
-	if (!inode)
+	if (!inode) {
+		memset(view, 0, sizeof(*view));
+		view->state = SUSFS_CREATE_ST_ABSENT;
 		return 0;
+	}
 	memset(view, 0, sizeof(*view));
 	view->state = SUSFS_CREATE_ST_EXISTS;
 	view->ino = inode->i_ino;
@@ -372,7 +407,8 @@ static __nocfi noinline void create_done_path(struct path *path, struct dentry *
 
 /* Commit only the mkdir shape for now.  The security hook runs first, then vfs_mkdir();
  * done_path_create() consumes the parent lock, mount write reference and dentry, so
- * those held bits are cleared here even when the mkdir itself failed. */
+ * those held bits are cleared here even when the mkdir itself failed.
+ */
 int susfs_create_vfs_commit(struct susfs_create_op *op, umode_t mode)
 {
 	int rc;

@@ -41,4 +41,13 @@ int susfs_rkp_branch_patch_callthru(void *dst, void *src, void **callthru);
 /* Callable entry for the function that was branch-patched, or NULL if it was not. */
 void *susfs_rkp_get_stub(void *fn);
 
+/*
+ * Write @len bytes from @src to @dst through the kernel's own text patcher, the same
+ * aarch64_insn_patch_text this file resolves for the branch route and HooKern writes through.
+ * @len must be a multiple of 4 and at most 16.
+ * Returns -EOPNOTSUPP when this kernel's kallsyms does not carry the patcher, so a caller knows to
+ * fall back rather than treat it as a failed write.
+ */
+int susfs_kernel_insn_patch(void *dst, const void *src, size_t len);
+
 #endif /* __SUSFS_RKP_H */

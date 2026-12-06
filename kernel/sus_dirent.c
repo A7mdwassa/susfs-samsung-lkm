@@ -1,28 +1,16 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * sus_dirent.c - answer getdents64 without ever writing a hidden name.
  *
- * sus_path_dirent_filter() runs after the syscall has filled the caller's buffer, and two
- * public detectors read that directly:
- *
- *   - a chunk whose records are all hidden has no honest answer, so the rewrite leaves one
- *     record with d_ino = 0 and an empty name.  A real filesystem never emits d_ino 0, and
- *     a 64-byte buffer puts one record per chunk, so the placeholder is handed over alone.
- *   - the rewrite is copy_to_user()/clear_user() over memory the caller still owns.  A second
- *     thread flipping it PROT_NONE and back faults the scrub, and the "filtering would be
- *     worse than not filtering" fallback then returns the chunk UNFILTERED.
- *
- * Both follow from rewriting the caller's buffer, so this layer does not rewrite it.  It runs
- * iterate_dir() with its own filldir, which simply does not emit a hidden name: nothing is
- * written, so there is nothing to scrub, nothing to fault, and an all-hidden stretch just
- * continues to the next entry inside the same call - which is what the kernel does anyway.
- *
- * iterate_dir() is EXPORT_SYMBOL and carries i_rwsem, f_pos, fsnotify and the LSM check, so
- * only filldir64()'s record layout is reimplemented here (fs/readdir.c).
- *
- * Both native and compat directory layouts are handled here.  This is deliberately shared by
- * native getdents64, compat getdents64 (which uses the same linux_dirent64 layout), and compat
- * getdents, so no ABI falls back to the post-hoc user-buffer scrub.
+ * sus_path_dirent_filter() rewrote the caller's buffer after the syscall, and two detectors read
+ * that: an all-hidden chunk was left with one d_ino = 0 / empty-name record (a real filesystem
+ * never emits d_ino 0), and a second thread flipping the buffer PROT_NONE made the scrub fault,
+ * which fell back to returning the chunk unfiltered.
+ * Nothing is rewritten here: iterate_dir() runs with our own filldir that simply does not emit
+ * hidden names - nothing to scrub, nothing to fault, and an all-hidden stretch continues to the
+ * next entry inside the same call.  iterate_dir() is EXPORT_SYMBOL and carries i_rwsem, f_pos,
+ * fsnotify and the LSM check, so only filldir64()'s record layout is reimplemented.
+ * Shared by native getdents64 and both compat variants.
  */
 
 #include <linux/version.h>
@@ -89,9 +77,19 @@ module_param(prefilter, bool, 0644);
 static atomic_t n_sd_calls = ATOMIC_INIT(0);
 static atomic_t n_sd_hidden = ATOMIC_INIT(0);
 
+/* The prefilter, not the post-hoc filter, is what answers a listing on these kernels, so
+ * these are the counts that say whether it ran and what it dropped.
+ */
+void susfs_sus_dirent_stats(int *calls, int *hidden)
+{
+	*calls = atomic_read(&n_sd_calls);
+	*hidden = atomic_read(&n_sd_hidden);
+}
+
 /* fs/readdir.c's verify_dirent_name(), which is static there - both halves of it: the length bound
  * is the one this used to drop, and the kernel applies the whole check before it writes anything,
- * which is why it is called before the copy below and not after. */
+ * which is why it is called before the copy below and not after.
+ */
 static bool sd_name_ok(const char *name, int len)
 {
 	return len > 0 && len < PATH_MAX && !memchr(name, '/', len);
@@ -115,7 +113,8 @@ static SD_RET sd_filldir(struct dir_context *ctx, const char *name, int namlen,
 	 * name is not a NUL the comparison simply misses - i.e. the hidden name IS written to the
 	 * caller, which is the one thing this layer exists to prevent.  Copy it out and terminate it
 	 * first; a name that cannot be one (too long for NAME_MAX, or rejected by
-	 * verify_dirent_name()) is not matched here and falls into the check below. */
+	 * verify_dirent_name()) is not matched here and falls into the check below.
+	 */
 	if (namlen > 0 && namlen <= NAME_MAX) {
 		memcpy(nbuf, name, namlen);
 		nbuf[namlen] = 0;
@@ -141,7 +140,8 @@ static SD_RET sd_filldir(struct dir_context *ctx, const char *name, int namlen,
 	/* After the room check, where compat_filldir() has it: a first entry that both overflows
 	 * the 32-bit d_ino and does not fit answers EINVAL there, and testing the ino first
 	 * answered EOVERFLOW instead.  Any later entry hides the difference anyway, because the
-	 * tail fixup overwrites buf->error with the byte count. */
+	 * tail fixup overwrites buf->error with the byte count.
+	 */
 	if (buf->compat && ino > (u64)U32_MAX) {
 		buf->error = -EOVERFLOW;
 		return SD_STOP;
@@ -155,7 +155,8 @@ static SD_RET sd_filldir(struct dir_context *ctx, const char *name, int namlen,
 
 	/* Same order as filldir64(): the previous record learns this entry's position.  With
 	 * prev_reclen 0 that write lands on this record and is overwritten by the next entry,
-	 * or by the tail fixup below. */
+	 * or by the tail fixup below.
+	 */
 	if (buf->compat) {
 		if (put_user((u32)offset, &((struct sd_dirent_compat __user *)prev)->d_off) ||
 		    put_user((u32)ino, &((struct sd_dirent_compat __user *)dirent)->d_ino) ||
@@ -223,7 +224,8 @@ __nocfi bool susfs_dirent_prefilter(const struct pt_regs *regs, long *out,
 	 * `clamp((unsigned int)ctx->count, PAGE_SIZE, max)`, overlayfs hands it to the lower layer.
 	 * Left at 0 it means "no room": fuse silently clamps back to one page per call (the pre-6.16
 	 * behaviour, measurably different from stock) and overlayfs passes 0 down.  Filled here and
-	 * kept in step in sd_filldir(). */
+	 * kept in step in sd_filldir().
+	 */
 	buf.ctx.count = (int)count;
 #endif
 
@@ -237,7 +239,8 @@ __nocfi bool susfs_dirent_prefilter(const struct pt_regs *regs, long *out,
 	 * shared fd both start from the same f_pos and the listing repeats itself - measured
 	 * at 414 duplicates in 846 records before this was here.  The kernel only takes the
 	 * lock when file_count() > 1; taking it whenever the mode bit is set is the same lock
-	 * in the same order (f_pos_lock, then i_rwsem inside iterate_dir), minus the fast path. */
+	 * in the same order (f_pos_lock, then i_rwsem inside iterate_dir), minus the fast path.
+	 */
 	if (f->f_mode & FMODE_ATOMIC_POS) {
 		mutex_lock(&f->f_pos_lock);
 		pos_locked = true;

@@ -120,6 +120,20 @@ enum hk_inline_state {
 	HK_INLINE_COLLISION,		/* a live hook owns part of the window */
 };
 
+/*
+ * where an install or a restore stopped.  The two text stores in this engine take
+ * different paths - module memory goes through the fixmap helper, kernel text
+ * through the kernel primitive - so a bare error code cannot say which one
+ * failed; on Samsung only the kernel-text store is the one RKP watches.
+ */
+enum hk_inline_stage {
+	HK_STAGE_NONE = 0,
+	HK_STAGE_RELO,		/* the displaced window was refused */
+	HK_STAGE_TRAMP,		/* writing the trampoline in module memory */
+	HK_STAGE_TEXT,		/* writing the detour into kernel text */
+	HK_STAGE_RESTORE,	/* writing the saved bytes back */
+};
+
 struct hk_inline_probe {
 	unsigned long addr;	/* resolver result, 0 when unresolved */
 	unsigned long target;	/* entry a hook would patch, branch chain followed */

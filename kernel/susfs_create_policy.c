@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * susfs_create_policy.c - create gate policy
  */
@@ -17,9 +17,11 @@
 #include "sus_path_match.h"
 #include "ksu_umount_gate.h"
 #include "ksu_allow_gate.h"
+#include "susfs_spuid.h"
 
 /* P2d opt-in: take the absent mkdir through the op commit instead of the
- * kernel entry.  Default off until the hidden-absent rules are defined. */
+ * kernel entry.  Default off until the hidden-absent rules are defined.
+ */
 static int create_commit;
 module_param(create_commit, int, 0644);
 
@@ -32,7 +34,12 @@ static void create_view_fill_caller(struct susfs_create_view *v)
 {
 	v->caller_uid = current_uid().val;
 	v->caller_is_app = susfs_is_current_proc_umounted_app();
-	v->caller_is_su = susfs_control_visible();
+	v->caller_filter_enabled = susfs_spuid_ready();
+	if (v->caller_filter_enabled) {
+		rcu_read_lock();
+		v->caller_allowed = susfs_is_uid_allowed_for_sus_path(v->caller_uid);
+		rcu_read_unlock();
+	}
 	v->control_visible = susfs_control_visible();
 	v->hide_from_apps = sus_path_hide_from_apps();
 }
@@ -121,11 +128,17 @@ bool susfs_create_name_hidden(int dfd, const char __user *path,
 	v.kind = kind;
 	v.link_old = link_old;
 	create_view_fill_caller(&v);
-	susfs_create_vfs_path(op, v.path, sizeof(v.path));
+	if (susfs_create_vfs_path(op, v.path, sizeof(v.path))) {
+		/* Without the path the rule match below cannot see the target: fail closed. */
+		hidden = true;
+		goto out;
+	}
 
 	rc = create_view_decide(&v, &d);
-	if (rc)
+	if (rc) {
+		hidden = true;
 		goto out;
+	}
 	if (d.need_parent_permission)
 		susfs_create_vfs_parent_permission_op(op);
 

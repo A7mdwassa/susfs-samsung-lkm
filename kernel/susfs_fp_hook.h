@@ -12,13 +12,15 @@ struct pt_regs;
 
 /* The kernel's own syscall entry type: on arm64 a table entry is a function that
  * takes the caller's registers.  Kept as our own typedef so this file does not
- * depend on <asm/syscall.h> being reachable. */
+ * depend on <asm/syscall.h> being reachable.
+ */
 typedef long (*susfs_syscall_fn_t)(const struct pt_regs *regs);
 
 struct susfs_fp_hook {
 	/* Index into sys_call_table, or -1 when this syscall has no native arm64 entry at
 	 * all (see nr_compat).  A hook with nr < 0 sets nr_compat or it has nothing to
-	 * patch, which susfs_fp_install() refuses outright. */
+	 * patch, which susfs_fp_install() refuses outright.
+	 */
 	int nr;					/* __NR_* */
 	/* Index into compat_sys_call_table; 0 = this hook has no 32-bit entry.
 	 * The two tables do NOT share a numbering and the same number is a DIFFERENT
@@ -29,14 +31,16 @@ struct susfs_fp_hook {
 	 * compat access below goes through this field and never through nr.
 	 * There is deliberately no "0 = the same number as nr" shorthand: it would put an
 	 * implicit NATIVE number into a compat index, which is the exact mistake this field
-	 * exists to prevent, so every compat index is written out instead. */
+	 * exists to prevent, so every compat index is written out instead.
+	 */
 	int nr_compat;
 	const char *name;			/* our wrapper, for logs */
 	const char *sym;			/* the kernel's wrapper symbol, for logs */
 	susfs_syscall_fn_t wrapper;		/* what we put into the table */
 	/* Optional 32-bit wrapper.  The compat table takes the same number of arguments but
 	 * the syscall entry and its original differ; a native wrapper must not be used there
-	 * when a compat one exists.  NULL means the native wrapper is also valid for compat. */
+	 * when a compat one exists.  NULL means the native wrapper is also valid for compat.
+	 */
 	susfs_syscall_fn_t wrapper_compat;
 	susfs_syscall_fn_t *orig_slot;		/* where the wrapper reads the original */
 	susfs_syscall_fn_t orig;		/* the entry we replaced */
@@ -46,7 +50,8 @@ struct susfs_fp_hook {
 	 * reach is exactly why the compat kprobes exist.
 	 * nr_compat alone decides whether this side exists: a separate "also patch compat"
 	 * bool would be a second way of asking the same question, and the two could disagree
-	 * (a hook marked compat whose nr_compat is 0, i.e. with no number to patch with). */
+	 * (a hook marked compat whose nr_compat is 0, i.e. with no number to patch with).
+	 */
 	susfs_syscall_fn_t *orig_slot_compat;	/* where a wrapper reads the compat original */
 	susfs_syscall_fn_t orig_compat;		/* the compat entry we replaced */
 };
@@ -57,14 +62,17 @@ int susfs_fp_init(void);
 unsigned long susfs_fp_syscall_table(void);
 
 /* Same for the 32-bit table, 0 when this kernel has none: a diagnostic wants to print what
- * an entry holds, and it cannot reach the compat table through the native one. */
+ * an entry holds, and it cannot reach the compat table through the native one.
+ */
 unsigned long susfs_fp_compat_syscall_table(void);
 
 int susfs_fp_install(struct susfs_fp_hook *h);
+int susfs_fp_install_quiet(struct susfs_fp_hook *h);
 void susfs_fp_remove(struct susfs_fp_hook *h);
 
 /* Blocks until no CPU can still be inside a wrapper; call before the module text
- * may go away (i.e. once, after all entries are restored). */
+ * may go away (i.e. once, after all entries are restored).
+ */
 void susfs_fp_drain(void);
 
 /* Prints table[nr] next to the plain and the .cfi_jt symbol for one entry. */

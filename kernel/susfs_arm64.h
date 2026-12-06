@@ -23,7 +23,8 @@
 #define SUSFS_ARM64_PACIBSP	0xd503237fu
 
 /* Neither is a landing pad: the first ends a function body so a scan cannot walk into the next
- * one, the second is the single `blr x20` invoke_syscall() reaches every __arm64_sys_* through. */
+ * one, the second is the single `blr x20` invoke_syscall() reaches every __arm64_sys_* through.
+ */
 #define SUSFS_ARM64_RET		0xd65f03c0u
 #define SUSFS_ARM64_BLR_X20	0xd63f0280u
 
@@ -34,7 +35,8 @@ static inline bool susfs_arm64_is_pac(u32 insn)
 }
 
 /* The four words an indirect CALL may branch to, as upstream's fp_has_landing_pad().  A mask would
- * also accept plain 'bti' and 'bti j', and a BLR onto those raises a branch-type exception. */
+ * also accept plain 'bti' and 'bti j', and a BLR onto those raises a branch-type exception.
+ */
 static inline bool susfs_arm64_insn_is_landing_pad(u32 insn)
 {
 	switch (insn) {

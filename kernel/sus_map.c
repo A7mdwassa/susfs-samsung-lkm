@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * sus_map.c - hide mmapped real files from /proc/<pid>/maps (SUSFS SUS_MAP).
  *
@@ -6,7 +6,7 @@
  * show_map_vma()/show_smap() skip the line, the smaps_rollup() loop skip the vma it
  * accumulates and pagemap_read() skip the chunk covering such a vma.  An LKM cannot add a
  * flag bit, so: a listing layer (kprobes on show_map_vma/show_smap, vma = regs->regs[1],
- * skip the line with regs->pc = x30) plus a page-walk layer for the two listings it cannot
+ * skip the line with susfs_kp_skip_call()) plus a page-walk layer for the two listings it cannot
  * reach (smaps_rollup, pagemap).  smaps_rollup is deliberately NOT probed directly (see
  * "the sentinel") and the skip is gated like upstream's, apps only (see "the read gate").
  */
@@ -41,8 +41,8 @@
 #define SUS_MAP_MAX 64
 
 struct sus_map_entry {
-    unsigned long target_ino;
-    dev_t target_dev;
+	unsigned long target_ino;
+	dev_t target_dev;
 };
 
 static struct sus_map_entry map_entries[SUS_MAP_MAX];
@@ -62,7 +62,8 @@ static bool sus_map_smap_armed;
  * only advances under the lock with the appended slot.  Deletion clears target_ino back to 0
  * (never target_dev), so a reader that saw the old ino also saw its own dev instead of a
  * cleared wildcard.  The lock itself is for concurrent writers, which would otherwise
- * fill one slot and silently drop a rule while both report success. */
+ * fill one slot and silently drop a rule while both report success.
+ */
 static DEFINE_SPINLOCK(map_table_lock);
 
 /* temporary interface: insmod susfs_samsung_lkm.ko map_ino=<n> hides that inode */
@@ -72,134 +73,136 @@ module_param_named(map_ino, param_map_ino, ulong, 0644);
 /* dev==0 means "any filesystem": only the map_ino parameter can pick that. */
 static int sus_map_add_full(unsigned long ino, dev_t dev, bool *added)
 {
-    unsigned long flags;
-    int i, rc = 0;
+	unsigned long flags;
+	int i, rc = 0;
 
-    *added = false;
-    if (!ino)
-        return -EINVAL;
+	*added = false;
+	if (!ino)
+		return -EINVAL;
 
-    spin_lock_irqsave(&map_table_lock, flags);
-    for (i = 0; i < nmap; i++) {
-        if (map_entries[i].target_ino == ino && map_entries[i].target_dev == dev) {
-            spin_unlock_irqrestore(&map_table_lock, flags);
-            return 0;
-        }
-        if (map_entries[i].target_ino)
-            continue;
-        WRITE_ONCE(map_entries[i].target_dev, dev);
-        smp_store_release(&map_entries[i].target_ino, ino);
-        *added = true;
-        spin_unlock_irqrestore(&map_table_lock, flags);
-        return 0;
-    }
-    if (nmap < SUS_MAP_MAX) {
-        WRITE_ONCE(map_entries[nmap].target_dev, dev);
-        smp_store_release(&map_entries[nmap].target_ino, ino);
-        smp_store_release(&nmap, nmap + 1);
-        *added = true;
-    } else {
-        rc = -ENOSPC;
-    }
-    spin_unlock_irqrestore(&map_table_lock, flags);
-    return rc;
+	spin_lock_irqsave(&map_table_lock, flags);
+	for (i = 0; i < nmap; i++) {
+		if (map_entries[i].target_ino == ino && map_entries[i].target_dev == dev) {
+			spin_unlock_irqrestore(&map_table_lock, flags);
+			return 0;
+		}
+		if (map_entries[i].target_ino)
+			continue;
+		WRITE_ONCE(map_entries[i].target_dev, dev);
+		smp_store_release(&map_entries[i].target_ino, ino);
+		*added = true;
+		spin_unlock_irqrestore(&map_table_lock, flags);
+		return 0;
+	}
+	if (nmap < SUS_MAP_MAX) {
+		WRITE_ONCE(map_entries[nmap].target_dev, dev);
+		smp_store_release(&map_entries[nmap].target_ino, ino);
+		smp_store_release(&nmap, nmap + 1);
+		*added = true;
+	} else {
+		rc = -ENOSPC;
+	}
+	spin_unlock_irqrestore(&map_table_lock, flags);
+	return rc;
 }
 
 /* A deleted rule leaves a zero inode behind; add_full() reuses that slot, so a script
- * that adds and removes paths does not exhaust the 64 entries. */
+ * that adds and removes paths does not exhaust the 64 entries.
+ */
 static int sus_map_del_full(unsigned long ino, dev_t dev)
 {
-    unsigned long flags;
-    int i, rc = -ENOENT;
+	unsigned long flags;
+	int i, rc = -ENOENT;
 
-    if (!ino)
-        return -EINVAL;
+	if (!ino)
+		return -EINVAL;
 
-    spin_lock_irqsave(&map_table_lock, flags);
-    for (i = 0; i < nmap; i++) {
-        if (map_entries[i].target_ino != ino)
-            continue;
-        if (map_entries[i].target_dev && map_entries[i].target_dev != dev)
-            continue;
-        /* target_ino is the publish word; leave target_dev alone so a reader that
-         * saw the old ino never sees it paired with the dev==0 wildcard. */
-        smp_store_release(&map_entries[i].target_ino, 0);
-        rc = 0;
-        break;
-    }
-    spin_unlock_irqrestore(&map_table_lock, flags);
-    return rc;
+	spin_lock_irqsave(&map_table_lock, flags);
+	for (i = 0; i < nmap; i++) {
+		if (map_entries[i].target_ino != ino)
+			continue;
+		if (map_entries[i].target_dev && map_entries[i].target_dev != dev)
+			continue;
+		/* target_ino is the publish word; leave target_dev alone so a reader that
+		 * saw the old ino never sees it paired with the dev==0 wildcard.
+		 */
+		smp_store_release(&map_entries[i].target_ino, 0);
+		rc = 0;
+		break;
+	}
+	spin_unlock_irqrestore(&map_table_lock, flags);
+	return rc;
 }
 
 static int sus_map_del_exact(unsigned long ino, dev_t dev)
 {
-    unsigned long flags;
-    int i, rc = -ENOENT;
+	unsigned long flags;
+	int i, rc = -ENOENT;
 
-    if (!ino)
-        return -EINVAL;
+	if (!ino)
+		return -EINVAL;
 
-    spin_lock_irqsave(&map_table_lock, flags);
-    for (i = 0; i < nmap; i++) {
-        if (map_entries[i].target_ino != ino || map_entries[i].target_dev != dev)
-            continue;
-        smp_store_release(&map_entries[i].target_ino, 0);
-        rc = 0;
-        break;
-    }
-    spin_unlock_irqrestore(&map_table_lock, flags);
-    return rc;
+	spin_lock_irqsave(&map_table_lock, flags);
+	for (i = 0; i < nmap; i++) {
+		if (map_entries[i].target_ino != ino || map_entries[i].target_dev != dev)
+			continue;
+		smp_store_release(&map_entries[i].target_ino, 0);
+		rc = 0;
+		break;
+	}
+	spin_unlock_irqrestore(&map_table_lock, flags);
+	return rc;
 }
 
 static int sus_map_clear(void)
 {
-    unsigned long flags;
-    int i;
+	unsigned long flags;
+	int i;
 
-    spin_lock_irqsave(&map_table_lock, flags);
-    for (i = 0; i < nmap; i++)
-        smp_store_release(&map_entries[i].target_ino, 0);
-    smp_store_release(&nmap, 0);
-    spin_unlock_irqrestore(&map_table_lock, flags);
-    return 0;
+	spin_lock_irqsave(&map_table_lock, flags);
+	for (i = 0; i < nmap; i++)
+		smp_store_release(&map_entries[i].target_ino, 0);
+	smp_store_release(&nmap, 0);
+	spin_unlock_irqrestore(&map_table_lock, flags);
+	return 0;
 }
 
 static int sus_map_active(void)
 {
-    int i, n = smp_load_acquire(&nmap), active = 0;
+	int i, n = smp_load_acquire(&nmap), active = 0;
 
-    for (i = 0; i < n; i++)
-        if (smp_load_acquire(&map_entries[i].target_ino))
-            active++;
-    return active;
+	for (i = 0; i < n; i++)
+		if (smp_load_acquire(&map_entries[i].target_ino))
+			active++;
+	return active;
 }
 
 static void sus_map_add(unsigned long ino)
 {
-    bool added;
+	bool added;
 
-    sus_map_add_full(ino, 0, &added);
+	sus_map_add_full(ino, 0, &added);
 }
 
 static bool sus_map_lookup(unsigned long ino, dev_t dev)
 {
-    int n = smp_load_acquire(&nmap);
-    int i;
+	int n = smp_load_acquire(&nmap);
+	int i;
 
-    if (!ino)
-        return false;
-    for (i = 0; i < n; i++) {
-        unsigned long e_ino = smp_load_acquire(&map_entries[i].target_ino);
-        dev_t e_dev;
+	if (!ino)
+		return false;
+	for (i = 0; i < n; i++) {
+		unsigned long e_ino = smp_load_acquire(&map_entries[i].target_ino);
+		dev_t e_dev;
 
-        if (!e_ino || e_ino != ino)
-            continue;
-        e_dev = READ_ONCE(map_entries[i].target_dev);
-        if (e_dev && e_dev != dev)
-            continue;
-        return true;
-    }
-    return false;
+		if (!e_ino || e_ino != ino)
+			continue;
+		e_dev = READ_ONCE(map_entries[i].target_dev);
+		if (e_dev && e_dev != dev)
+			continue;
+		return true;
+	}
+	return false;
 }
 
 /* ---- the read gate ----
@@ -210,17 +213,19 @@ static bool sus_map_lookup(unsigned long ino, dev_t dev)
  * TIF_PROC_UMOUNTED is set by the SUSFS-patched KernelSU, which this LKM is not, so the same
  * question is put to KernelSU directly (ksu_umount_gate.h, issue #34); the plain `uid >= 10000`
  * proxy this replaces hid from the manager and from su-granted apps too.
- * Configuration stays ungated: the supercall and map_ino are rule management. */
+ * Configuration stays ungated: the supercall and map_ino are rule management.
+ */
 static bool sus_map_gate_ok(void)
 {
-    return susfs_is_current_proc_umounted_app();
+	return susfs_is_current_proc_umounted_app();
 }
 
 /* Lines dropped by the show_map / show_map_vma / show_smap probes: this is the decision.
  * Kept apart from hide_modules and from n_walk_skip, which is the walk layer that only feeds
  * it - a vendor kernel can have every walk counter moving and this one at zero, which is
  * exactly the fingerprint of an inlined show_map_vma (susfs4ksu-lkm#102).  Declared here
- * because sus_map_skip_vma_pre() below is its first user. */
+ * because sus_map_skip_vma_pre() below is its first user.
+ */
 static atomic_t n_show_hides = ATOMIC_INIT(0);
 
 /* One handler for show_map_vma (maps) and show_smap (smaps) - both are seq_operations
@@ -237,7 +242,8 @@ static atomic_t n_show_hides = ATOMIC_INIT(0);
  * 00000000000000a1", pc sus_map_skip_vma_pre+0x3c, then a panic (uptime 41346.347).
  * Unreachable from a kprobe too: upstream skips the vma *inside* the rollup loop, and
  * smap_gather_stats() is inlined by LTO here (absent from /proc/kallsyms), so only
- * walk_page_range() could be intercepted. */
+ * walk_page_range() could be intercepted.
+ */
 static bool sus_map_hide_vma(struct vm_area_struct *vma, const char *where)
 {
 	struct inode *inode;
@@ -245,7 +251,8 @@ static bool sus_map_hide_vma(struct vm_area_struct *vma, const char *where)
 	if (!sus_map_gate_ok())
 		return false;
 	/* A vma is always a slab object in the linear map; anything below one page is
-	 * not one (also guards the single_open() sentinel). */
+	 * not one (also guards the single_open() sentinel).
+	 */
 	if ((unsigned long)vma < PAGE_SIZE)
 		return false;
 	if (!vma->vm_file)
@@ -277,13 +284,15 @@ static int sus_map_skip_vma_pre(struct kprobe *kp, struct pt_regs *regs)
 
 /* seq_operations.show replacements for maps/smaps.  The originals are the functions
  * whose entry kprobes used to replace the BTI landing pad; calling them from a module
- * wrapper and rewinding seq_file->count keeps the landing pad intact. */
+ * wrapper and rewinding seq_file->count keeps the landing pad intact.
+ */
 static int __nocfi sus_map_show_map_wrap(struct seq_file *m, void *v)
 {
 	if (!m || !sus_map_orig_show)
 		return -EINVAL;
 	/* Decide before running the original, so a hidden vma costs no more than the
-	 * probe version that skipped the body (no timing fingerprint). */
+	 * probe version that skipped the body (no timing fingerprint).
+	 */
 	if (sus_map_hide_vma((struct vm_area_struct *)v, "show_map"))
 		return 0;
 	return sus_map_orig_show(m, v);
@@ -299,13 +308,13 @@ static int __nocfi sus_map_show_smap_wrap(struct seq_file *m, void *v)
 }
 
 static struct kprobe kp_map = {
-    .symbol_name = "show_map_vma",
-    .pre_handler = sus_map_skip_vma_pre,
+	.symbol_name = "show_map_vma",
+	.pre_handler = sus_map_skip_vma_pre,
 };
 
 static struct kprobe kp_map_smap = {
-    .symbol_name = "show_smap",
-    .pre_handler = sus_map_skip_vma_pre,
+	.symbol_name = "show_smap",
+	.pre_handler = sus_map_skip_vma_pre,
 };
 
 /* The outer half of the maps listing.  show_map() is what proc_pid_maps_op points at
@@ -317,10 +326,11 @@ static struct kprobe kp_map_smap = {
  * the outer layer; and because a hit there returns straight to the caller, the inner
  * probe (where it is out of line) never sees the same vma twice.  Both take
  * (struct seq_file *, void *v) with the vma as the second argument, so one handler serves
- * all of them. */
+ * all of them.
+ */
 static struct kprobe kp_map_outer = {
-    .symbol_name = "show_map",
-    .pre_handler = sus_map_skip_vma_pre,
+	.symbol_name = "show_map",
+	.pre_handler = sus_map_skip_vma_pre,
 };
 
 /* ---- the page-walk layer: smaps_rollup and pagemap ----
@@ -344,7 +354,8 @@ static struct kprobe kp_map_outer = {
  * Which of walk_page_range()/walk_page_vma() is the live call site cannot be assumed: with
  * CONFIG_LTO_CLANG_FULL either may be inlined into its caller (invisible to any probe - the
  * wall smap_gather_stats() hit), so both symbols are probed and walk_dbg=1 records every
- * distinct ops pointer with its call count (walk_ops), naming the real caller. */
+ * distinct ops pointer with its call count (walk_ops), naming the real caller.
+ */
 static const void *sus_map_ops_smaps;
 static const void *sus_map_ops_smaps_shmem;
 static const void *sus_map_ops_pagemap;
@@ -359,11 +370,13 @@ static atomic_t n_walk_nofile = ATOMIC_INIT(0);		/* vma has no vm_file */
 static atomic_t n_walk_nomatch = ATOMIC_INIT(0);	/* inode is not a rule */
 static atomic_t n_walk_dbg_left = ATOMIC_INIT(4);
 /* map_files symlink resolutions that were turned into ENOENT.  n_getlink_calls vs
- * n_getlink_skip keeps "the probe ran" apart from "the probe matched". */
+ * n_getlink_skip keeps "the probe ran" apart from "the probe matched".
+ */
 static atomic_t n_map_files_hides = ATOMIC_INIT(0);
 /* The reference map_files_get_link() took for its caller could not be handed to task_work
  * (GFP_ATOMIC or task_work_add): the call is then left as the kernel answered it - visible, but
- * not leaked - and this is the only thing that says so. */
+ * not leaked - and this is the only thing that says so.
+ */
 static atomic_t n_map_files_putfail = ATOMIC_INIT(0);
 static atomic_t n_getlink_calls = ATOMIC_INIT(0);
 static atomic_t n_getlink_skip = ATOMIC_INIT(0);
@@ -380,105 +393,106 @@ static int walk_seen_n;
 
 static void sus_map_note_ops(const void *ops)
 {
-    int i, n = READ_ONCE(walk_seen_n);
+	int i, n = READ_ONCE(walk_seen_n);
 
-    for (i = 0; i < n; i++) {
-        if (READ_ONCE(walk_seen_ops[i]) == ops) {
-            atomic_inc(&walk_seen_cnt[i]);
-            return;
-        }
-    }
-    if (n >= WALK_OPS_MAX)
-        return;
-    WRITE_ONCE(walk_seen_ops[n], ops);
-    atomic_inc(&walk_seen_cnt[n]);
-    smp_store_release(&walk_seen_n, n + 1);
-    SUSFS_LOGI("sus_map: walk ops[%d] = %pS\n", n, ops);
+	for (i = 0; i < n; i++) {
+		if (READ_ONCE(walk_seen_ops[i]) == ops) {
+			atomic_inc(&walk_seen_cnt[i]);
+			return;
+		}
+	}
+	if (n >= WALK_OPS_MAX)
+		return;
+	WRITE_ONCE(walk_seen_ops[n], ops);
+	atomic_inc(&walk_seen_cnt[n]);
+	smp_store_release(&walk_seen_n, n + 1);
+	SUSFS_LOGI("sus_map: walk ops[%d] = %pS\n", n, ops);
 }
 
 static int sus_map_walk_ops_show(char *buf, const struct kernel_param *kp)
 {
-    int i, n = 0, cnt = READ_ONCE(walk_seen_n);
+	int i, n = 0, cnt = READ_ONCE(walk_seen_n);
 
-    for (i = 0; i < cnt; i++)
-        n += scnprintf(buf + n, PAGE_SIZE - n, "%2d %pS\n", i, walk_seen_ops[i]);
-    n += scnprintf(buf + n, PAGE_SIZE - n,
+	for (i = 0; i < cnt; i++)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%2d %pS\n", i, walk_seen_ops[i]);
+	n += scnprintf(buf + n, PAGE_SIZE - n,
                    "counts: page_range=%d page_vma=%d skipped=%d\n",
                    atomic_read(&n_walk_seen), atomic_read(&n_walk_seen_vma),
                    atomic_read(&n_walk_skip));
-    for (i = 0; i < cnt; i++)
-        n += scnprintf(buf + n, PAGE_SIZE - n, "  [%d] n=%d\n", i,
+	for (i = 0; i < cnt; i++)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "  [%d] n=%d\n", i,
                        atomic_read(&walk_seen_cnt[i]));
-    return n;
+	return n;
 }
 static const struct kernel_param_ops sus_map_walk_ops_ops = {
-    .get = sus_map_walk_ops_show,
+	.get = sus_map_walk_ops_show,
 };
 module_param_cb(walk_ops, &sus_map_walk_ops_ops, NULL, 0400);
 
 static void sus_map_resolve_walk_ops(void)
 {
-    if (sus_map_walk_ops_done)
-        return;
-    sus_map_walk_ops_done = true;
+	if (sus_map_walk_ops_done)
+		return;
+	sus_map_walk_ops_done = true;
 
-    sus_map_ops_smaps = (const void *)find_kernel_symbol_exact("smaps_walk_ops");
-    sus_map_ops_smaps_shmem = (const void *)find_kernel_symbol_exact("smaps_shmem_walk_ops");
-    sus_map_ops_pagemap = (const void *)find_kernel_symbol_exact("pagemap_ops");
+	sus_map_ops_smaps = (const void *)find_kernel_symbol_exact("smaps_walk_ops");
+	sus_map_ops_smaps_shmem = (const void *)find_kernel_symbol_exact("smaps_shmem_walk_ops");
+	sus_map_ops_pagemap = (const void *)find_kernel_symbol_exact("pagemap_ops");
 
-    if (!sus_map_ops_smaps && !sus_map_ops_smaps_shmem && !sus_map_ops_pagemap) {
-        pr_warn("sus_map: smaps/pagemap walk ops not found in kallsyms - "
-                "smaps_rollup and pagemap stay unfiltered\n");
-        return;
-    }
-    SUSFS_LOGI("sus_map: walk ops smaps=%px smaps_shmem=%px pagemap=%px\n",
-            sus_map_ops_smaps, sus_map_ops_smaps_shmem, sus_map_ops_pagemap);
+	if (!sus_map_ops_smaps && !sus_map_ops_smaps_shmem && !sus_map_ops_pagemap) {
+		pr_warn("sus_map: smaps/pagemap walk ops not found in kallsyms - "
+				"smaps_rollup and pagemap stay unfiltered\n");
+		return;
+	}
+	SUSFS_LOGI("sus_map: walk ops smaps=%px smaps_shmem=%px pagemap=%px\n",
+			sus_map_ops_smaps, sus_map_ops_smaps_shmem, sus_map_ops_pagemap);
 }
 
 static bool sus_map_walk_ops_any(void)
 {
-    return sus_map_ops_smaps || sus_map_ops_smaps_shmem || sus_map_ops_pagemap;
+	return sus_map_ops_smaps || sus_map_ops_smaps_shmem || sus_map_ops_pagemap;
 }
 
 static bool sus_map_walk_ops_ours(const void *ops)
 {
-    return ops && (ops == sus_map_ops_smaps || ops == sus_map_ops_smaps_shmem ||
+	return ops && (ops == sus_map_ops_smaps || ops == sus_map_ops_smaps_shmem ||
                    ops == sus_map_ops_pagemap);
 }
 
 static bool sus_map_walk_answer(struct kprobe *kp, struct pt_regs *regs,
-                                struct vm_area_struct *vma)
+								struct vm_area_struct *vma)
 {
-    struct inode *inode;
+	struct inode *inode;
 
-    /* Defence in depth, like the vma handler: a real vma is never below a page. */
-    if ((unsigned long)vma < PAGE_SIZE)
-        return false;
-    if (!vma->vm_file) {
-        atomic_inc(&n_walk_nofile);
-        return false;
-    }
-    inode = file_inode(vma->vm_file);
-    if (!inode) {
-        atomic_inc(&n_walk_nofile);
-        return false;
-    }
-    if (!sus_map_lookup(inode->i_ino, inode->i_sb->s_dev)) {
-        atomic_inc(&n_walk_nomatch);
-        return false;
-    }
+	/* Defence in depth, like the vma handler: a real vma is never below a page. */
+	if ((unsigned long)vma < PAGE_SIZE)
+		return false;
+	if (!vma->vm_file) {
+		atomic_inc(&n_walk_nofile);
+		return false;
+	}
+	inode = file_inode(vma->vm_file);
+	if (!inode) {
+		atomic_inc(&n_walk_nofile);
+		return false;
+	}
+	if (!sus_map_lookup(inode->i_ino, inode->i_sb->s_dev)) {
+		atomic_inc(&n_walk_nomatch);
+		return false;
+	}
 
-    atomic_inc(&n_walk_skip);
-    pr_info_ratelimited("sus_map: skipped %s walk for ino=%lu dev=%lu uid=%u\n",
-                        kp->symbol_name, inode->i_ino,
-                        (unsigned long)inode->i_sb->s_dev, current_uid().val);
-    /* Both primitives return int 0 for "walked, nothing wrong" and both callers expect
-     * that from a skipped walk (upstream's own skip leaves the same value).  Leaving
-     * x0 = mm would turn pagemap_read()'s `ret` into a kernel pointer handed to read(2). */
-    if (!susfs_kp_skip_call(regs))
-        return 0;
-    regs_set_return_value(regs, 0);
-    return true;
+	atomic_inc(&n_walk_skip);
+	pr_info_ratelimited("sus_map: skipped %s walk for ino=%lu dev=%lu uid=%u\n",
+						kp->symbol_name, inode->i_ino,
+						(unsigned long)inode->i_sb->s_dev, current_uid().val);
+	/* Both primitives return int 0 for "walked, nothing wrong" and both callers expect
+	 * that from a skipped walk (upstream's own skip leaves the same value).  Leaving
+	 * x0 = mm would turn pagemap_read()'s `ret` into a kernel pointer handed to read(2).
+	 */
+	if (!susfs_kp_skip_call(regs))
+		return 0;
+	regs_set_return_value(regs, 0);
+	return true;
 }
 
 /* The VMA container changed in 6.1; both spellings answer the same question - "the first
@@ -490,7 +504,8 @@ static bool sus_map_walk_answer(struct kprobe *kp, struct pt_regs *regs,
  *           "no member named 'mmap' in 'struct mm_struct'" and "'vm_next' in
  *           'struct vm_area_struct'" appeared on android14-6.1 and android15-6.6.
  * Both forms are header-only (macros and static inlines), so neither needs a kernel symbol;
- * mmap_lock is held for read by every caller, as the walk itself requires. */
+ * mmap_lock is held for read by every caller, as the walk itself requires.
+ */
 static struct vm_area_struct *sus_map_find_vma(struct mm_struct *mm, unsigned long start)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
@@ -514,83 +529,85 @@ static struct vm_area_struct *sus_map_find_vma(struct mm_struct *mm, unsigned lo
 }
 
 /* walk_dbg >= 2: dump the first few resolutions past the ops test, to tell "no vma for
- * (mm, start)" from "the vma is not the expected one". */
+ * (mm, start)" from "the vma is not the expected one".
+ */
 static void sus_map_walk_dbg_log(const char *what, struct mm_struct *mm,
                                  unsigned long start, struct vm_area_struct *vma)
 {
-    if (walk_dbg < 2)
-        return;
-    if (atomic_dec_if_positive(&n_walk_dbg_left) < 0)
-        return;
-    SUSFS_LOGI("sus_map: %s mm=%px start=%lx mmap=%px vma=%px %lx-%lx file=%px\n",
-            what, mm, start, mm ? sus_map_find_vma(mm, 0) : NULL, vma,
-            vma ? vma->vm_start : 0UL, vma ? vma->vm_end : 0UL,
-            (vma && vma->vm_file) ? vma->vm_file : NULL);
+	if (walk_dbg < 2)
+		return;
+	if (atomic_dec_if_positive(&n_walk_dbg_left) < 0)
+		return;
+	SUSFS_LOGI("sus_map: %s mm=%px start=%lx mmap=%px vma=%px %lx-%lx file=%px\n",
+			what, mm, start, mm ? sus_map_find_vma(mm, 0) : NULL, vma,
+			vma ? vma->vm_start : 0UL, vma ? vma->vm_end : 0UL,
+			(vma && vma->vm_file) ? vma->vm_file : NULL);
 }
 
 /* walk_page_range(mm, start, end, ops, private): the vma is resolved from (mm, start) as
  * the walk itself would have done, under the mmap_lock every caller of these three ops
- * holds for read - so sus_map_find_vma()'s container cannot change underneath it. */
+ * holds for read - so sus_map_find_vma()'s container cannot change underneath it.
+ */
 static int sus_map_skip_walk_pre(struct kprobe *kp, struct pt_regs *regs)
 {
-    const void *ops = (const void *)regs->regs[3];
-    struct mm_struct *mm;
-    struct vm_area_struct *vma;
-    unsigned long start;
+	const void *ops = (const void *)regs->regs[3];
+	struct mm_struct *mm;
+	struct vm_area_struct *vma;
+	unsigned long start;
 
-    atomic_inc(&n_walk_seen);
-    if (walk_dbg)
-        sus_map_note_ops(ops);
-    if (!sus_map_walk_ops_ours(ops))
-        return 0;
+	atomic_inc(&n_walk_seen);
+	if (walk_dbg)
+		sus_map_note_ops(ops);
+	if (!sus_map_walk_ops_ours(ops))
+		return 0;
 
-    atomic_inc(&n_walk_ops_hit);
-    if (!sus_map_gate_ok())
-        return 0;
+	atomic_inc(&n_walk_ops_hit);
+	if (!sus_map_gate_ok())
+		return 0;
 
-    mm = (struct mm_struct *)regs->regs[0];
-    start = (unsigned long)regs->regs[1];
-    if (!mm)
-        return 0;
+	mm = (struct mm_struct *)regs->regs[0];
+	start = (unsigned long)regs->regs[1];
+	if (!mm)
+		return 0;
 
-    vma = sus_map_find_vma(mm, start);
-    if (!vma || start < vma->vm_start) {
-        atomic_inc(&n_walk_scan_fail);
-        sus_map_walk_dbg_log("walk_page_range: no vma", mm, start, NULL);
-        return 0;
-    }
-    sus_map_walk_dbg_log("walk_page_range: vma", mm, start, vma);
+	vma = sus_map_find_vma(mm, start);
+	if (!vma || start < vma->vm_start) {
+		atomic_inc(&n_walk_scan_fail);
+		sus_map_walk_dbg_log("walk_page_range: no vma", mm, start, NULL);
+		return 0;
+	}
+	sus_map_walk_dbg_log("walk_page_range: vma", mm, start, vma);
 
-    return sus_map_walk_answer(kp, regs, vma) ? 1 : 0;
+	return sus_map_walk_answer(kp, regs, vma) ? 1 : 0;
 }
 
 /* walk_page_vma(vma, ops, private): same walk, vma handed over directly. */
 static int sus_map_skip_walk_vma_pre(struct kprobe *kp, struct pt_regs *regs)
 {
-    const void *ops = (const void *)regs->regs[1];
+	const void *ops = (const void *)regs->regs[1];
 
-    atomic_inc(&n_walk_seen_vma);
-    if (walk_dbg)
-        sus_map_note_ops(ops);
-    if (!sus_map_walk_ops_ours(ops))
-        return 0;
+	atomic_inc(&n_walk_seen_vma);
+	if (walk_dbg)
+		sus_map_note_ops(ops);
+	if (!sus_map_walk_ops_ours(ops))
+		return 0;
 
-    atomic_inc(&n_walk_ops_hit);
-    if (!sus_map_gate_ok())
-        return 0;
+	atomic_inc(&n_walk_ops_hit);
+	if (!sus_map_gate_ok())
+		return 0;
 
-    return sus_map_walk_answer(kp, regs,
+	return sus_map_walk_answer(kp, regs,
                                (struct vm_area_struct *)regs->regs[0]) ? 1 : 0;
 }
 
 static struct kprobe kp_map_walk = {
-    .symbol_name = "walk_page_range",
-    .pre_handler = sus_map_skip_walk_pre,
+	.symbol_name = "walk_page_range",
+	.pre_handler = sus_map_skip_walk_pre,
 };
 
 static struct kprobe kp_map_walk_vma = {
-    .symbol_name = "walk_page_vma",
-    .pre_handler = sus_map_skip_walk_vma_pre,
+	.symbol_name = "walk_page_vma",
+	.pre_handler = sus_map_skip_walk_vma_pre,
 };
 
 /* ---- /proc/<pid>/mem (and ptrace): the page-fetch primitive ----
@@ -617,7 +634,8 @@ static struct kprobe kp_map_walk_vma = {
  *
  * Cost control: the handler runs on every *_remote page fetch while a rule exists, so the
  * cheapest tests come first (no rules -> one load; uid < 10000 -> the gate) and find_vma()
- * only runs for callers the gate lets through. */
+ * only runs for callers the gate lets through.
+ */
 static atomic_t n_gup_calls = ATOMIC_INIT(0);
 static atomic_t n_gup_inner_calls = ATOMIC_INIT(0);
 static atomic_t n_vm_hides = ATOMIC_INIT(0);
@@ -629,48 +647,49 @@ static int sus_map_vm_access_pre(struct kprobe *kp, struct pt_regs *regs);
  * probe fired), while process_vm_readv's pin_user_pages_remote was inlined away, so that
  * wrapper's probe was removed after zero hits in every run.  __get_user_pages_remote, what
  * both wrappers end in, takes the same (mm, start) as its first two arguments and is armed
- * too; a short circuit at the outer layer stops the inner one from being reached. */
+ * too; a short circuit at the outer layer stops the inner one from being reached.
+ */
 static struct kprobe kp_gup_remote = {
-    .symbol_name = "get_user_pages_remote",
-    .pre_handler = sus_map_vm_access_pre,
+	.symbol_name = "get_user_pages_remote",
+	.pre_handler = sus_map_vm_access_pre,
 };
 
 static struct kprobe kp_gup_remote_inner = {
-    .symbol_name = "__get_user_pages_remote",
-    .pre_handler = sus_map_vm_access_pre,
+	.symbol_name = "__get_user_pages_remote",
+	.pre_handler = sus_map_vm_access_pre,
 };
 
 static int sus_map_vm_access_pre(struct kprobe *kp, struct pt_regs *regs)
 {
-    struct mm_struct *mm = (struct mm_struct *)regs->regs[0];
-    unsigned long addr = regs->regs[1];
-    struct vm_area_struct *vma;
-    struct inode *inode;
+	struct mm_struct *mm = (struct mm_struct *)regs->regs[0];
+	unsigned long addr = regs->regs[1];
+	struct vm_area_struct *vma;
+	struct inode *inode;
 
-    if (!smp_load_acquire(&nmap))
-        return 0;
-    if (!sus_map_gate_ok())
-        return 0;
-    if (!mm || !addr)
-        return 0;
+	if (!smp_load_acquire(&nmap))
+		return 0;
+	if (!sus_map_gate_ok())
+		return 0;
+	if (!mm || !addr)
+		return 0;
 
-    atomic_inc(kp == &kp_gup_remote_inner ? &n_gup_inner_calls : &n_gup_calls);
+	atomic_inc(kp == &kp_gup_remote_inner ? &n_gup_inner_calls : &n_gup_calls);
 
-    /* both callers hold mmap_read_lock: the *_remote contract of this primitive */
-    vma = find_vma(mm, addr);
-    if (!vma || !vma->vm_file)
-        return 0;
-    inode = file_inode(vma->vm_file);
-    if (!inode)
-        return 0;
-    if (!sus_map_lookup(inode->i_ino, inode->i_sb->s_dev))
-        return 0;
+	/* both callers hold mmap_read_lock: the *_remote contract of this primitive */
+	vma = find_vma(mm, addr);
+	if (!vma || !vma->vm_file)
+		return 0;
+	inode = file_inode(vma->vm_file);
+	if (!inode)
+		return 0;
+	if (!sus_map_lookup(inode->i_ino, inode->i_sb->s_dev))
+		return 0;
 
-    atomic_inc(&n_vm_hides);
-    if (!susfs_kp_skip_call(regs))      /* skip the call: nothing is pinned */
-        return 0;
-    regs_set_return_value(regs, 0);     /* "nothing transferred" */
-    return 1;
+	atomic_inc(&n_vm_hides);
+	if (!susfs_kp_skip_call(regs))      /* skip the call: nothing is pinned */
+		return 0;
+	regs_set_return_value(regs, 0);     /* "nothing transferred" */
+	return 1;
 }
 
 /* ---- /proc/<pid>/map_files/<start>-<end> ----
@@ -689,13 +708,15 @@ static int sus_map_vm_access_pre(struct kprobe *kp, struct pt_regs *regs)
  * proc_map_files uses `.readlink = proc_pid_readlink`, which ends in the per-inode callback
  * `ei->op.proc_get_link` = map_files_get_link(), the one place that hands over the MAPPED
  * file's path.  So the hook judges by inode (path->dentry), which is exact and only ever
- * fails a call that would have succeeded: the caller treats a negative return as "no link". */
+ * fails a call that would have succeeded: the caller treats a negative return as "no link".
+ */
 /* Releasing the reference map_files_get_link() took, from task_work rather than from the probe.
  *
  * The probe's return handler runs in the exception context that fired it (arm64 raises BRK for a
  * kprobe), where sleeping is not allowed - and path_put() can sleep, because dropping the last
  * reference reaches ->d_iput().  GFP_ATOMIC and task_work_add() are both safe there; what is not
- * safe is guessing, so a failure to queue is reported and the reference is left where it was. */
+ * safe is guessing, so a failure to queue is reported and the reference is left where it was.
+ */
 struct sus_map_put_work {
 	struct callback_head cb;
 	struct path path;
@@ -707,6 +728,10 @@ static void sus_map_put_work_fn(struct callback_head *cb)
 
 	path_put(&w->path);
 	kfree(w);
+	/* Paired with the reference sus_map_path_put_soon() took: this callback lives in module
+	 * text and runs on the way back to userspace, which can be after the module is gone.
+	 */
+	module_put(THIS_MODULE);
 }
 
 /* 0 when the release has been queued, -errno when it has not. */
@@ -714,13 +739,22 @@ static int sus_map_path_put_soon(const struct path *p)
 {
 	struct sus_map_put_work *w;
 
+	/* The item runs from module text on the way back to userspace, which can be after rmmod:
+	 * without a reference it would jump into freed memory.  Taken first so that no exit path
+	 * below can forget it.
+	 */
+	if (!try_module_get(THIS_MODULE))
+		return -ENODEV;
 	w = kmalloc(sizeof(*w), GFP_ATOMIC);
-	if (!w)
+	if (!w) {
+		module_put(THIS_MODULE);
 		return -ENOMEM;
+	}
 	w->path = *p;
 	init_task_work(&w->cb, sus_map_put_work_fn);
 	if (task_work_add(current, &w->cb, TWA_RESUME)) {
 		kfree(w);
+		module_put(THIS_MODULE);
 		return -EIO;
 	}
 	return 0;
@@ -729,7 +763,8 @@ static int sus_map_path_put_soon(const struct path *p)
 /* inode->i_op->get_link is an indirect call, so the entry word is the landing pad and the word
  * after it signs x30: a kretprobe can sit at neither offset.  The branch patch keeps the pad and
  * moves the signature into the stub, and the wrapper below calls that stub to run the original.
- * The output argument the kretprobe saved in its instance is just a parameter here. */
+ * The output argument the kretprobe saved in its instance is just a parameter here.
+ */
 typedef int (*sus_map_maplink_fn)(struct dentry *dentry, struct path *path);
 
 static sus_map_maplink_fn maplink_call;
@@ -737,129 +772,143 @@ static struct hk_inline maplink_site;
 
 int __nocfi maplink_wrap(struct dentry *dentry, struct path *path)
 {
-    const struct path *p;
-    struct inode *inode;
-    int ret;
+	const struct path *p;
+	struct inode *inode;
+	int ret;
 
-    if (!maplink_call)
-        return -ENOSYS;
-    ret = maplink_call(dentry, path);
+	if (!maplink_call)
+		return -ENOSYS;
+	ret = maplink_call(dentry, path);
 
-    atomic_inc(&n_getlink_calls);
-    if (ret || !path) {
-        atomic_inc(&n_getlink_skip);
-        return ret;
-    }
-    if (!sus_map_gate_ok()) {
-        atomic_inc(&n_getlink_skip);
-        return ret;
-    }
-    p = path;
-    if (!p->dentry) {
-        atomic_inc(&n_getlink_skip);
-        return ret;
-    }
-    inode = d_inode(p->dentry);
-    if (!inode) {
-        atomic_inc(&n_getlink_skip);
-        return ret;
-    }
-    if (!sus_map_lookup(inode->i_ino, inode->i_sb->s_dev)) {
-        atomic_inc(&n_getlink_nomatch);
-        return ret;
-    }
+	atomic_inc(&n_getlink_calls);
+	if (ret || !path) {
+		atomic_inc(&n_getlink_skip);
+		return ret;
+	}
+	if (!sus_map_gate_ok()) {
+		atomic_inc(&n_getlink_skip);
+		return ret;
+	}
+	p = path;
+	if (!p->dentry) {
+		atomic_inc(&n_getlink_skip);
+		return ret;
+	}
+	inode = d_inode(p->dentry);
+	if (!inode) {
+		atomic_inc(&n_getlink_skip);
+		return ret;
+	}
+	if (!sus_map_lookup(inode->i_ino, inode->i_sb->s_dev)) {
+		atomic_inc(&n_getlink_nomatch);
+		return ret;
+	}
 
-    atomic_inc(&n_map_files_hides);
-    /* The reference has to change hands with the answer.  map_files_get_link() runs
-     * `*path = vma->vm_file->f_path; path_get(path);` before it returns 0, and its only caller
-     * releases that reference on the SUCCESS path alone (proc_pid_readlink():
-     * `if (error) goto out; ... path_put(&path);`).  Turning the return into -ENOENT without
-     * taking the reference over leaked a dentry and a mount reference on every resolution of a
-     * hidden mapping's symlink - the mapped file keeps its own reference, so the dentry is never
-     * reclaimed and the mount can never be unmounted, and an app uid can do it in a loop.
-     *
-     * It cannot be released here (see sus_map_path_put_soon()), so it goes to task_work.  If even
-     * that fails the call keeps the kernel's own answer: a symlink that resolves is a tell, a
-     * silent leak is not. */
-    if (sus_map_path_put_soon(p)) {
-        atomic_inc(&n_map_files_putfail);
-        return ret;
-    }
-    pr_info_ratelimited("sus_map: hid map_files symlink to ino=%lu (uid=%u)\n",
-                        inode->i_ino, current_uid().val);
-    return -ENOENT;
+	atomic_inc(&n_map_files_hides);
+	/* The reference has to change hands with the answer.  map_files_get_link() runs
+	 * `*path = vma->vm_file->f_path; path_get(path);` before it returns 0, and its only caller
+	 * releases that reference on the SUCCESS path alone (proc_pid_readlink():
+	 * `if (error) goto out; ... path_put(&path);`).  Turning the return into -ENOENT without
+	 * taking the reference over leaked a dentry and a mount reference on every resolution of a
+	 * hidden mapping's symlink - the mapped file keeps its own reference, so the dentry is never
+	 * reclaimed and the mount can never be unmounted, and an app uid can do it in a loop.
+	 *
+	 * It cannot be released here (see sus_map_path_put_soon()), so it goes to task_work.  If even
+	 * that fails the call keeps the kernel's own answer: a symlink that resolves is a tell, a
+	 * silent leak is not.
+	 */
+	if (sus_map_path_put_soon(p)) {
+		atomic_inc(&n_map_files_putfail);
+		return ret;
+	}
+	pr_info_ratelimited("sus_map: hid map_files symlink to ino=%lu (uid=%u)\n",
+						inode->i_ino, current_uid().val);
+	return -ENOENT;
 }
 
 static bool kr_map_files_ok;
 
 /* Kept in one table so init and exit cannot drift apart. */
 static struct kprobe *const map_probes[] = {
-    &kp_map, &kp_map_smap, &kp_map_outer, &kp_map_walk, &kp_map_walk_vma,
-    &kp_gup_remote, &kp_gup_remote_inner,
+	&kp_map, &kp_map_smap, &kp_map_outer, &kp_map_walk, &kp_map_walk_vma,
+	&kp_gup_remote, &kp_gup_remote_inner,
 };
 #define N_MAP_PROBES ARRAY_SIZE(map_probes)
 static bool map_registered;
 static bool map_probe_armed[N_MAP_PROBES];
+/* Set when register_kprobe() answers -ENOENT: the symbol is not in this kernel at all, so the
+ * probe is not something this kernel can offer.  Left in the denominator it read as a failure -
+ * 6.6 removed __get_user_pages_remote() when it folded that wrapper into get_user_pages_remote(),
+ * so a complete layer there reported "4/5".
+ */
+static bool map_probe_missing[N_MAP_PROBES];
 
 /* Not every entry in map_probes[] is a probe we intend to register: the two
  * seq_operations.show entries are replaced as table slots (a kprobe there would
- * overwrite the BTI landing pad), and the walk probes are pointless while no walk
- * ops were resolved.  Counting them in the denominator made a fully armed layer
- * read "5/7", which looks like two failures. */
+ * overwrite the BTI landing pad), the walk probes are pointless while no walk
+ * ops were resolved, and a probe whose symbol this kernel does not carry is not
+ * ours to register at all.  Counting any of them in the denominator made a fully
+ * armed layer read "5/7" or "4/5", which looks like a failure.
+ */
 static bool sus_map_probe_eligible(int i)
 {
-    if (map_probes[i] == &kp_map_smap || map_probes[i] == &kp_map_outer)
-        return false;
-    if ((map_probes[i] == &kp_map_walk || map_probes[i] == &kp_map_walk_vma) &&
-        !sus_map_walk_ops_any())
-        return false;
-    return true;
+	if (READ_ONCE(map_probe_missing[i]))
+		return false;
+	if (map_probes[i] == &kp_map_smap || map_probes[i] == &kp_map_outer)
+		return false;
+	if ((map_probes[i] == &kp_map_walk || map_probes[i] == &kp_map_walk_vma) &&
+		!sus_map_walk_ops_any())
+		return false;
+	return true;
 }
 
 /* Both the log line and /proc/susfs_map report "armed/eligible", and they have to agree: the
  * registration loop cannot count the probes it skipped as already armed, and the sysfs reader
- * cannot guess which ones were skipped for a reason.  One pass, one answer. */
+ * cannot guess which ones were skipped for a reason.  One pass, one answer.
+ */
 static void sus_map_probe_counts(int *armed, int *eligible)
 {
-    int i;
+	int i;
 
-    *armed = 0;
-    *eligible = 0;
-    for (i = 0; i < (int)N_MAP_PROBES; i++) {
-        if (!sus_map_probe_eligible(i))
-            continue;
-        (*eligible)++;
-        if (READ_ONCE(map_probe_armed[i]))
-            (*armed)++;
-    }
+	*armed = 0;
+	*eligible = 0;
+	for (i = 0; i < (int)N_MAP_PROBES; i++) {
+		if (!sus_map_probe_eligible(i))
+			continue;
+		(*eligible)++;
+		if (READ_ONCE(map_probe_armed[i]))
+			(*armed)++;
+	}
 }
 
 /* maps is covered by the show_map_vma probe (0) or, when that symbol is missing or
  * inlined, by the proc_pid_maps_op.show wrapper.  show_smap is not probed at all: on a BTI
  * kernel its entry cannot be replaced by a kprobe, so the smaps half is the
- * proc_pid_smaps_op.show wrapper and nothing else. */
+ * proc_pid_smaps_op.show wrapper and nothing else.
+ */
 static bool sus_map_maps_armed(void)
 {
-    return READ_ONCE(map_probe_armed[0]) || READ_ONCE(sus_map_show_armed);
+	return READ_ONCE(map_probe_armed[0]) || READ_ONCE(sus_map_show_armed);
 }
 
 static bool sus_map_smaps_armed(void)
 {
-    return READ_ONCE(sus_map_smap_armed);
+	return READ_ONCE(sus_map_smap_armed);
 }
 
 /* Reachability, not configuration: "the probe is registered" says nothing on a kernel built
  * with CONFIG_LTO_CLANG_FULL, where the call site it should catch may have been inlined away
  * (walk_page_range() is EXPORT_SYMBOL_GPL and LTO may still inline the calls inside
  * pagemap_read()/smap_gather_stats()).  walk_seen == 0 while a rule matches fingerprints such
- * an inlined call site, not a rule that failed to match. */
+ * an inlined call site, not a rule that failed to match.
+ */
 static int sus_map_stat_show(char *buf, const struct kernel_param *kp)
 {
-    int armed, eligible;
+	int armed, eligible;
 
-    sus_map_probe_counts(&armed, &eligible);
+	sus_map_probe_counts(&armed, &eligible);
 
-    return scnprintf(buf, PAGE_SIZE,
+	return scnprintf(buf, PAGE_SIZE,
                      "rules=%d armed=%d/%d walk_seen=%d walk_vma=%d walk_skipped=%d "
                      "ops_hit=%d scan_fail=%d nofile=%d nomatch=%d getlink: calls=%d skip=%d nomatch=%d hides=%d putfail=%d line_hides=%d\n"
                      "vm: gup_calls=%d inner_calls=%d hides=%d\n"
@@ -878,7 +927,7 @@ static int sus_map_stat_show(char *buf, const struct kernel_param *kp)
                      sus_map_ops_pagemap);
 }
 static const struct kernel_param_ops sus_map_stat_ops = {
-    .get = sus_map_stat_show,
+	.get = sus_map_stat_show,
 };
 module_param_cb(map_stat, &sus_map_stat_ops, NULL, 0400);
 
@@ -887,12 +936,14 @@ module_param_cb(map_stat, &sus_map_stat_ops, NULL, 0400);
  * is LIVE: its breakpoint stays installed and unregister_kprobe() can no longer take it out, so
  * it would survive the unload with a handler pointing into freed module text.  Two tasks can add
  * a rule at the same time (every supercall runs in its own task_work), and susfs_sus_map_init()
- * reaches this too. */
+ * reaches this too.
+ */
 static DEFINE_MUTEX(map_ctl_lock);
 
 /* Registers whichever of the probes are not up yet.  Called from init (when a rule
  * already exists) and from the supercall that adds the first rule, so both paths arm
- * exactly the same set. */
+ * exactly the same set.
+ */
 static void sus_map_arm_show_wrappers(void)
 {
 	const struct seq_operations *op;
@@ -950,390 +1001,403 @@ static void sus_map_arm_show_wrappers(void)
 
 static int sus_map_register_probes(void)
 {
-    int i, armed, eligible, first_err = 0;
-    int ret;
+	int i, armed, eligible, first_err = 0;
+	int ret;
 
-    mutex_lock(&map_ctl_lock);
+	mutex_lock(&map_ctl_lock);
 
-    sus_map_resolve_walk_ops();
+	sus_map_resolve_walk_ops();
 
-    sus_map_arm_show_wrappers();
+	sus_map_arm_show_wrappers();
 
-    for (i = 0; i < (int)N_MAP_PROBES; i++) {
-        int rc;
+	for (i = 0; i < (int)N_MAP_PROBES; i++) {
+		int rc;
 
-        if (!sus_map_probe_eligible(i))
-            continue;
-        if (map_probe_armed[i])
-            continue;
-        rc = register_kprobe(map_probes[i]);
-        if (rc) {
-            pr_warn("sus_map: register_kprobe(%s) failed %d - that listing is not filtered\n",
-                    map_probes[i]->symbol_name, rc);
-            /* This function is retried from the supercall that adds a rule (and it skips the
-             * probes that did arm), so the struct has to be clear for the retry to reach the
-             * symbol again: a failure after address resolution leaves .addr set - see
-             * susfs_kprobe.h. */
-            susfs_kp_forget_addr(map_probes[i]);
-            if (!first_err)
-                first_err = rc;
-            continue;
-        }
-        WRITE_ONCE(map_probe_armed[i], true);
-    }
+		if (!sus_map_probe_eligible(i))
+			continue;
+		if (map_probe_armed[i])
+			continue;
+		rc = register_kprobe(map_probes[i]);
+		if (rc) {
+			if (rc == -ENOENT) {
+				/* The symbol is not in this kernel: there is nothing to hook and nothing to
+				 * report as a failure, but the count has to stop claiming the probe.
+				 */
+				WRITE_ONCE(map_probe_missing[i], true);
+				SUSFS_LOGI("sus_map: this kernel has no %s, that path is not probed\n",
+                           map_probes[i]->symbol_name);
+			} else {
+				pr_warn("sus_map: register_kprobe(%s) failed %d - that listing is not filtered\n",
+						map_probes[i]->symbol_name, rc);
+			}
+			/* This function is retried from the supercall that adds a rule (and it skips the
+			 * probes that did arm), so the struct has to be clear for the retry to reach the
+			 * symbol again: a failure after address resolution leaves .addr set - see
+			 * susfs_kprobe.h.
+			 */
+			susfs_kp_forget_addr(map_probes[i]);
+			if (!first_err)
+				first_err = rc;
+			continue;
+		}
+		WRITE_ONCE(map_probe_armed[i], true);
+	}
 
-    sus_map_probe_counts(&armed, &eligible);
-    if (armed)
-        SUSFS_LOGI("sus_map: %d/%d probes armed (%d rules)\n", armed, eligible, nmap);
+	sus_map_probe_counts(&armed, &eligible);
+	if (armed)
+		SUSFS_LOGI("sus_map: %d/%d probes armed (%d rules)\n", armed, eligible, nmap);
 
-    /* The map_files hook is a branch patch rather than a kprobe, so it lives outside
-     * map_probes[] (which holds struct kprobe *) and is tracked on its own; optional like
-     * the rest. */
-    if (!kr_map_files_ok) {
-        int rc = hk_inline_hook(&maplink_site, "map_files_get_link",
-                                "maplink_wrap");
+	/* The map_files hook is a branch patch rather than a kprobe, so it lives outside
+	 * map_probes[] (which holds struct kprobe *) and is tracked on its own; optional like
+	 * the rest.
+	 */
+	if (!kr_map_files_ok) {
+		int rc = hk_inline_hook(&maplink_site, "map_files_get_link",
+								"maplink_wrap");
 
-        if (rc) {
-            pr_warn("sus_map: branch patch on map_files_get_link failed %d - readlink on a hidden mapping still names the file\n",
-                    rc);
-        } else {
-            maplink_call = (sus_map_maplink_fn)maplink_site.orig;
-            kr_map_files_ok = true;
-        }
-    }
+		if (rc) {
+			pr_warn("sus_map: branch patch on map_files_get_link failed %d - readlink on a hidden mapping still names the file\n",
+					rc);
+		} else {
+			maplink_call = (sus_map_maplink_fn)maplink_site.orig;
+			kr_map_files_ok = true;
+		}
+	}
 
-    map_registered = sus_map_maps_armed();
-    if (map_registered && !sus_map_smaps_armed())
-        pr_warn("sus_map: smaps listing is not filtered (show_smap probe unavailable)\n");
-    ret = map_registered ? 0 : first_err;
+	map_registered = sus_map_maps_armed();
+	if (map_registered && !sus_map_smaps_armed())
+		pr_warn("sus_map: smaps listing is not filtered (show_smap probe unavailable)\n");
+	ret = map_registered ? 0 : first_err;
 
-    mutex_unlock(&map_ctl_lock);
-    return ret;
+	mutex_unlock(&map_ctl_lock);
+	return ret;
 }
 
 
 static int sus_map_ensure_probes(unsigned long ino, dev_t dev, bool added)
 {
-    int rc;
+	int rc;
 
-    if (READ_ONCE(map_registered))
-        return 0;
-    rc = sus_map_register_probes();
-    if (sus_map_maps_armed()) {
-        if (!sus_map_smaps_armed())
-            pr_warn("sus_map: smaps listing is not filtered (show_smap probe unavailable)\n");
-        return 0;
-    }
-    /* No maps listing hook: a rule that cannot hide anything must not stay.  Delete only
-     * the rule this call inserted; an existing rule must survive a failed re-add. */
-    if (added)
-        sus_map_del_exact(ino, dev);
-    return rc;
+	if (READ_ONCE(map_registered))
+		return 0;
+	rc = sus_map_register_probes();
+	if (sus_map_maps_armed()) {
+		if (!sus_map_smaps_armed())
+			pr_warn("sus_map: smaps listing is not filtered (show_smap probe unavailable)\n");
+		return 0;
+	}
+	/* No maps listing hook: a rule that cannot hide anything must not stay.  Delete only
+	 * the rule this call inserted; an existing rule must survive a failed re-add.
+	 */
+	if (added)
+		sus_map_del_exact(ino, dev);
+	return rc;
 }
 
 static int sus_map_add_path(const char *path)
 {
-    struct path p;
-    struct inode *inode;
-    int rc;
+	struct path p;
+	struct inode *inode;
+	int rc;
 
-    if (!path || !*path)
-        return -EINVAL;
-    if (strlen(path) >= SUSFS_MAX_LEN_PATHNAME)
-        return -ENAMETOOLONG;
+	if (!path || !*path)
+		return -EINVAL;
+	if (strlen(path) >= SUSFS_MAX_LEN_PATHNAME)
+		return -ENAMETOOLONG;
 
-    rc = kern_path(path, LOOKUP_FOLLOW, &p);
-    if (rc)
-        return rc;
-    inode = d_backing_inode(p.dentry);
-    if (!inode) {
-        path_put(&p);
-        return -ENOENT;
-    }
-    {
-        unsigned long ino = inode->i_ino;
-        dev_t dev = inode->i_sb->s_dev;
+	rc = kern_path(path, LOOKUP_FOLLOW, &p);
+	if (rc)
+		return rc;
+	inode = d_backing_inode(p.dentry);
+	if (!inode) {
+		path_put(&p);
+		return -ENOENT;
+	}
+	{
+		unsigned long ino = inode->i_ino;
+		dev_t dev = inode->i_sb->s_dev;
 
-        bool added;
+		bool added;
 
-        rc = sus_map_add_full(ino, dev, &added);
-        path_put(&p);
-        if (rc)
-            return rc;
-        return sus_map_ensure_probes(ino, dev, added);
-    }
+		rc = sus_map_add_full(ino, dev, &added);
+		path_put(&p);
+		if (rc)
+			return rc;
+		return sus_map_ensure_probes(ino, dev, added);
+	}
 }
 
 static int sus_map_del_path(const char *path)
 {
-    struct path p;
-    struct inode *inode;
-    int rc;
+	struct path p;
+	struct inode *inode;
+	int rc;
 
-    if (!path || !*path)
-        return -EINVAL;
-    if (strlen(path) >= SUSFS_MAX_LEN_PATHNAME)
-        return -ENAMETOOLONG;
+	if (!path || !*path)
+		return -EINVAL;
+	if (strlen(path) >= SUSFS_MAX_LEN_PATHNAME)
+		return -ENAMETOOLONG;
 
-    rc = kern_path(path, LOOKUP_FOLLOW, &p);
-    if (rc)
-        return rc;
-    inode = d_backing_inode(p.dentry);
-    if (!inode) {
-        path_put(&p);
-        return -ENOENT;
-    }
-    rc = sus_map_del_full(inode->i_ino, inode->i_sb->s_dev);
-    path_put(&p);
-    return rc;
+	rc = kern_path(path, LOOKUP_FOLLOW, &p);
+	if (rc)
+		return rc;
+	inode = d_backing_inode(p.dentry);
+	if (!inode) {
+		path_put(&p);
+		return -ENOENT;
+	}
+	rc = sus_map_del_full(inode->i_ino, inode->i_sb->s_dev);
+	path_put(&p);
+	return rc;
 }
 
 #define SUS_MAP_CMD_MAX 512
 
 static int sus_map_proc_show(struct seq_file *m, void *v)
 {
-    int i, n = smp_load_acquire(&nmap), active = 0;
+	int i, n = smp_load_acquire(&nmap), active = 0;
 
-    for (i = 0; i < n; i++)
-        if (smp_load_acquire(&map_entries[i].target_ino))
-            active++;
+	for (i = 0; i < n; i++)
+		if (smp_load_acquire(&map_entries[i].target_ino))
+			active++;
 
-    seq_printf(m, "rules: %d/%d\n", active, SUS_MAP_MAX);
-    for (i = 0; i < n; i++) {
-        unsigned long ino = smp_load_acquire(&map_entries[i].target_ino);
+	seq_printf(m, "rules: %d/%d\n", active, SUS_MAP_MAX);
+	for (i = 0; i < n; i++) {
+		unsigned long ino = smp_load_acquire(&map_entries[i].target_ino);
 
-        if (!ino)
-            continue;
-        seq_printf(m, "ino=%lu dev=%lu\n", ino,
+		if (!ino)
+			continue;
+		seq_printf(m, "ino=%lu dev=%lu\n", ino,
                    (unsigned long)READ_ONCE(map_entries[i].target_dev));
-    }
-    return 0;
+	}
+	return 0;
 }
 
-static int sus_map_proc_open(struct inode *inode, struct file *file)
-{
-    if (!susfs_control_visible())
-        return -ENOENT;
-    return single_open(file, sus_map_proc_show, NULL);
-}
+	SUSFS_PROC_ONE_OPEN(sus_map_proc, sus_map_proc_show)
 
 static ssize_t sus_map_proc_write(struct file *file, const char __user *buf,
                                   size_t len, loff_t *off)
 {
-    char *cmd, *arg;
-    size_t i;
-    int rc;
+	char *cmd, *arg;
+	size_t i;
+	int rc;
 
-    if (!susfs_control_visible())
-        return -ENOENT;
-    if (len == 0)
-        return 0;
-    if (len >= SUS_MAP_CMD_MAX)
-        return -EINVAL;
+	if (!susfs_control_visible())
+		return -ENOENT;
+	if (len == 0)
+		return 0;
+	if (len >= SUS_MAP_CMD_MAX)
+		return -EINVAL;
 
-    cmd = kvmalloc(len + 1, GFP_KERNEL);
-    if (!cmd)
-        return -ENOMEM;
-    if (copy_from_user(cmd, buf, len)) {
-        kvfree(cmd);
-        return -EFAULT;
-    }
-    cmd[len] = 0;
+	cmd = kvmalloc(len + 1, GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+	if (copy_from_user(cmd, buf, len)) {
+		kvfree(cmd);
+		return -EFAULT;
+	}
+	cmd[len] = 0;
 
-    for (i = strlen(cmd); i > 0; i--) {
-        if (cmd[i - 1] != 10 && cmd[i - 1] != 13 && cmd[i - 1] != ' ')
-            break;
-        cmd[i - 1] = 0;
-    }
+	for (i = strlen(cmd); i > 0; i--) {
+		if (cmd[i - 1] != 10 && cmd[i - 1] != 13 && cmd[i - 1] != ' ')
+			break;
+		cmd[i - 1] = 0;
+	}
 
-    if (!strcmp(cmd, "clear")) {
-        rc = sus_map_clear();
-    } else if (!strncmp(cmd, "add ", 4) || !strncmp(cmd, "del ", 4)) {
-        arg = cmd + 4;
-        while (*arg == ' ')
-            arg++;
-        if (!*arg || strlen(arg) >= SUSFS_MAX_LEN_PATHNAME) {
-            rc = -EINVAL;
-        } else if (cmd[0] == 'a') {
-            rc = sus_map_add_path(arg);
-        } else {
-            rc = sus_map_del_path(arg);
-        }
-    } else {
-        rc = -EINVAL;
-    }
+	if (!strcmp(cmd, "clear")) {
+		rc = sus_map_clear();
+	} else if (!strncmp(cmd, "add ", 4) || !strncmp(cmd, "del ", 4)) {
+		arg = cmd + 4;
+		while (*arg == ' ')
+			arg++;
+		if (!*arg || strlen(arg) >= SUSFS_MAX_LEN_PATHNAME) {
+			rc = -EINVAL;
+		} else if (cmd[0] == 'a') {
+			rc = sus_map_add_path(arg);
+		} else {
+			rc = sus_map_del_path(arg);
+		}
+	} else {
+		rc = -EINVAL;
+	}
 
-    kvfree(cmd);
-    return rc ? rc : (ssize_t)len;
+	kvfree(cmd);
+	return rc ? rc : (ssize_t)len;
 }
 
 static const struct proc_ops sus_map_proc_ops = {
-    .proc_open = sus_map_proc_open,
-    .proc_read = seq_read,
-    .proc_write = sus_map_proc_write,
-    .proc_lseek = seq_lseek,
-    .proc_release = single_release,
+	.proc_open = sus_map_proc_open,
+	.proc_read = seq_read,
+	.proc_write = sus_map_proc_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
 };
 
 static struct proc_dir_entry *sus_map_entry;
 
 int susfs_sus_map_init(void)
 {
-    int rc;
+	int rc;
 
-    if (susfs_control_node_allowed()) {
-        sus_map_entry = proc_create("susfs_map", 0777, NULL, &sus_map_proc_ops);
-        if (!sus_map_entry)
-            pr_warn("sus_map: proc_create(susfs_map) failed - runtime rule control unavailable, use the map_ino parameter\n");
-    } else {
-        SUSFS_LOGI("sus_map: /proc/susfs_map not created (expose_proc=%d)\n",
+	if (susfs_control_node_allowed()) {
+		sus_map_entry = proc_create("susfs_map", 0777, NULL, &sus_map_proc_ops);
+		if (!sus_map_entry)
+			pr_warn("sus_map: proc_create(susfs_map) failed - runtime rule control unavailable, use the map_ino parameter\n");
+	} else {
+		SUSFS_LOGI("sus_map: /proc/susfs_map not created (expose_proc=%d)\n",
                    (int)susfs_expose_proc);
-    }
+	}
 
-    sus_map_add(param_map_ino);
-    if (nmap == 0) {
-        SUSFS_LOGI("sus_map: no rules, hook not installed\n");
-        return 0;
-    }
+	sus_map_add(param_map_ino);
+	if (nmap == 0) {
+		SUSFS_LOGI("sus_map: no rules, hook not installed\n");
+		return 0;
+	}
 
-    /* Every probe is optional on its own: without show_smap the maps listing is still
-     * filtered, so one missing symbol must not take the rest down. */
-    rc = sus_map_register_probes();
-    if (rc) {
-        /* The layer is non-fatal, but a rule that cannot hide anything must not stay:
-         * drop it and remove the node so add does not report success later. */
-        sus_map_clear();
-        if (sus_map_entry) {
-            proc_remove(sus_map_entry);
-            sus_map_entry = NULL;
-        }
-        return rc;
-    }
-    return 0;
+	/* Every probe is optional on its own: without show_smap the maps listing is still
+	 * filtered, so one missing symbol must not take the rest down.
+	 */
+	rc = sus_map_register_probes();
+	if (rc) {
+		/* The layer is non-fatal, but a rule that cannot hide anything must not stay:
+		 * drop it and remove the node so add does not report success later.
+		 */
+		sus_map_clear();
+		if (sus_map_entry) {
+			proc_remove(sus_map_entry);
+			sus_map_entry = NULL;
+		}
+		return rc;
+	}
+	return 0;
 }
 
 void susfs_sus_map_exit(void)
 {
-    int i;
+	int i;
 
-    if (sus_map_entry) {
-        proc_remove(sus_map_entry);
-        sus_map_entry = NULL;
-    }
+	if (sus_map_entry) {
+		proc_remove(sus_map_entry);
+		sus_map_entry = NULL;
+	}
 
-    /* Same lock as the registration side.  The arm path is check-then-act on map_probe_armed[],
-     * so disarming without it would break the invariant the duplicate-registration fix
-     * established: one probe's arm and disarm belong under the same lock.  The supercall and
-     * /proc/susfs_map both add rules while the module is loaded; the node cannot outlive it. */
-    mutex_lock(&map_ctl_lock);
-    for (i = 0; i < (int)N_MAP_PROBES; i++) {
-        if (!map_probe_armed[i])
-            continue;
-        unregister_kprobe(map_probes[i]);
-        susfs_kp_forget_addr(map_probes[i]);
-        WRITE_ONCE(map_probe_armed[i], false);
-    }
-    if (kr_map_files_ok) {
-        hk_inline_unhook(&maplink_site);
-        maplink_call = NULL;
-        kr_map_files_ok = false;
-    }
-    if (sus_map_show_armed) {
-        susfs_show_fn_t orig = sus_map_orig_show;
+	/* Same lock as the registration side.  The arm path is check-then-act on map_probe_armed[],
+	 * so disarming without it would break the invariant the duplicate-registration fix
+	 * established: one probe's arm and disarm belong under the same lock.  The supercall and
+	 * /proc/susfs_map both add rules while the module is loaded; the node cannot outlive it.
+	 */
+	mutex_lock(&map_ctl_lock);
+	for (i = 0; i < (int)N_MAP_PROBES; i++) {
+		if (!map_probe_armed[i])
+			continue;
+		unregister_kprobe(map_probes[i]);
+		susfs_kp_forget_addr(map_probes[i]);
+		WRITE_ONCE(map_probe_armed[i], false);
+	}
+	if (kr_map_files_ok) {
+		hk_inline_unhook(&maplink_site);
+		maplink_call = NULL;
+		kr_map_files_ok = false;
+	}
+	if (sus_map_show_armed) {
+		susfs_show_fn_t orig = sus_map_orig_show;
 
-        if (!sus_map_maps_op || !orig ||
-            ksu_patch_text((void *)&sus_map_maps_op->show, &orig, sizeof(orig),
+		if (!sus_map_maps_op || !orig ||
+			ksu_patch_text((void *)&sus_map_maps_op->show, &orig, sizeof(orig),
                            KSU_PATCH_TEXT_FLUSH_DCACHE))
-            pr_warn("sus_map: show_map restore failed\n");
-        sus_map_show_armed = false;
-    }
-    if (sus_map_smap_armed) {
-        susfs_show_fn_t orig = sus_map_orig_smap;
+			pr_warn("sus_map: show_map restore failed\n");
+		sus_map_show_armed = false;
+	}
+	if (sus_map_smap_armed) {
+		susfs_show_fn_t orig = sus_map_orig_smap;
 
-        if (!sus_map_smaps_op || !orig ||
-            ksu_patch_text((void *)&sus_map_smaps_op->show, &orig, sizeof(orig),
+		if (!sus_map_smaps_op || !orig ||
+			ksu_patch_text((void *)&sus_map_smaps_op->show, &orig, sizeof(orig),
                            KSU_PATCH_TEXT_FLUSH_DCACHE))
-            pr_warn("sus_map: show_smap restore failed\n");
-        sus_map_smap_armed = false;
-    }
-    /* A caller can still be inside a wrapper after its entry is restored: wait
-     * for it before the module text may go away. */
-    susfs_fp_drain();
-    sus_map_maps_op = NULL;
-    sus_map_smaps_op = NULL;
-    sus_map_orig_show = NULL;
-    sus_map_orig_smap = NULL;
-    map_registered = false;
-    mutex_unlock(&map_ctl_lock);
+			pr_warn("sus_map: show_smap restore failed\n");
+		sus_map_smap_armed = false;
+	}
+	/* A caller can still be inside a wrapper after its entry is restored: wait
+	 * for it before the module text may go away.
+	 */
+	susfs_fp_drain();
+	sus_map_maps_op = NULL;
+	sus_map_smaps_op = NULL;
+	sus_map_orig_show = NULL;
+	sus_map_orig_smap = NULL;
+	map_registered = false;
+	mutex_unlock(&map_ctl_lock);
 
-    /* Published the way sus_map_add_full() does it (smp_store_release against the
-     * smp_load_acquire readers); a plain store would break that protocol.  No reader can be live
-     * by now - every probe is unregistered above - but the write should still have the right
-     * shape. */
-    smp_store_release(&nmap, 0);
+	/* Published the way sus_map_add_full() does it (smp_store_release against the
+	 * smp_load_acquire readers); a plain store would break that protocol.  No reader can be live
+	 * by now - every probe is unregistered above - but the write should still have the right
+	 * shape.
+	 */
+	smp_store_release(&nmap, 0);
 }
 
 /* supercall: CMD_SUSFS_ADD_SUS_MAP (resolve path -> ino/dev, register hook) */
 void susfs_sus_map_supercall(void __user **arg)
 {
-    struct st_susfs_sus_map info = {0};
-    struct path p;
-    struct inode *inode;
-    int rc;
+	struct st_susfs_sus_map info = {0};
+	struct path p;
+	struct inode *inode;
+	int rc;
 
-    if (copy_from_user(&info, (void __user *)*arg, sizeof(info))) {
-        info.err = -EFAULT;
-        goto out;
-    }
+	if (copy_from_user(&info, (void __user *)*arg, sizeof(info))) {
+		info.err = -EFAULT;
+		goto out;
+	}
 
-    /* char[256] field that need not be NUL-terminated: reject it before kern_path() can read off the end of our stack copy. */
-    if (!susfs_abi_path_ok(info.target_pathname, sizeof(info.target_pathname))) {
-        info.err = -ENAMETOOLONG;
-        goto out;
-    }
+	/* char[256] field that need not be NUL-terminated: reject it before kern_path() can read off the end of our stack copy. */
+	if (!susfs_abi_path_ok(info.target_pathname, sizeof(info.target_pathname))) {
+		info.err = -ENAMETOOLONG;
+		goto out;
+	}
 
-    rc = kern_path(info.target_pathname, LOOKUP_FOLLOW, &p);
-    if (rc) {
-        info.err = rc;
-        goto out;
-    }
-    inode = d_backing_inode(p.dentry);
-    if (!inode) {
-        path_put(&p);
-        info.err = -ENOENT;
-        goto out;
-    }
+	rc = kern_path(info.target_pathname, LOOKUP_FOLLOW, &p);
+	if (rc) {
+		info.err = rc;
+		goto out;
+	}
+	inode = d_backing_inode(p.dentry);
+	if (!inode) {
+		path_put(&p);
+		info.err = -ENOENT;
+		goto out;
+	}
 
-    /* One call fills both fields: the old two-step form let sus_map_add() return early on
-     * ino==0 and then wrote map_entries[nmap-1] regardless - indexing -1 at worst,
-     * corrupting the previous rule's device at best. */
-    {
-        unsigned long ino = inode->i_ino;
-        dev_t dev = inode->i_sb->s_dev;
+	/* One call fills both fields: the old two-step form let sus_map_add() return early on
+	 * ino==0 and then wrote map_entries[nmap-1] regardless - indexing -1 at worst,
+	 * corrupting the previous rule's device at best.
+	 */
+	{
+		unsigned long ino = inode->i_ino;
+		dev_t dev = inode->i_sb->s_dev;
 
-        bool added;
+		bool added;
 
-        rc = sus_map_add_full(ino, dev, &added);
-        if (rc) {
-            path_put(&p);
-            info.err = rc;
-            goto out;
-        }
-        if (added)
-            SUSFS_LOGI("sus_map: added %s (ino=%lu) via supercall\n",
-                    info.target_pathname, ino);
-        path_put(&p);
+		rc = sus_map_add_full(ino, dev, &added);
+		if (rc) {
+			path_put(&p);
+			info.err = rc;
+			goto out;
+		}
+		if (added)
+			SUSFS_LOGI("sus_map: added %s (ino=%lu) via supercall\n",
+					info.target_pathname, ino);
+		path_put(&p);
 
-        rc = sus_map_ensure_probes(ino, dev, added);
-        if (rc) {
-            info.err = rc;
-            goto out;
-        }
-    }
-    info.err = 0;
+		rc = sus_map_ensure_probes(ino, dev, added);
+		if (rc) {
+			info.err = rc;
+			goto out;
+		}
+	}
+	info.err = 0;
 out:
-    /* upstream writes back only ->err for input-type commands */
-    if (copy_to_user(&((struct st_susfs_sus_map __user *)*arg)->err,
+	/* upstream writes back only ->err for input-type commands */
+	if (copy_to_user(&((struct st_susfs_sus_map __user *)*arg)->err,
                      &info.err, sizeof(info.err)))
-        pr_warn("sus_map supercall copy_to_user failed\n");
+		pr_warn("sus_map supercall copy_to_user failed\n");
 }

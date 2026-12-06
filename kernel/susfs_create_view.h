@@ -61,7 +61,6 @@ struct susfs_create_view {
 
 	uid_t caller_uid;
 	bool caller_is_app;
-	bool caller_is_su;
 	bool hide_from_apps;
 	bool control_visible;
 
@@ -69,13 +68,28 @@ struct susfs_create_view {
 	bool ordinary_rule;
 	bool self_protect;
 	bool pending;
-	bool is_resolver;
+
+	/* sus_path uid filter: when armed, the allow list replaces the owner rule. */
+	bool caller_filter_enabled;
+	bool caller_allowed;
 };
 
 struct susfs_create_decision {
 	enum susfs_create_action action;
 	bool need_parent_permission;
 };
+
+/* hide_from_apps=0 hides from every process.  Otherwise the uid filter, when armed, answers
+ * from the allow list (owner included); without it the upstream owner exception stands.
+ */
+static inline bool susfs_create_hide_by_uid(const struct susfs_create_view *v)
+{
+	if (!v->hide_from_apps)
+		return true;
+	if (v->caller_filter_enabled)
+		return v->caller_uid % 100000 >= 10000 && !v->caller_allowed;
+	return v->caller_is_app;
+}
 
 static inline struct susfs_create_decision
 susfs_create_decide_core(const struct susfs_create_view *v)
@@ -92,7 +106,8 @@ susfs_create_decide_core(const struct susfs_create_view *v)
 	case SUSFS_CREATE_ST_ABSENT:
 		/* A pending path rule blocks the create.  There is no inode owner to
 		 * exempt, so the ordinary gate is app-only (or everyone with
-		 * hide_from_apps=0); self-protect entries follow control_visible. */
+		 * hide_from_apps=0); self-protect entries follow control_visible.
+		 */
 		d.action = SUSFS_CREATE_PASS;
 		if (v->rule_matched && v->pending) {
 			bool hidden = false;
@@ -100,7 +115,7 @@ susfs_create_decide_core(const struct susfs_create_view *v)
 			if (v->self_protect)
 				hidden = !v->control_visible;
 			else if (v->ordinary_rule)
-				hidden = !v->hide_from_apps || v->caller_is_app;
+				hidden = susfs_create_hide_by_uid(v);
 			if (hidden)
 				d.action = SUSFS_CREATE_HIDE;
 		}
@@ -126,11 +141,12 @@ susfs_create_decide_core(const struct susfs_create_view *v)
 		bool hidden = false;
 
 		if (v->ordinary_rule) {
-			/* hide_from_apps=0 applies the set to every process; otherwise the
-			 * upstream gate is app-only and never hides the owner's own object. */
-			if (!v->hide_from_apps ||
-			    (v->caller_is_app && v->caller_uid != v->i_uid))
-				hidden = true;
+			/* With the uid filter armed the allow list decides, owner included. */
+			if (v->caller_filter_enabled)
+				hidden = susfs_create_hide_by_uid(v);
+			else
+				hidden = !v->hide_from_apps ||
+					 (v->caller_is_app && v->caller_uid != v->i_uid);
 		}
 		/* Control nodes are invisible to every non-root caller, not only apps. */
 		if (v->self_protect && !v->control_visible)

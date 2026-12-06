@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef SUSFS_FSNOTIFY_LIFETIME_H
 #define SUSFS_FSNOTIFY_LIFETIME_H
 

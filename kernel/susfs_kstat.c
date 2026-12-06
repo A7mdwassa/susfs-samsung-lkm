@@ -1,38 +1,21 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
- * susfs_kstat.c - spoof kstat fields (SUSFS SUS_KSTAT feature), LKM port.
+ * susfs_kstat.c - spoof kstat fields (SUS_KSTAT), LKM port.
  *
- * Interface mirrors the original SUSFS userspace commands, one command per write to
- * /proc/susfs_kstat:
- *   add_sus_kstat <path> - store the CURRENT stat of <path> as the spoof target
- *       (ino/dev/times/blocks/blksize), flags = KSTAT_AUTO_SPOOF; use it BEFORE the path is
- *       bind-mounted/overlayed, then call update_sus_kstat.
- *   add_sus_kstat_statically <path> <ino> <dev> <nlink> <size> <atime> <atime_nsec> <mtime>
- *       <mtime_nsec> <ctime> <ctime_nsec> <blocks> <blksize> - set each field explicitly;
- *       "default" keeps the current value and does NOT spoof that field, and only non-default
- *       fields get their KSTAT_SPOOF_* flag set.
- *   update_sus_kstat <path> / update_sus_kstat_full_clone <path> - re-resolve <path> (after it was
- *       bind-mounted/overlayed) and update target_ino/target_dev only, spoofed values staying as
- *       previously added; the _full_clone form also raises KSTAT_SPOOF_NLINK|KSTAT_SPOOF_SIZE.
- *   del <path> - remove one rule by its target pathname;   clear - remove all rules.
+ * /proc/susfs_kstat commands:
+ *   add_sus_kstat <path>                  store the CURRENT stat, flags = KSTAT_AUTO_SPOOF
+ *   add_sus_kstat_statically <path> <12>  "default" keeps a field as-is
+ *   update_sus_kstat[_full_clone] <path>  re-resolve ino/dev after bind-mount/overlay
+ *   del <path> | clear
  *
- * Hook strategy (LTO on this GKI inlines the stat chain vfs_fstatat -> vfs_statx -> vfs_getattr ->
- * cp_new_stat, so VFS-layer kprobes miss): the reliable hook is the RETURN of the stat syscall,
- * where the user statbuf is fully written - so this layer replaces the sys_call_table entries of
- * the numbers below and rewrites the requested fields of the user buffer in the wrapper's tail,
- * once the original has returned (see kstat_hooks[] and susfs_kstat_post()).  Native:
- * newfstatat(79), fstat(80), statx(291).
- * AArch32: fstatat64(327), stat64(195), lstat64(196), fstat64(197) -> struct stat64; stat(106),
- * lstat(107), fstat(108) -> struct compat_stat; statx(397) -> the SAME struct statx as native
- * (unistd32.h maps 397 to the native statx body, and struct statx is a fixed-width uapi struct, so
- * only the pointers are 32-bit).  Field offsets are arm64 asm-generic struct stat / struct statx
- * (offsetof + static_assert), the ARM EABI struct stat64 (hand-derived, see the note above
- * STAT64_ST_DEV_OFF) and struct compat_stat (offsetof + static_assert).  The
- * vfs_getattr kretprobe that used to stand behind this as a lower-layer fallback is GONE: its
- * removal and what replaced it are explained in the note above struct kstat_call_counters.
+ * LTO inlines the stat chain, so the hook is the RETURN of each stat syscall, where the user
+ * buffer is complete: the sys_call_table entry is replaced and the requested fields are rewritten
+ * in the wrapper's tail.  Native: newfstatat(79), fstat(80), statx(291).  AArch32: fstatat64(327),
+ * stat64(195), lstat64(196), fstat64(197), stat(106), lstat(107), fstat(108), statx(397).
  */
 
 #include <linux/module.h>
+#include "susfs_split.h"
 #include <linux/kprobes.h>
 #include <linux/uaccess.h>
 #include <linux/syscalls.h>
@@ -54,13 +37,19 @@
 #include "susfs_log.h"
 #include "susfs.h"	/* susfs_expose_proc, sus_path_dirent_filter(), SUS_NR_GETDENTS*_COMPAT */
 #include "susfs_fp_hook.h"	/* struct susfs_fp_hook + install/remove/drain: the table entries */
-#include "ksu_umount_gate.h"	/* susfs_is_current_proc_umounted_app (issue #34) */
+#include "sus_mount.h"	/* sus_mount_mnt_id_for_live(): the id on the mount, not on the path */
 #include "ksu_allow_gate.h"	/* the control-node gate is su's own */
+#include "ksu_umount_gate.h"	/* susfs_is_current_proc_umounted_app(): the read gate */
 #include "susfs_kprobe.h"
 #include "susfs_kstat_view.h"
+#include "mount.h"		/* fs/mount.h: real_mount(), mnt_id, mnt_parent */
+#include <linux/statfs.h>	/* struct kstatfs */
+#include <linux/file.h>	/* fdget()/fdput() for fstatfs */
+#include <asm/compat.h>	/* struct compat_statfs (AArch32 statfs) */
 
 /* KSTAT_SPOOF_* bits live in susfs_abi.h (upstream declares them in susfs.h next to struct
- * st_susfs_sus_kstat).  KSTAT_AUTO_SPOOF* below are /proc-interface masks, not supercall ABI. */
+ * st_susfs_sus_kstat).  KSTAT_AUTO_SPOOF* below are /proc-interface masks, not supercall ABI.
+ */
 #define KSTAT_AUTO_SPOOF (KSTAT_SPOOF_INO | KSTAT_SPOOF_DEV | \
 	KSTAT_SPOOF_ATIME_TV_SEC | KSTAT_SPOOF_ATIME_TV_NSEC | \
 	KSTAT_SPOOF_MTIME_TV_SEC | KSTAT_SPOOF_MTIME_TV_NSEC | \
@@ -90,6 +79,14 @@ struct sus_kstat_entry {
 	unsigned long spoofed_ctime_tv_nsec;
 	long long spoofed_blocks;
 	long spoofed_blksize;
+	/* 2.4.0's other half.  A rule holds numbers, never references, so both of these are
+	 * captured at add time: the id of the nearest mount that is NOT a KSU mount (what
+	 * statx's stx_mnt_id must say) and that mount's statfs (what statfs(2) must say).
+	 * Without them a faked file still answers "this lives on an oddly numbered mount",
+	 * and statfs() on it disagrees with the metadata printed beside it.
+	 */
+	int spoofed_mnt_id;
+	struct kstatfs spoofed_kstatfs;
 	unsigned int flags;
 };
 
@@ -103,7 +100,8 @@ static DEFINE_MUTEX(kstat_lock);
  * cannot be taken; a reader holds it only long enough to copy the matching entry out and must never
  * copy_to_user under it.  Rule: resolve first (sleeping, outside), then swap (non-sleeping, inside) -
  * publishing a slot before it is filled is a bug (an empty slot used to be visible as soon as nkstat
- * was bumped, before kern_path() had even run). */
+ * was bumped, before kern_path() had even run).
+ */
 static DEFINE_SPINLOCK(kstat_table_lock);
 
 /* The part of an entry a reader needs, copied out under kstat_table_lock. */
@@ -120,6 +118,8 @@ struct sus_kstat_snapshot {
 	unsigned long spoofed_ctime_tv_nsec;
 	long long spoofed_blocks;
 	long spoofed_blksize;
+	int spoofed_mnt_id;
+	struct kstatfs spoofed_kstatfs;
 	unsigned int flags;
 };
 
@@ -138,6 +138,8 @@ static void kstat_snapshot(const struct sus_kstat_entry *e,
 	s->spoofed_ctime_tv_nsec = e->spoofed_ctime_tv_nsec;
 	s->spoofed_blocks = e->spoofed_blocks;
 	s->spoofed_blksize = e->spoofed_blksize;
+	s->spoofed_mnt_id = e->spoofed_mnt_id;
+	memcpy(&s->spoofed_kstatfs, &e->spoofed_kstatfs, sizeof(s->spoofed_kstatfs));
 	s->flags = e->flags;
 }
 
@@ -157,7 +159,8 @@ static void kstat_snapshot(const struct sus_kstat_entry *e,
 
 /* The numbers above are a uapi contract, checked at build time instead of trusted: arm64 uses the
  * generic layout (__ARCH_WANT_NEW_STAT), and a DDK header change that moved a member would
- * otherwise corrupt the caller's stat buffer instead of failing this build. */
+ * otherwise corrupt the caller's stat buffer instead of failing this build.
+ */
 static_assert(offsetof(struct stat, st_dev) == ST_DEV_OFF, "stat.st_dev");
 static_assert(offsetof(struct stat, st_ino) == ST_INO_OFF, "stat.st_ino");
 static_assert(offsetof(struct stat, st_nlink) == ST_NLINK_OFF, "stat.st_nlink");
@@ -172,12 +175,13 @@ static_assert(offsetof(struct stat, st_ctime) == ST_CTIME_OFF, "stat.st_ctime");
  *
  * Upstream gates every sus_kstat read on susfs_is_current_proc_umounted_app(), exactly
  * (TIF_PROC_UMOUNTED && current_uid().val >= 10000).  KernelSU's setuid_hook sets that flag only
- * with the SUSFS integration compiled into the kernel, which this kernel has none of, so the flag
- * is asked of KernelSU itself instead: susfs_is_current_proc_umounted_app() answers it with
- * ksu_uid_should_umount() (ksu_umount_gate.h, issue #34).  The old `uid >= 10000` proxy spoofed for
- * every app uid, the manager and su-granted apps included.
- * Without any gate the spoofing would be visible to root too, wider than upstream.  Writers
- * (supercall, /proc) are configuration and stay ungated. */
+ * with the SUSFS integration compiled into the kernel, and this kernel has none of it, so the flag
+ * is asked of KernelSU itself: susfs_is_current_proc_umounted_app() answers it with
+ * ksu_uid_should_umount() (ksu_umount_gate.h).  The `(uid % 100000) >= 10000` proxy this gate used
+ * before 2.4.0 spoofed for every app uid - the manager and every su-granted app included, which
+ * are the callers most likely to look.  Without any gate the spoofing would be visible to root
+ * too, wider than upstream.  Writers (supercall, /proc) are configuration and stay ungated.
+ */
 static bool susfs_kstat_table_empty(void);
 
 static bool susfs_kstat_gate_ok(void)
@@ -192,7 +196,8 @@ static bool susfs_kstat_gate_ok(void)
 
 /* ---- table access ----
  * The *_table_* helpers are the ONLY places that modify kstat_entries or nkstat, each under
- * kstat_table_lock; their callers hold kstat_lock, making the index they pass stable. */
+ * kstat_table_lock; their callers hold kstat_lock, making the index they pass stable.
+ */
 
 /* Cheapest possible gate for the READ paths: with nothing registered no lookup can match, which on
  * the stat layer's entry tail saves the two copy_from_user() reads the spoofers do before matching, and
@@ -203,7 +208,8 @@ static bool susfs_kstat_gate_ok(void)
  * the entry it counts has been written, under kstat_table_lock (kstat_table_append stores the entry,
  * then bumps the count), so a stale non-zero value only means work we used to do and a stale zero can
  * cost at most the single read racing the very first add; the authoritative test is the locked lookup.
- * sus_path uses the same idiom (READ_ONCE(sus_path_count)). */
+ * sus_path uses the same idiom (READ_ONCE(sus_path_count)).
+ */
 static bool susfs_kstat_table_empty(void)
 {
 	return READ_ONCE(nkstat) == 0;
@@ -335,10 +341,12 @@ static void kstat_table_clear(void)
  * The spoofed dev is stored as userspace sees st_dev (new_encode_dev), so it is decoded with
  * new_decode_dev(), the kernel's own inverse, before being printed in the maj:min column; upstream
  * substitutes target_dev into the RAW dev local instead, printing "0:fe4b" for a file whose stat()
- * says 254:75.  Armed on the first rule that spoofs ino or dev. */
+ * says 254:75.  Armed on the first rule that spoofs ino or dev.
+ */
 
 /* Same buffer edit as the maps name/numbers rewrite in susfs_open_redirect.c: replace the first
- * occurrence of old[] with new[], growing only when the buffer has room. */
+ * occurrence of old[] with new[], growing only when the buffer has room.
+ */
 static bool kstat_buf_replace(struct seq_file *m, const char *old, size_t old_len,
 			      const char *new, size_t new_len)
 {
@@ -435,7 +443,8 @@ static int kstat_map_vma_ret(struct kretprobe_instance *ri, struct pt_regs *regs
 
 	/* Keep the column width, space-padding the run: a SHORTER run would pull the name left by the
 	 * difference and a line whose name does not line up with its neighbours is visible on its own.
-	 * A LONGER run does shift it - the rare case (a spoofed ino with more digits than the real one). */
+	 * A LONGER run does shift it - the rare case (a spoofed ino with more digits than the real one).
+	 */
 	while (new_len < old_len && new_len < (int)sizeof(new) - 1)
 		new[new_len++] = ' ';
 
@@ -460,13 +469,15 @@ static bool kstat_maps_registered;
  * check-then-act below needs a lock of its own: register_kretprobe() answers -EINVAL once another
  * task has resolved .addr, and the failure branch clears .addr, which without this lock disarms a
  * probe that is LIVE (its breakpoint stays installed, and unregister_kretprobe() can no longer
- * take it out).  sus_mount_ctl_lock and or_lock exist for the same reason. */
+ * take it out).  sus_mount_ctl_lock and or_lock exist for the same reason.
+ */
 static DEFINE_MUTEX(kstat_maps_ctl_lock);
 
 /* Set by kstat_maps_disarm() while it holds the lock.  kstat_maps_arm() is reachable from the
  * /proc node (kstat_proc_write) as well as the supercall, and the node holds no module reference,
  * so without this a write that is already inside the handler could arm the kretprobe again after
- * the module started going away - its handler would then outlive the module. */
+ * the module started going away - its handler would then outlive the module.
+ */
 static bool kstat_maps_exiting;
 
 static void kstat_maps_arm(void)
@@ -488,7 +499,8 @@ static void kstat_maps_arm(void)
 		 * the add/update/clear paths and from the supercall), so the struct has to come back
 		 * clear: a failure that happened after the symbol was resolved leaves .addr set, and
 		 * the retry would be refused with -EINVAL instead of trying again - see
-		 * susfs_kprobe.h.  Safe under the lock. */
+		 * susfs_kprobe.h.  Safe under the lock.
+		 */
 		susfs_krp_forget_addr(&krp_kstat_map_vma);
 		mutex_unlock(&kstat_maps_ctl_lock);
 		pr_warn("susfs_kstat: register_kretprobe(show_map_vma) failed %d - maps keeps printing the real dev:ino\n",
@@ -507,7 +519,8 @@ static void kstat_maps_disarm(void)
 	 * be one critical section - exactly what the /proc-reachable arm path needs.  If a runtime
 	 * disarm is ever wanted (say for `clear`), it must NOT come through here: the flag is
 	 * permanent, so disarming at runtime would make kstat_maps_arm() refuse for the rest of the
-	 * module's life.  Such a caller needs its own _locked() variant. */
+	 * module's life.  Such a caller needs its own _locked() variant.
+	 */
 	kstat_maps_exiting = true;
 	if (!kstat_maps_registered) {
 		mutex_unlock(&kstat_maps_ctl_lock);
@@ -541,7 +554,8 @@ static void kstat_maps_disarm(void)
  * user syscall exit.  io_uring's IORING_OP_STATX / IORING_OP_FSTAT call vfs_statx() from a worker
  * or from io_uring_enter, so the LSM layer (sus_path's inode_getattr slot) still answers ENOENT for
  * a hidden file, but there is no wrapper tail to rewrite it and the caller sees the REAL numbers - see
- * COVERAGE.md's io_uring row.  The same is true of an in-kernel caller of vfs_getattr. */
+ * COVERAGE.md's io_uring row.  The same is true of an in-kernel caller of vfs_getattr.
+ */
 struct kstat_call_counters {
 	atomic_t calls;		/* this number returned 0: it reached the statbuf code */
 	atomic_t ret_err;	/* this number returned -errno */
@@ -553,8 +567,9 @@ struct kstat_call_counters {
 	atomic_t match_noflag;	/* matched, but this buffer has no field we impersonate */
 	atomic_t uaccess;	/* copy_from_user/copy_to_user failed */
 	atomic_t narrow;	/* matched, but a field was left ALONE: this buffer cannot represent
-				 * the value (32-bit ino/nlink/size in struct compat_stat - the
-				 * kernel answers those with -EOVERFLOW rather than truncate) */
+	 * the value (32-bit ino/nlink/size in struct compat_stat - the
+	 * kernel answers those with -EOVERFLOW rather than truncate)
+	 */
 };
 
 #define KSTAT_COUNTERS(nm)						\
@@ -575,7 +590,8 @@ KSTAT_COUNTERS(lstat64);
 KSTAT_COUNTERS(fstat64);
 /* struct compat_stat (AArch32 106/107/108) and AArch32 statx (397) get counters of their own:
  * "the 64-bit path works" says nothing about the 32-bit one, and mixing the two would hide exactly
- * that. */
+ * that.
+ */
 KSTAT_COUNTERS(compat_stat);
 KSTAT_COUNTERS(compat_statx);
 
@@ -583,7 +599,8 @@ KSTAT_COUNTERS(compat_statx);
  * point arm64 gives either ABI (native 79/80/291, AArch32 106/107/108, 195/196/197, 327, 397), so a
  * hit here means the kernel grew a new one, a number belongs to another ABI's table, or a tracer
  * rewrote the syscall number.  The window is where stat numbers live (fs/stat.c's callers), not a
- * claim about any particular number. */
+ * claim about any particular number.
+ */
 #define KSTAT_NR_SCAN_LO	106
 #define KSTAT_NR_SCAN_HI	600
 #define KSTAT_UNLISTED_SEEN	8
@@ -594,10 +611,16 @@ static long kstat_unlisted_seen[KSTAT_UNLISTED_SEEN];
 
 static void kstat_note_unlisted(long nr)
 {
-	int slot;
+	unsigned int slot;
 
 	atomic_inc(&n_kstat_unlisted);
-	slot = atomic_inc_return(&kstat_unlisted_next) - 1;
+	/* atomic_t is int: after ~2^31 hits the counter wraps negative, and a negative slot
+	 * indexed kstat_unlisted_seen before the array.  The counter may still wrap; the slot
+	 * must not.  Every other counter that gates a repeated log line below is compared as
+	 * unsigned for the same reason - as an int, "<= 40" stays true forever once it wraps,
+	 * which is one line per trigger from then on.
+	 */
+	slot = (unsigned int)atomic_inc_return(&kstat_unlisted_next) - 1;
 	kstat_unlisted_seen[slot % KSTAT_UNLISTED_SEEN] = nr;
 }
 
@@ -610,7 +633,8 @@ struct kstat_call_state {
 static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long statbuf)
 {
 	/* Snapshot, not a pointer into the table: a concurrent writer must not be able to retarget the
-	 * entry between the match and the copy_to_user below, which must not run under a spinlock. */
+	 * entry between the match and the copy_to_user below, which must not run under a spinlock.
+	 */
 	struct sus_kstat_snapshot snap;
 	const struct sus_kstat_snapshot *e = &snap;
 	unsigned long ino = 0, dev = 0;
@@ -749,40 +773,20 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	return rewrote;
 }
 
-/* AArch32 (compat) statbuf layouts.  There are TWO, and which one a syscall fills is decided by
- * its NUMBER, not by the caller being 32-bit:
- *   __NR_stat64 195, __NR_lstat64 196, __NR_fstat64 197, __NR_fstatat64 327 -> struct stat64
- *       (arch/arm64/include/asm/stat.h), filled by cp_new_stat64() via SYSCALL_DEFINE2(stat64)/
- *       (lstat64)/(fstat64) and SYSCALL_DEFINE4(fstatat64) (fs/stat.c, __ARCH_WANT_COMPAT_STAT64);
- *       this struct is NOT struct compat_stat.  All four are handled below (the first three keep
- *       statbuf in args[1], fstatat64 in args[2]).
- *   __NR_stat 106, __NR_lstat 107, __NR_fstat 108 -> struct compat_stat
- *       (arch/arm64/include/asm/compat.h) via cp_compat_stat().  They ARE mapped in this tree's
- *       arch/arm64/include/asm/unistd32.h (106 -> compat_sys_newstat, 107 -> newlstat, 108 ->
- *       newfstat) and they ARE handled now, by susfs_kstat_spoof_compat_stat() below - the third
- *       layout, whose offsets are pinned with offsetof()/static_assert() right after this comment.
- *       Their key is the same (ino, new_encode_dev(dev)) the other families carry, so the rule table
- *       and susfs_kstat_lookup() are shared; what differs is the FIELD WIDTHS: st_ino is 32-bit,
- *       st_nlink is 16-bit and st_size/st_blksize/st_blocks are 32-bit compat_off_t, so the write
- *       side refuses a value this struct cannot represent exactly where the kernel refuses it too
- *       (cp_compat_stat() answers -EOVERFLOW for an ino/nlink that does not fit and for a size above
- *       MAX_NON_LFS) - that is what the per-number `narrow` counter counts.
- *       AArch32 statx 397 is NOT a layout of its own: unistd32.h maps it to the native statx body,
- *       and struct statx is a fixed-width uapi struct, so the STATX offsets below serve it unchanged
- *       (only the buffer pointer is 32-bit and goes through compat_ptr()).
- *       Struct stat64 and struct compat_stat must never be confused: this is what an earlier version
- *       of this file did - it read the lookup key from struct stat64's +4 (the HIGH half of its
- *       64-bit st_dev) for the 106/107/108 buffers, so the key could never match, and a match would
- *       have written into st_dev/st_rdev.
- *
- * ALIGNMENT (these numbers were established twice): compat_u64/compat_s64 are
- * __attribute__((aligned(4))) only when CONFIG_COMPAT_FOR_U64_ALIGNMENT is set
- * (include/asm-generic/compat.h), and only the 32-bit arm architecture selects it - so on this
- * arm64 kernel the plain `typedef s64 compat_s64;` applies, u64 members keep natural 8-byte
- * alignment, and st_size is at +48 (not +44), st_ino at +96 (not +88).  A 4-byte-aligned read is
- * not a silent near-miss - measured on device with tools/susfs_compat_stat, a 6-byte file reported
- * size=25769803776 = 6 << 32 (low half from padding, high half from the value).  The offsets below
- * are what that client and the kernel agree on. */
+/* AArch32 (compat) statbuf layouts.  The layout is chosen by syscall NUMBER, not by the caller:
+ *   __NR_stat64 195 / lstat64 196 / fstat64 197 / fstatat64 327 -> struct stat64
+ *       (arch/arm64/include/asm/stat.h, cp_new_stat64()); NOT struct compat_stat.
+ *   __NR_stat 106 / lstat 107 / fstat 108 -> struct compat_stat (cp_compat_stat()), 32-bit ino
+ *       and nlink, compat_off_t sizes; values that do not fit are refused the way cp_compat_stat()
+ *       refuses them (-EOVERFLOW), which is what the per-number `narrow` counter counts.
+ *   __NR_statx 397 -> the native struct statx (unistd32.h maps it to the native body; only the
+ *       pointer is 32-bit and goes through compat_ptr()).
+ * Confusing stat64 with compat_stat was a real bug here (the key came from stat64's high st_dev
+ * half), so the offsets are pinned with offsetof()/static_assert().
+ * ALIGNMENT: compat_u64 is 4-byte aligned only with CONFIG_COMPAT_FOR_U64_ALIGNMENT, which only
+ * 32-bit arm selects - on arm64 u64 members keep natural alignment, so st_size is at +48 and
+ * st_ino at +96 (wrong offsets measured: a 6-byte file read as size=25769803776).
+ */
 #define STAT64_ST_DEV_OFF       0	/* compat_u64 */
 #define STAT64_ST_BROKEN_INO_OFF 12	/* compat_ulong_t __st_ino (one of the two ino fields) */
 #define STAT64_ST_NLINK_OFF     20	/* compat_uint_t */
@@ -796,7 +800,6 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 #define STAT64_ST_CTIME_OFF     88
 #define STAT64_ST_CTIME_NSEC_OFF 92
 #define STAT64_ST_INO_OFF       96	/* compat_u64 st_ino (also written; the KEY is read from +12) */
-#define STAT64_ST_SIZE          104
 
 /* struct compat_stat (the AArch32 stat()/lstat()/fstat() layout, 106/107/108).  Unlike the struct
  * stat64 block above these are taken from the kernel's OWN type (linux/compat.h -> asm/compat.h),
@@ -813,7 +816,8 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
  * above MAX_NON_LFS, all answer -EOVERFLOW.  The write-back below follows the same rule (skip the
  * field, count it in `narrow`) rather than writing a value the kernel itself would never have put
  * there.  st_blksize/st_blocks/the timestamps are plain assignments in the kernel, so those are
- * written at their own width like it does. */
+ * written at their own width like it does.
+ */
 #define COMPAT_STAT_ST_DEV_OFF		((int)offsetof(struct compat_stat, st_dev))
 #define COMPAT_STAT_ST_INO_OFF		((int)offsetof(struct compat_stat, st_ino))
 #define COMPAT_STAT_ST_NLINK_OFF	((int)offsetof(struct compat_stat, st_nlink))
@@ -843,7 +847,8 @@ static_assert(offsetof(struct compat_stat, st_ctime) == 48, "compat_stat.st_ctim
 static_assert(offsetof(struct compat_stat, st_ctime_nsec) == 52, "compat_stat.st_ctime_nsec");
 static_assert(sizeof(struct compat_stat) == 64, "compat_stat size");
 /* The widths the write-back has to respect (see the note above): if any of these ever changed, the
- * `narrow` decisions below would silently become wrong. */
+ * `narrow` decisions below would silently become wrong.
+ */
 static_assert(sizeof(((struct compat_stat *)0)->st_dev) == 4, "compat_stat.st_dev width");
 static_assert(sizeof(((struct compat_stat *)0)->st_ino) == 4, "compat_stat.st_ino width");
 static_assert(sizeof(((struct compat_stat *)0)->st_nlink) == 2, "compat_stat.st_nlink width");
@@ -854,26 +859,30 @@ static_assert(sizeof(((struct compat_stat *)0)->st_atime) == 4, "compat_stat.st_
 static_assert(sizeof(((struct compat_stat *)0)->st_atime_nsec) == 4, "compat_stat.st_atime_nsec width");
 
 /* ARM EABI syscall numbers that fill struct stat64 (arch/arm64/include/asm/unistd32.h; the
- * statbuf argument position is from fs/stat.c's COMPAT_SYSCALL_DEFINE2/4). */
+ * statbuf argument position is from fs/stat.c's COMPAT_SYSCALL_DEFINE2/4).
+ */
 /* AArch32 stat numbers, from the 32-bit ARM table (arch/arm/tools/syscall.tbl) - an arm64 tree
  * has no macro for them.  They are only reached for a task running that ABI: arm64's native
  * 195/196/197 are shmctl/shmat/shmdt (whose second argument is an address or a small integer,
  * not a statbuf) and its native 79/80 are newfstatat/fstat, which AArch32 numbers 79/80 give to
- * settimeofday/getgroups. */
+ * settimeofday/getgroups.
+ */
 #define COMPAT_FSTATAT64_NR	327	/* fstatat64(dfd, path, statbuf, flag) */
 #define COMPAT_STAT64_NR	195	/* stat64(path, statbuf) */
 #define COMPAT_LSTAT64_NR	196	/* lstat64(path, statbuf) */
 #define COMPAT_FSTAT64_NR	197	/* fstat64(fd, statbuf) */
 /* struct compat_stat trio: statbuf is args[1] in all three (COMPAT_SYSCALL_DEFINE2(newstat,
  * filename, statbuf) and DEFINE2(newfstat, fd, statbuf) in fs/stat.c), and all three end in
- * cp_compat_stat(). */
+ * cp_compat_stat().
+ */
 #define COMPAT_STAT_NR		106	/* stat(path, struct compat_stat *) */
 #define COMPAT_LSTAT_NR		107	/* lstat(path, struct compat_stat *) */
 #define COMPAT_FSTAT_NR		108	/* fstat(fd, struct compat_stat *) */
 /* AArch32 statx: yes, 32-bit callers have it (unistd32.h:397), and it is the NATIVE statx body -
  * fs/stat.c has no COMPAT_SYSCALL_DEFINE for statx on arm64 - filling the same 256-byte
  * struct statx at a zero-extended 32-bit pointer.  statbuf is args[4] and the requested mask
- * args[3], exactly as in the native case; only the counter differs (see KSTAT_COUNTERS above). */
+ * args[3], exactly as in the native case; only the counter differs (see KSTAT_COUNTERS above).
+ */
 #define COMPAT_STATX_NR		397	/* statx(dfd, path, flags, mask, struct statx *) */
 
 struct kstat_nr_entry {
@@ -892,7 +901,8 @@ static struct kstat_nr_entry kstat_nr_table[] = {
 	{ COMPAT_FSTAT64_NR,   "fstat64/compat",   &cnt_fstat64 },
 	/* The struct compat_stat trio and AArch32 statx: separate rows on purpose - a 32-bit caller
 	 * that only ever uses stat()/lstat()/fstat() (no stat64) would otherwise be invisible in this
-	 * table, and that is precisely the case the offsets above exist for. */
+	 * table, and that is precisely the case the offsets above exist for.
+	 */
 	{ COMPAT_STAT_NR,      "stat/compat",      &cnt_compat_stat },
 	{ COMPAT_LSTAT_NR,     "lstat/compat",     &cnt_compat_stat },
 	{ COMPAT_FSTAT_NR,     "fstat/compat",     &cnt_compat_stat },
@@ -1048,7 +1058,8 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
  * above COMPAT_STAT_ST_DEV_OFF.  The three refusals below mirror cp_compat_stat()'s -EOVERFLOW
  * guards (ino, nlink, size): the kernel never puts a value in those fields that does not fit, so
  * neither does this - the field keeps what the kernel wrote and the `narrow` counter is bumped,
- * rather than handing the caller a truncated (and, for size, negative) number. */
+ * rather than handing the caller a truncated (and, for size, negative) number.
+ */
 static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned long statbuf)
 {
 	struct sus_kstat_snapshot snap;
@@ -1208,13 +1219,18 @@ struct susfs_statx_offs {
 	unsigned short dev, dev_minor, ino, nlink, size, blksize, blocks;
 	unsigned short atime_sec, atime_nsec, mtime_sec, mtime_nsec,
 		       ctime_sec, ctime_nsec, mask;
+	/* statx is the only stat family that reports the mount id (it is what
+	 * STATX_MNT_ID was added for), and it is the only one this needs an offset for.
+	 */
+	unsigned short mnt_id;
 };
 
 static const struct susfs_statx_offs kstat_statx_offs = {
 	.dev = offsetof(struct statx, stx_dev_major),
 	/* statx is the one family that hands out the two device halves separately; the table
 	 * stores the encoded value st_dev carries, so the lookup key has to be rebuilt from
-	 * both halves before the lookup below. */
+	 * both halves before the lookup below.
+	 */
 	.dev_minor = offsetof(struct statx, stx_dev_minor),
 	.ino = offsetof(struct statx, stx_ino),
 	.nlink = offsetof(struct statx, stx_nlink),
@@ -1228,6 +1244,7 @@ static const struct susfs_statx_offs kstat_statx_offs = {
 	.ctime_sec = offsetof(struct statx, stx_ctime),
 	.ctime_nsec = offsetof(struct statx, stx_ctime) + offsetof(struct timespec64, tv_nsec),
 	.mask = offsetof(struct statx, stx_mask),
+	.mnt_id = offsetof(struct statx, stx_mnt_id),
 };
 
 static_assert(offsetof(struct statx, stx_mask) == 0x00, "statx.stx_mask");
@@ -1322,7 +1339,8 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 	/* statx reports the device as two halves, while the table stores the ENCODED value the
 	 * other stat families put in st_dev (sus_kstat_entry.dev): read both halves and encode
 	 * them the same way, or the lookup key can never match and the whole statx spoof is dead.
-	 * (Reading only stx_dev_major here is exactly that bug.) */
+	 * (Reading only stx_dev_major here is exactly that bug.)
+	 */
 	if (copy_from_user(&dev_major, (void __user *)(sbuf + o->dev), sizeof(dev_major))) {
 		atomic_inc(&st->cnt->uaccess);
 		return false;
@@ -1381,7 +1399,8 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 		unsigned int enc = (unsigned int)e->spoofed_dev;
 		/* stx_dev_major/minor are u32 each: write all four bytes of each half.  Writing a u16
 		 * per half would leave the upper bytes of the real device number behind for any minor
-		 * that does not fit 16 bits. */
+		 * that does not fit 16 bits.
+		 */
 		unsigned int maj = (enc & 0xfff00u) >> 8;
 		unsigned int min = MINOR(new_decode_dev(enc));
 
@@ -1390,6 +1409,22 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 			return false;
 		}
 		if (copy_to_user((void __user *)(sbuf + o->dev_minor), &min, sizeof(min))) {
+			atomic_inc(&st->cnt->uaccess);
+			return false;
+		}
+		rewrote = true;
+	}
+
+	/* Gated on the buffer's own mask, not on the requested one: stx_mnt_id is only
+	 * meaningful when the filesystem filled it, and a rule must not answer a field
+	 * the caller never asked for.  spoofed_mnt_id >= 0 means one was captured at add: the
+	 * namespace's first mount is mnt_id 0, so 0 is a real answer and -1 is the sentinel.
+	 * time (0 and -1 both mean "nothing to say").
+	 */
+	if ((buf_mask & STATX_MNT_ID) && e->spoofed_mnt_id >= 0) {
+		u64 v = (u64)e->spoofed_mnt_id;
+
+		if (copy_to_user((void __user *)(sbuf + o->mnt_id), &v, sizeof(v))) {
 			atomic_inc(&st->cnt->uaccess);
 			return false;
 		}
@@ -1417,7 +1452,7 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
  * syscall_get_nr() and the two classifiers below were paid on all of them - measured at ~28 ns per
  * syscall when the stat family moved onto it (getpid 113 -> 141 ns), and re-measured at the time of
  * this change as 126 ns without the tracepoint vs 151 ns with it (three runs each, +25..31 ns), on
- * the same device the module ships to.  As a wrapper tail it runs only for the thirteen numbers in
+ * the same device the module ships to.  As a wrapper tail it runs only for the fourteen numbers in
  * kstat_hooks[], and both the "which ABI" and the "which syscall" questions are answered by which
  * table entry was called rather than by a test that every syscall has to pay for.  Nothing is lost:
  * the arguments arrive from the wrapper, which copies them out of regs BEFORE calling the original
@@ -1432,7 +1467,8 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
  * `out` is the wrapper's answer and starts at the original's return value: the stat family rewrites
  * the caller's buffer and leaves the return value alone, while the listing filter shortens the count
  * and must hand that back - the tracepoint did it with syscall_set_return_value(), which a wrapper
- * has no regs to do it with. */
+ * has no regs to do it with.
+ */
 static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *args,
 				     long ret, long *out)
 {
@@ -1453,7 +1489,8 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 		 * read.
 		 * The armed flag is not tested here any more: sus_path_dirent_filter() checks
 		 * it itself, together with ret <= 0 and a NULL buffer, so a second gate at this
-		 * call site only duplicated it while looking like coverage. */
+		 * call site only duplicated it while looking like coverage.
+		 */
 		if (ret <= 0) {
 			sus_path_dirent_filter(lay, 0, ret);
 			return;
@@ -1472,7 +1509,8 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 	 * Gated on the ABI for the same reason as the listing numbers above: on arm64 the native
 	 * table's 195/196/197 are shmctl/shmat/shmdt, and shmat's second argument is a mapped
 	 * address - read as a compat struct stat64 buffer it would hand back whatever the caller
-	 * happens to have there, and on a rule hit rewrite it. */
+	 * happens to have there, and on a rule hit rewrite it.
+	 */
 	if (compat) {
 		switch (nr) {
 		case COMPAT_FSTATAT64_NR:
@@ -1491,12 +1529,14 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 		case COMPAT_LSTAT_NR:
 		case COMPAT_FSTAT_NR:
 			/* struct compat_stat, NOT struct stat64 - see the offsets and the widths
-			 * above; the two differ in every field after st_ino. */
+			 * above; the two differ in every field after st_ino.
+			 */
 			c = &cnt_compat_stat;
 			break;
 		case COMPAT_STATX_NR:
 			/* A counter of its own: "64-bit statx is spoofed" says nothing about the
-			 * 32-bit one, and mixing them is how a 32-bit-only gap stayed invisible. */
+			 * 32-bit one, and mixing them is how a 32-bit-only gap stayed invisible.
+			 */
 			c = &cnt_compat_statx;
 			break;
 		default:
@@ -1524,7 +1564,8 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 	if (!c) {
 		/* A listing number cannot reach this point any more: the gate at the top of this
 		 * function answers both getdents ABIs before the stat switch, so only the stat
-		 * range is worth noting here. */
+		 * range is worth noting here.
+		 */
 		if (nr >= KSTAT_NR_SCAN_LO && nr <= KSTAT_NR_SCAN_HI)
 			kstat_note_unlisted(nr);
 		return;
@@ -1542,11 +1583,13 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 
 	/* The statbuf argument is NOT the same one for every syscall, so the NULL check has to live
 	 * inside each branch: fstat64(fd, statbuf) keeps it in args[1], and checking args[2] first
-	 * made every 32-bit fstat64() return early - the rule applied to fstatat64, not to fstat64. */
+	 * made every 32-bit fstat64() return early - the rule applied to fstatat64, not to fstat64.
+	 */
 	/* Argument positions differ per number, so this stays a number switch - but only numbers
 	 * the gate above selected for THIS ABI can reach it, and the two ABIs' number sets
 	 * (79/80/291 native; 106/107/108, 195/196/197, 327, 397 compat) do not overlap, so it needs
-	 * no gate of its own. */
+	 * no gate of its own.
+	 */
 	switch (nr) {
 	case __NR_newfstatat:
 		/* The arguments come from the wrapper now - see the note above. */
@@ -1603,7 +1646,8 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 		/* stat(path, statbuf), lstat(path, statbuf), fstat(fd, statbuf): the buffer is
 		 * args[1] in all three (fs/stat.c: COMPAT_SYSCALL_DEFINE2(newstat, filename,
 		 * statbuf) and DEFINE2(newfstat, fd, statbuf)).  struct compat_stat, so the
-		 * write-back is susfs_kstat_spoof_compat_stat(), not the one above. */
+		 * write-back is susfs_kstat_spoof_compat_stat(), not the one above.
+		 */
 		/* The arguments come from the wrapper now - see the note above. */
 		if (!args[1]) {
 			atomic_inc(&c->no_buf);
@@ -1616,27 +1660,16 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 
 /* ==== the sys_call_table entries that drive the post-check above ==== */
 /*
- * This is what replaced the stat layer's table entries.  Thirteen entries, one per (number, ABI)
- * pair, because the two questions that tracepoint had to answer on EVERY syscall - "which ABI is
- * the caller" and "which number is this" - are both answered here by which entry was called: a
- * 32-bit task never reaches sys_call_table, and the compat table does not share its numbering with
- * the native one (AArch32 141 is getdents where arm64's 141 is getpriority; its 195/196/197 are
- * stat64/lstat64/fstat64 where the native ones are shmctl/shmat/shmdt).
+ * Fourteen (number, ABI) pairs.  Both questions the old tracepoint had to answer on every syscall -
+ * "which ABI is the caller" and "which number is this" - are answered here by which entry was
+ * called: a 32-bit task never reaches sys_call_table, and the compat table does not share its
+ * numbering with the native one (AArch32 141 is getdents where arm64's 141 is getpriority; its
+ * 195/196/197 are stat64/lstat64/fstat64 where the native ones are shmctl/shmat/shmdt).  The
+ * measurement, and why the arguments are copied out of regs BEFORE the original runs, are in the
+ * note above susfs_kstat_post().
  *
- * WHY IT MOVED.  As a tracepoint the callback ran on every syscall exit and paid
- * is_compat_task(), syscall_get_nr() and two classifiers for all of them.  Measured on the device
- * before this change, on the getpid line of a no-libc benchmark (no entry of ours is involved there, so it
- * is the cost of whatever fires on every syscall):
- *
- *     kstat layer forced off (fail_layer=10)   126 / 126 / 126 ns   <- no tracepoint
- *     everything armed                        151 / 150 / 151 ns   <- tracepoint registered
- *
- * i.e. +25..31 ns per syscall, on every syscall, whether or not it is one this module cares about.
- * Now only these thirteen numbers pay anything, and both classifiers went away with the tracepoint.
- *
- * Arguments are copied out of regs BEFORE the original runs: a syscall's return value is written
- * into regs->regs[0] (arch/arm64/kernel/syscall.c, and the compat entry point does the same), so
- * reading them afterwards would hand the spoofers the return value in place of the first argument.
+ * nr < 0 means "this number exists in the compat table only" (struct susfs_fp_hook spells that out);
+ * every AArch32 entry below is one of those, because its native namesake is a different syscall.
  *
  * __nocfi is mandatory on the wrapper, for the reason susfs_opath.c states at length: it is reached
  * by an indirect call out of the kernel's table, and it calls the original the same way.  The NULL
@@ -1644,11 +1677,9 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
  * writes the table - it is what turns a future mistake there into one failed syscall instead of a
  * jump to address 0.
  *
- * nr < 0 means "this number exists in the compat table only" (struct susfs_fp_hook spells that
- * out); every AArch32 entry below is one of those, because its native namesake is a different
- * syscall.  The .sym fields are for the diagnostic dump only - susfs_fp_dump_entry() resolves them
- * by name - so one that does not match what this kernel calls the entry shows up as "no symbol"
- * there and changes nothing about the hook itself.
+ * The .sym fields are for the diagnostic dump only - susfs_fp_dump_entry() resolves them by name - so
+ * one that does not match what this kernel calls the entry shows up as "no symbol" there and changes
+ * nothing about the hook itself.
  */
 static susfs_syscall_fn_t kstat_orig_nfstatat;
 static susfs_syscall_fn_t kstat_orig_fstat;
@@ -1691,7 +1722,8 @@ SUSFS_KSTAT_WRAPPER(kstat_wrap_statx, kstat_orig_statx, __NR_statx, false)
  * ever writing to the caller's buffer, which is what removes the two tells the post-hoc
  * filter leaves (the d_ino = 0 placeholder, and the scrub that can be faulted).  When that
  * layer declines - unresolved symbol, prefilter=0 - this falls back to exactly what the
- * macro does, so hiding continues either way. */
+ * macro does, so hiding continues either way.
+ */
 static __nocfi long kstat_wrap_getdents64(const struct pt_regs *regs)
 {
 	susfs_syscall_fn_t orig = READ_ONCE(kstat_orig_getdents64);
@@ -1822,7 +1854,104 @@ static int susfs_kstat_resolve(const char *path, unsigned long *ino, dev_t *dev)
 
 /* resolve <path> and fill the spoofed_* fields with its CURRENT stat (the generic_fillattr
  * mapping).  Fills a DETACHED entry only: callers build here, then commit through one of the
- * kstat_table_* helpers, so nothing half-built is ever visible to a reader. */
+ * kstat_table_* helpers, so nothing half-built is ever visible to a reader.
+ */
+/* ---- 2.4.0: where the file really lives ----
+ *
+ * Two numbers were missing from the fake: statx's stx_mnt_id (which mount the file is on) and
+ * statfs(2) (what that mount holds).  Both are captured at add time into plain values, because a
+ * rule holds numbers and never references - nothing here can pin a mount or a filesystem in place.
+ */
+static int (*kstat_vfs_statfs_fn)(const struct path *path, struct kstatfs *buf);
+
+/* Upstream's DEFAULT_KSU_MNT_ID (susfs_def.h).  Its own kernel patch makes SUSFS's mount ids
+ * allocate from this floor upward so "is this a KSU mount" is one comparison.  This module does not
+ * patch the allocator, so on a stock Samsung kernel every id is below it and the walk below answers
+ * "the mount itself" - the honest answer - while the code is what makes the day a KSU mount does
+ * appear cost nothing but a reread.
+ */
+#ifndef DEFAULT_KSU_MNT_ID
+#define DEFAULT_KSU_MNT_ID 2000000000
+#endif
+
+#define KSTAT_MNT_WALK_MAX	64
+
+/* The one indirect call into the kernel this file makes, in its own __nocfi noinline function: a
+ * checked indirect call to a kernel symbol is a CFI panic rather than an error return, and
+ * susfs_kstat_fill_from_path() must stay checkable.
+ */
+static __nocfi noinline int kstat_statfs_snapshot(const struct path *path, struct kstatfs *out)
+{
+	if (!kstat_vfs_statfs_fn)
+		return -EOPNOTSUPP;
+	return kstat_vfs_statfs_fn(path, out);
+}
+
+/* Upstream's susfs_get_non_sus_mnt_id_from_mnt(): walk mnt_parent until a mount whose id is below
+ * DEFAULT_KSU_MNT_ID.  Upstream holds lock_mount_hash() for the walk; that is a static inline over
+ * mount_lock, a seqlock this module can only reach by name, so the walk here is pointer chasing
+ * with a hop cap instead.  A mount's parent cannot be freed while the child exists, so the walk
+ * cannot dereference freed memory; the cap turns a chain that somehow cycles into "the mount we
+ * started from" instead of a hang.
+ */
+static struct mount *kstat_non_sus_mount(struct mount *mnt)
+{
+	struct mount *cur = mnt;
+	int hops;
+
+	if (!cur)
+		return NULL;
+	if (READ_ONCE(cur->mnt_id) < DEFAULT_KSU_MNT_ID)
+		return cur;
+
+	for (hops = 0; hops < KSTAT_MNT_WALK_MAX; hops++) {
+		struct mount *parent = READ_ONCE(cur->mnt_parent);
+
+		if (!parent || parent == cur)
+			break;
+		if (READ_ONCE(parent->mnt_id) < DEFAULT_KSU_MNT_ID)
+			return parent;
+		cur = parent;
+	}
+	return mnt;
+}
+
+static void kstat_capture_mount(struct sus_kstat_entry *e, const struct path *p)
+{
+	struct mount *non_sus = kstat_non_sus_mount(real_mount(p->mnt));
+	struct vfsmount *v;
+	struct path sp;
+	int mnt_id;
+
+	e->spoofed_mnt_id = -1;
+	memset(&e->spoofed_kstatfs, 0, sizeof(e->spoofed_kstatfs));
+	/* stx_mnt_id has to name a line mountinfo still prints.  Reading it straight off
+	 * real_mount(p->mnt) only works where that container is the one the mount table
+	 * lists; on a Samsung kernel the path's vfsmount is a separate object and the
+	 * container's id reads 0, which names no mount at all (mountinfo starts at 1).
+	 * The namespace list knows the mount, so ask it first and keep the container as
+	 * the fallback for kernels that do not split the two.
+	 */
+	mnt_id = sus_mount_mnt_id_for_live(p->mnt);
+	if (mnt_id <= 0 && non_sus)
+		mnt_id = (int)READ_ONCE(non_sus->mnt_id);
+	if (mnt_id > 0)
+		e->spoofed_mnt_id = mnt_id;
+	if (!non_sus)
+		return;
+
+	v = &non_sus->mnt;
+	if (!v->mnt_root || IS_ERR(v->mnt_root))
+		return;
+
+	sp.mnt = v;
+	sp.dentry = dget(v->mnt_root);
+	(void)mntget(v);
+	if (kstat_statfs_snapshot(&sp, &e->spoofed_kstatfs))
+		memset(&e->spoofed_kstatfs, 0, sizeof(e->spoofed_kstatfs));
+	path_put(&sp);
+}
+
 static int susfs_kstat_fill_from_path(struct sus_kstat_entry *e, const char *path)
 {
 	struct path p;
@@ -1838,7 +1967,8 @@ static int susfs_kstat_fill_from_path(struct sus_kstat_entry *e, const char *pat
 	 * inode_get_atime()/inode_get_mtime() - which reassemble the very same struct timespec64 by
 	 * value, and are what the second #if below uses; reading the old fields directly no longer
 	 * compiles there.  The gate is on 6.12 rather than on 6.11 because 6.11 is not a GKI kernel:
-	 * the header trees this module is built against are 6.6 (old fields) and 6.12/6.18 (accessors). */
+	 * the header trees this module is built against are 6.6 (old fields) and 6.12/6.18 (accessors).
+	 */
 	struct timespec64 ctime;
 #endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -1889,13 +2019,15 @@ static int susfs_kstat_fill_from_path(struct sus_kstat_entry *e, const char *pat
 	e->spoofed_blocks = inode->i_blocks;
 	e->spoofed_blksize = 1 << inode->i_blkbits;
 
+	kstat_capture_mount(e, &p);
 	path_put(&p);
 	return 0;
 }
 
 /* re-resolve only target_ino/target_dev; spoofed values stay untouched.  Resolve first (sleeping),
  * then re-target under the lock: a reader sees the old pair or the new pair, never ino-of-B with
- * dev-of-A. */
+ * dev-of-A.
+ */
 static int susfs_kstat_update(const char *path, bool full_clone)
 {
 	struct sus_kstat_entry *e;
@@ -1972,7 +2104,8 @@ static int susfs_kstat_add_statically(char **argv, int argc)
 	int err, i, idx;
 	/* field index -> flag and setter, ordered as the CLI:
 	 * ino dev nlink size atime atime_nsec mtime mtime_nsec
-	 * ctime ctime_nsec blocks blksize */
+	 * ctime ctime_nsec blocks blksize
+	 */
 	static const unsigned int f_flags[12] = {
 		KSTAT_SPOOF_INO, KSTAT_SPOOF_DEV, KSTAT_SPOOF_NLINK,
 		KSTAT_SPOOF_SIZE, KSTAT_SPOOF_ATIME_TV_SEC,
@@ -1981,13 +2114,16 @@ static int susfs_kstat_add_statically(char **argv, int argc)
 		KSTAT_SPOOF_CTIME_TV_NSEC, KSTAT_SPOOF_BLOCKS,
 		KSTAT_SPOOF_BLKSIZE,
 	};
-	const char *path = argv[1];
+	const char *path;
 
 	/* argv[2 + i] below reaches argv[13], so this needs argv[14]: assert it here rather than only
 	 * at the call site, which checks `argc == 14` against a 16-slot argv - a future caller that
-	 * forgot would read past the array. */
-	if (argc < 2 + (int)ARRAY_SIZE(f_flags))
+	 * forgot would read past the array.
+	 */
+	if (!argv || argc < 2 + (int)ARRAY_SIZE(f_flags))
 		return -EINVAL;
+
+	path = argv[1];
 
 	if (strlen(path) >= KSTAT_PATH_MAX)
 		return -ENAMETOOLONG;
@@ -2010,18 +2146,42 @@ static int susfs_kstat_add_statically(char **argv, int argc)
 			continue;
 		tmp.flags |= f_flags[i];
 		switch (i) {
-		case 0: tmp.spoofed_ino = (unsigned long)val; break;
-		case 1: tmp.spoofed_dev = (unsigned long)val; break;
-		case 2: tmp.spoofed_nlink = (unsigned int)val; break;
-		case 3: tmp.spoofed_size = val; break;
-		case 4: tmp.spoofed_atime_tv_sec = (long)val; break;
-		case 5: tmp.spoofed_atime_tv_nsec = (unsigned long)val; break;
-		case 6: tmp.spoofed_mtime_tv_sec = (long)val; break;
-		case 7: tmp.spoofed_mtime_tv_nsec = (unsigned long)val; break;
-		case 8: tmp.spoofed_ctime_tv_sec = (long)val; break;
-		case 9: tmp.spoofed_ctime_tv_nsec = (unsigned long)val; break;
-		case 10: tmp.spoofed_blocks = val; break;
-		case 11: tmp.spoofed_blksize = (long)val; break;
+		case 0:
+			tmp.spoofed_ino = (unsigned long)val;
+			break;
+		case 1:
+			tmp.spoofed_dev = (unsigned long)val;
+			break;
+		case 2:
+			tmp.spoofed_nlink = (unsigned int)val;
+			break;
+		case 3:
+			tmp.spoofed_size = val;
+			break;
+		case 4:
+			tmp.spoofed_atime_tv_sec = (long)val;
+			break;
+		case 5:
+			tmp.spoofed_atime_tv_nsec = (unsigned long)val;
+			break;
+		case 6:
+			tmp.spoofed_mtime_tv_sec = (long)val;
+			break;
+		case 7:
+			tmp.spoofed_mtime_tv_nsec = (unsigned long)val;
+			break;
+		case 8:
+			tmp.spoofed_ctime_tv_sec = (long)val;
+			break;
+		case 9:
+			tmp.spoofed_ctime_tv_nsec = (unsigned long)val;
+			break;
+		case 10:
+			tmp.spoofed_blocks = val;
+			break;
+		case 11:
+			tmp.spoofed_blksize = (long)val;
+			break;
 		}
 	}
 
@@ -2034,7 +2194,8 @@ static int susfs_kstat_add_statically(char **argv, int argc)
 }
 
 /* statically-add from the supercall ABI struct (is_statically=1): copy the caller's 12 spoofed
- * fields + flags verbatim; resolve target ino/dev here. */
+ * fields + flags verbatim; resolve target ino/dev here.
+ */
 static int susfs_kstat_add_statically_abi(struct st_susfs_sus_kstat *info)
 {
 	struct sus_kstat_entry tmp;
@@ -2061,7 +2222,7 @@ static int susfs_kstat_add_statically_abi(struct st_susfs_sus_kstat *info)
 	tmp.spoofed_ctime_tv_nsec = info->spoofed_ctime_tv_nsec;
 	tmp.spoofed_blocks = info->spoofed_blocks;
 	tmp.spoofed_blksize = info->spoofed_blksize;
-	tmp.flags = info->flags;
+	tmp.flags = (unsigned int)info->flags;
 
 	if (e) {
 		kstat_table_put((int)(e - kstat_entries), &tmp);
@@ -2083,7 +2244,8 @@ void susfs_kstat_supercall(unsigned int cmd, void __user **arg)
 	}
 
 	/* All three commands key on target_pathname, and a caller may fill all 256 bytes of that field -
-	 * reject an unterminated one before any strlen() or kern_path() can walk off our stack copy. */
+	 * reject an unterminated one before any strlen() or kern_path() can walk off our stack copy.
+	 */
 	if (!susfs_abi_path_ok(info.target_pathname, sizeof(info.target_pathname))) {
 		info.err = -ENAMETOOLONG;
 		goto out;
@@ -2110,7 +2272,8 @@ out:
 	/* Upstream (fs/susfs.c susfs_add_sus_kstat) writes back ONLY the err field for this
 	 * input-type command, never the whole struct: copying the full struct back would overrun a
 	 * caller whose own struct is smaller/differently laid out (the prebuilt ksu_susfs tool) and
-	 * corrupt its stack - match upstream exactly. */
+	 * corrupt its stack - match upstream exactly.
+	 */
 	if (copy_to_user(&((struct st_susfs_sus_kstat __user *)*arg)->err,
 			 &info.err, sizeof(info.err)))
 		pr_warn("kstat supercall copy_to_user failed\n");
@@ -2134,8 +2297,338 @@ static struct proc_dir_entry *kstat_proc_entry;
 
 /* How many of kstat_hooks[] are actually in place: this layer's armed state, and what its log line
  * reports.  The entry tail that used to be registered here is gone - the entries' comment
- * above says why and what it cost. */
+ * above says why and what it cost.
+ */
 static int kstat_hooks_armed;
+
+/* ==== 2.4.0: the statfs side ====
+ *
+ * Upstream answers statfs(2) from the same entry the stat family uses, but through a patched
+ * vfs_statfs(): for any file that has a rule it prints the numbers of the nearest non-KSU mount.
+ * This build has no such patch point (the stat chain is inlined, see the note at the top of this
+ * file), so the carrier is the one the rest of the family uses - a sys_call_table entry, with the
+ * rewrite done on the caller's buffer after the original returned.
+ *
+ * The lookup key is not in the answer: struct statfs carries no inode, so the file the caller asked
+ * about is resolved here from the argument (a path for statfs, a descriptor for fstatfs) and the
+ * rule table is then asked the same (ino, dev) question the stat family asks.
+ */
+#define KSTATFS_STATFS_NR		__NR_statfs	/* 43 on arm64 */
+#define KSTATFS_FSTATFS_NR		__NR_fstatfs	/* 44 */
+#define KSTATFS_COMPAT_STATFS_NR	99		/* arch/arm64/include/asm/unistd32.h */
+#define KSTATFS_COMPAT_FSTATFS_NR	100
+
+static atomic_t n_kstatfs_hits = ATOMIC_INIT(0);
+static atomic_t n_kstatfs_rewrites = ATOMIC_INIT(0);
+static atomic_t n_kstatfs_empty = ATOMIC_INIT(0);
+static atomic_t n_kstatfs_gate = ATOMIC_INIT(0);
+static atomic_t n_kstatfs_overflow = ATOMIC_INIT(0);
+static int kstatfs_hooks_armed;
+
+static susfs_syscall_fn_t kstatfs_orig_statfs;
+static susfs_syscall_fn_t kstatfs_orig_fstatfs;
+static susfs_syscall_fn_t kstatfs_orig_compat_statfs;
+static susfs_syscall_fn_t kstatfs_orig_compat_fstatfs;
+
+/* struct kstatfs -> struct statfs / struct compat_statfs, field by field rather than a memcpy of
+ * "the same layout": that assumption is the one that goes wrong quietly.  Narrowing into the
+ * AArch32 struct is a plain cast - kstatfs_compat_fits() is what decides whether the answer may be
+ * written at all, where put_compat_statfs() would have refused it with -EOVERFLOW.
+ */
+static void kstatfs_to_statfs(const struct kstatfs *k, struct statfs *s)
+{
+	memset(s, 0, sizeof(*s));
+	s->f_type = k->f_type;
+	s->f_bsize = k->f_bsize;
+	s->f_blocks = k->f_blocks;
+	s->f_bfree = k->f_bfree;
+	s->f_bavail = k->f_bavail;
+	s->f_files = k->f_files;
+	s->f_ffree = k->f_ffree;
+	s->f_fsid = k->f_fsid;
+	s->f_namelen = k->f_namelen;
+	s->f_frsize = k->f_frsize;
+	s->f_flags = k->f_flags;
+}
+
+/* put_compat_statfs() (fs/statfs.c) does not saturate and does not truncate: it refuses the whole
+ * answer with -EOVERFLOW when a field does not fit in 32 bits, and only f_files/f_ffree may be the
+ * all-ones "unknown" sentinel.  A saturated field would be a number no kernel ever reports, so the
+ * check is repeated here instead of being spelled "fits" by hand.
+ */
+static bool kstatfs_compat_fits(const struct kstatfs *k)
+{
+	if (((u64)k->f_blocks | (u64)k->f_bfree | (u64)k->f_bavail |
+	     (u64)k->f_bsize | (u64)k->f_frsize) & 0xffffffff00000000ULL)
+		return false;
+	if (k->f_files != 0xffffffffffffffffULL &&
+	    ((u64)k->f_files & 0xffffffff00000000ULL))
+		return false;
+	if (k->f_ffree != 0xffffffffffffffffULL &&
+	    ((u64)k->f_ffree & 0xffffffff00000000ULL))
+		return false;
+
+	return true;
+}
+
+static void kstatfs_to_compat_statfs(const struct kstatfs *k, struct compat_statfs *s)
+{
+	memset(s, 0, sizeof(*s));
+	s->f_type = (int)k->f_type;
+	s->f_bsize = (int)k->f_bsize;
+	s->f_blocks = (u32)k->f_blocks;
+	s->f_bfree = (u32)k->f_bfree;
+	s->f_bavail = (u32)k->f_bavail;
+	s->f_files = (u32)k->f_files;
+	s->f_ffree = (u32)k->f_ffree;
+	s->f_fsid.val[0] = k->f_fsid.val[0];
+	s->f_fsid.val[1] = k->f_fsid.val[1];
+	s->f_namelen = (int)k->f_namelen;
+	s->f_frsize = (int)k->f_frsize;
+	s->f_flags = (int)k->f_flags;
+}
+
+/* What the caller asked about, resolved from the call's own argument. */
+static int kstatfs_target_from_path(const char __user *upath, unsigned long *ino, dev_t *dev)
+{
+	struct inode *inode;
+	struct path p;
+	int err;
+
+	if (!upath)
+		return -EFAULT;
+
+	/* The syscall's own lookup, not a copy of the name: user_statfs() calls user_path_at(),
+	 * which is the inline wrapper of this exported function, with LOOKUP_FOLLOW and
+	 * LOOKUP_AUTOMOUNT.  Going through it means a symlink or an automount resolves to the file
+	 * the answer is about, and a name longer than any buffer we could keep on the stack still
+	 * resolves - the kernel's own PATH_MAX is the only ceiling, as it is for the syscall.  A
+	 * fixed buffer here would refuse such a name, and refusing it hands back the mount's real
+	 * numbers for a file that carries a rule.
+	 */
+	err = user_path_at_empty(AT_FDCWD, upath, LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT, &p, NULL);
+	if (err)
+		return err;
+	inode = d_backing_inode(p.dentry);
+	if (!inode) {
+		path_put(&p);
+		return -ENOENT;
+	}
+	*ino = inode->i_ino;
+	*dev = new_encode_dev(inode->i_sb->s_dev);
+	path_put(&p);
+	return 0;
+}
+
+static int kstatfs_target_from_fd(unsigned int fd, unsigned long *ino, dev_t *dev)
+{
+	/* fd_statfs() uses fdget_raw(): an O_PATH descriptor answers fstatfs() too, and
+	 * fdget() would drop it on the floor (FMODE_PATH).
+	 */
+	struct fd f = fdget_raw(fd);
+	struct inode *inode;
+
+	if (!f.file)
+		return -EBADF;
+	inode = file_inode(f.file);
+	if (!inode) {
+		fdput(f);
+		return -ENOENT;
+	}
+	*ino = inode->i_ino;
+	*dev = new_encode_dev(inode->i_sb->s_dev);
+	fdput(f);
+	return 0;
+}
+
+/* Returns 1 when the rule for (ino, dev) had a statfs captured at add time and it was written
+ * out, 0 when there was nothing to write, and -EFAULT when the buffer refused it.  f_bsize == 0 is
+ * the "nothing was captured" marker: there is then no other mount to pretend to be, and leaving
+ * the kernel's own answer alone is the honest outcome.
+ */
+static int kstatfs_rewrite_native(unsigned long ino, dev_t dev,
+				  struct statfs __user *ubuf)
+{
+	struct sus_kstat_snapshot snap;
+	struct statfs sb;
+
+	if (!susfs_kstat_lookup(ino, dev, &snap))
+		return 0;
+	if (!susfs_kstat_rule_allows(&snap))
+		return 0;
+	if (!snap.spoofed_kstatfs.f_bsize)
+		return 0;
+	kstatfs_to_statfs(&snap.spoofed_kstatfs, &sb);
+	return copy_to_user(ubuf, &sb, sizeof(sb)) ? -EFAULT : 1;
+}
+
+/* Returns 1 when the answer was replaced, 0 when there was nothing to replace, and -EOVERFLOW when
+ * the spoofer answer is the one the kernel would have refused: the real 64-bit numbers fit (the
+ * call already returned 0), the borrowed ones may not, and handing a 32-bit caller a saturated
+ * number instead of the error upstream would have produced is a difference it can see.
+ */
+static int kstatfs_rewrite_compat(unsigned long ino, dev_t dev,
+				  struct compat_statfs __user *ubuf)
+{
+	struct sus_kstat_snapshot snap;
+	struct compat_statfs sb;
+
+	if (!susfs_kstat_lookup(ino, dev, &snap))
+		return 0;
+	if (!susfs_kstat_rule_allows(&snap))
+		return 0;
+	if (!snap.spoofed_kstatfs.f_bsize)
+		return 0;
+	if (!kstatfs_compat_fits(&snap.spoofed_kstatfs))
+		return -EOVERFLOW;
+	kstatfs_to_compat_statfs(&snap.spoofed_kstatfs, &sb);
+	return copy_to_user(ubuf, &sb, sizeof(sb)) ? -EFAULT : 1;
+}
+
+/* The argument positions are the same in both ABIs - statfs(path, buf) and fstatfs(fd, buf) - so
+ * one dispatcher serves all four entries; `compat` only decides the pointer width and the buffer
+ * layout, and `by_fd` which of the two arguments to resolve.
+ */
+static long kstatfs_post(bool compat, bool by_fd, const unsigned long *args, long ret)
+{
+	unsigned long ino = 0;
+	dev_t dev = 0;
+	int err;
+
+	/* fd 0 is a real descriptor, so the by_fd shape only requires the buffer; the path
+	 * shape requires both.  ret != 0 means the call already failed and there is no
+	 * answer in the buffer to rewrite.
+	 */
+	if (ret || !args[1])
+		return ret;
+	if (!by_fd && !args[0])
+		return ret;
+
+	/* Counted before the gate: this says our entry is reachable, which is the first thing to
+	 * know when the answer looks unspoofed, and it is what made the empty guest run readable
+	 * (hits=0 would have meant the same thing as "the gate refused", which it was not).
+	 */
+	atomic_inc(&n_kstatfs_hits);
+	/* Split for the same reason the stat family splits empty from gate: one counter over two
+	 * causes reads as "the gate refused", which is what a report then goes chasing.
+	 */
+	if (susfs_kstat_table_empty()) {
+		atomic_inc(&n_kstatfs_empty);
+		return ret;
+	}
+	if (!susfs_kstat_gate_ok()) {
+		atomic_inc(&n_kstatfs_gate);
+		return ret;
+	}
+
+	if (by_fd)
+		err = kstatfs_target_from_fd(compat ? (u32)args[0] : (unsigned int)args[0],
+					     &ino, &dev);
+	else
+		err = kstatfs_target_from_path(compat
+					       ? (const char __user *)compat_ptr((u32)args[0])
+					       : (const char __user *)args[0], &ino, &dev);
+	if (err)
+		return ret;
+
+	if (compat)
+		err = kstatfs_rewrite_compat(ino, dev,
+					     (struct compat_statfs __user *)compat_ptr((u32)args[1]));
+	else
+		err = kstatfs_rewrite_native(ino, dev, (struct statfs __user *)args[1]);
+
+	if (err < 0) {
+		/* The call already succeeded, so the real answer is in the buffer.  Only the
+		 * AArch32 layout can be refused (the 64-bit one holds every value kstatfs does),
+		 * and a caller that ignores the error would read exactly the numbers the rule
+		 * hides: clear the buffer before the refusal goes out.
+		 */
+		if (err == -EOVERFLOW) {
+			if (compat && clear_user(compat_ptr((u32)args[1]),
+						 sizeof(struct compat_statfs)))
+				SUSFS_LOGW("kstatfs: cannot clear the AArch32 buffer\n");
+			atomic_inc(&n_kstatfs_overflow);
+		}
+		return err;
+	}
+	if (err > 0)
+		atomic_inc(&n_kstatfs_rewrites);
+
+	return ret;
+}
+
+#define KSTATFS_WRAPPER(fn, orig_slot, compat, by_fd)				\
+	static __nocfi long fn(const struct pt_regs *regs)			\
+	{									\
+		susfs_syscall_fn_t orig = READ_ONCE(orig_slot);			\
+		unsigned long a[6];						\
+		long ret;							\
+										\
+		if (!orig)							\
+			return -ENOSYS;						\
+		syscall_get_arguments(current, (struct pt_regs *)regs, a);	\
+		ret = orig(regs);						\
+		return kstatfs_post(compat, by_fd, a, ret);			\
+	}
+
+KSTATFS_WRAPPER(kstatfs_wrap_statfs, kstatfs_orig_statfs, false, false)
+KSTATFS_WRAPPER(kstatfs_wrap_fstatfs, kstatfs_orig_fstatfs, false, true)
+KSTATFS_WRAPPER(kstatfs_wrap_compat_statfs, kstatfs_orig_compat_statfs, true, false)
+KSTATFS_WRAPPER(kstatfs_wrap_compat_fstatfs, kstatfs_orig_compat_fstatfs, true, true)
+
+static struct susfs_fp_hook kstatfs_hooks[] = {
+	{ .nr = KSTATFS_STATFS_NR, .nr_compat = 0, .name = "kstatfs/statfs",
+	  .sym = "__arm64_sys_statfs",
+	  .wrapper = kstatfs_wrap_statfs, .orig_slot = &kstatfs_orig_statfs },
+	{ .nr = KSTATFS_FSTATFS_NR, .nr_compat = 0, .name = "kstatfs/fstatfs",
+	  .sym = "__arm64_sys_fstatfs",
+	  .wrapper = kstatfs_wrap_fstatfs, .orig_slot = &kstatfs_orig_fstatfs },
+
+	/* The AArch32 half: its own numbers (99/100), and nr stays -1 because the native 99/100 are
+	 * different syscalls.  A compat-only hook carries its wrapper in .wrapper, not
+	 * .wrapper_compat: susfs_fp_install() refuses a hook with no .wrapper at all ("has no
+	 * wrapper - not installed"), and .wrapper_compat is only the optional *second* wrapper of a
+	 * hook that has both tables.  That is how every compat-only entry in kstat_hooks[] is
+	 * written, and getting it wrong is silent: the native pair still arms, so the only sign is
+	 * one pr_warn line and no AArch32 coverage.
+	 */
+	{ .nr = -1, .nr_compat = KSTATFS_COMPAT_STATFS_NR, .name = "kstatfs/compat statfs",
+	  .sym = "__arm64_compat_sys_statfs",
+	  .wrapper = kstatfs_wrap_compat_statfs,
+	  .orig_slot_compat = &kstatfs_orig_compat_statfs },
+	{ .nr = -1, .nr_compat = KSTATFS_COMPAT_FSTATFS_NR, .name = "kstatfs/compat fstatfs",
+	  .sym = "__arm64_compat_sys_fstatfs",
+	  .wrapper = kstatfs_wrap_compat_fstatfs,
+	  .orig_slot_compat = &kstatfs_orig_compat_fstatfs },
+};
+
+/* Not fatal on its own: the stat family and the dirent rewrite keep working without it, and an
+ * entry that is missing here only means statfs() answers the kernel's own way for faked files.
+ */
+static void kstatfs_arm(void)
+{
+	int i;
+
+	for (i = 0; i < (int)ARRAY_SIZE(kstatfs_hooks); i++) {
+		struct susfs_fp_hook *h = &kstatfs_hooks[i];
+
+		if (susfs_fp_install(h)) {
+			pr_warn("kstatfs: %s not installed - statfs answers the kernel's own way\n",
+				h->name);
+			continue;
+		}
+		kstatfs_hooks_armed++;
+	}
+}
+
+static void kstatfs_disarm(void)
+{
+	int i;
+
+	for (i = 0; i < (int)ARRAY_SIZE(kstatfs_hooks); i++)
+		if (kstatfs_hooks[i].installed)
+			susfs_fp_remove(&kstatfs_hooks[i]);
+}
 
 int susfs_kstat_init(void)
 {
@@ -2151,7 +2644,8 @@ int susfs_kstat_init(void)
 	 * number that cannot be installed leaves that one entry answering the kernel's own way while
 	 * the rest still work, and the log above names it.  Nothing here is a tracepoint any more, so
 	 * the reset rule in kernel/susfs_kprobe.h (about a probe's address field surviving a failed
-	 * registration) has no bearing on it. */
+	 * registration) has no bearing on it.
+	 */
 	for (i = 0; i < (int)ARRAY_SIZE(kstat_hooks); i++) {
 		struct susfs_fp_hook *h = &kstat_hooks[i];
 
@@ -2177,7 +2671,8 @@ int susfs_kstat_init(void)
 	 * you may not read it" - instead of the ENOENT sus_path is supposed to produce.  0777 lets DAC
 	 * pass and leaves the answer to sus_path's LSM layer, which then becomes the ONLY thing
 	 * between an app and a world-writable control node - so without that layer the node is not
-	 * created at all, see susfs_control_node_allowed(). */
+	 * created at all, see susfs_control_node_allowed().
+	 */
 	if (susfs_control_node_allowed()) {
 		kstat_proc_entry = proc_create("susfs_kstat", 0777, NULL,
 					       &kstat_proc_ops);
@@ -2188,9 +2683,21 @@ int susfs_kstat_init(void)
 			(int)susfs_expose_proc, (int)sus_path_lsm_active());
 	}
 
+	/* Resolved by name: vfs_statfs is EXPORT_SYMBOL_NS(ANDROID_GKI_VFS_EXPORT_ONLY), so a
+	 * module that linked it would have to import that namespace - the same reason
+	 * susfs_open_redirect.c resolves it this way.  Without it the statfs side simply does
+	 * not rewrite (kstat_statfs_snapshot() returns -EOPNOTSUPP).
+	 */
+	kstat_vfs_statfs_fn = (void *)find_kernel_symbol_exact("vfs_statfs");
+	if (!kstat_vfs_statfs_fn)
+		SUSFS_LOGW("kstat: vfs_statfs not resolved - statfs(2) stays the kernel's own answer\n");
+	kstatfs_arm();
+
 	SUSFS_LOGI("kstat armed: %d rules (%d/%u table entries installed, proc=%d); stat rewrite + sus_path dirent rewrite ride those entries\n",
 		nkstat, kstat_hooks_armed, (unsigned int)ARRAY_SIZE(kstat_hooks),
 		kstat_proc_entry != NULL);
+	SUSFS_LOGI("kstatfs: %d/%u statfs entries installed\n",
+		kstatfs_hooks_armed, (unsigned int)ARRAY_SIZE(kstatfs_hooks));
 	return 0;
 }
 
@@ -2204,7 +2711,8 @@ void susfs_kstat_exit(void)
 	 * callers, and susfs_fp_drain() is what covers a task that already picked one of our wrappers
 	 * out of the table - the same order, and the same reason, as susfs_opath_exit().  Idempotent
 	 * (guarded on `installed` and on the count), because this runs both for the rollback of a
-	 * failed load and for the unload of a loaded module. */
+	 * failed load and for the unload of a loaded module.
+	 */
 	for (i = 0; i < (int)ARRAY_SIZE(kstat_hooks); i++) {
 		struct susfs_fp_hook *h = &kstat_hooks[i];
 
@@ -2212,9 +2720,11 @@ void susfs_kstat_exit(void)
 			continue;
 		susfs_fp_remove(h);
 	}
-	if (kstat_hooks_armed) {
+	kstatfs_disarm();
+	if (kstat_hooks_armed || kstatfs_hooks_armed) {
 		susfs_fp_drain();
 		kstat_hooks_armed = 0;
+		kstatfs_hooks_armed = 0;
 	}
 	if (kstat_proc_entry) {
 		proc_remove(kstat_proc_entry);
@@ -2238,7 +2748,7 @@ static int kstat_proc_show(struct seq_file *m, void *v)
 				"%s ino=%lu dev=%lu flags=0x%x"
 				" [ino=%lu dev=%lu nlink=%u size=%lld"
 				" atime=%ld.%lu mtime=%ld.%lu ctime=%ld.%lu"
-				" blocks=%lld blksize=%ld]\n",
+				" blocks=%lld blksize=%ld mnt_id=%d]\n",
 				e->target_pathname, e->target_ino,
 				(unsigned long)e->target_dev, e->flags,
 				e->spoofed_ino, e->spoofed_dev, e->spoofed_nlink,
@@ -2246,13 +2756,18 @@ static int kstat_proc_show(struct seq_file *m, void *v)
 				e->spoofed_atime_tv_sec, e->spoofed_atime_tv_nsec,
 				e->spoofed_mtime_tv_sec, e->spoofed_mtime_tv_nsec,
 				e->spoofed_ctime_tv_sec, e->spoofed_ctime_tv_nsec,
-				e->spoofed_blocks, e->spoofed_blksize);
+				e->spoofed_blocks, e->spoofed_blksize, e->spoofed_mnt_id);
 		}
 	}
 	mutex_unlock(&kstat_lock);
 
 	/* "armed" is not "fired": the maps hook has to be readable the same way the other feature
-	 * hooks are, or a rewrite that never happens looks identical to one that works. */
+	 * hooks are, or a rewrite that never happens looks identical to one that works.
+	 */
+	seq_printf(m, "statfs: hits=%d rewrites=%d empty=%d gate=%d overflow=%d\n",
+		atomic_read(&n_kstatfs_hits), atomic_read(&n_kstatfs_rewrites),
+		atomic_read(&n_kstatfs_empty), atomic_read(&n_kstatfs_gate),
+		atomic_read(&n_kstatfs_overflow));
 	seq_printf(m, "maps: armed=%d hits=%d rewrites=%d\n",
 		   kstat_maps_registered, atomic_read(&n_kstat_map_hits),
 		   atomic_read(&n_kstat_map_rewrites));
@@ -2290,32 +2805,10 @@ static int kstat_proc_show(struct seq_file *m, void *v)
 	return 0;
 }
 
-static int kstat_proc_open(struct inode *inode, struct file *file)
-{
-	/* root-only, like kstat_proc_open() above - 0777 is deliberate (see susfs_kstat_init()) */
-	if (!susfs_control_visible())
-		return -ENOENT;
-	return single_open(file, kstat_proc_show, NULL);
-}
-
-static int split_ws(char *buf, char **argv, int max)
-{
-	int argc = 0;
-	char *p = buf;
-
-	while (argc < max) {
-		while (*p == ' ' || *p == '\t' || *p == '\n')
-			p++;
-		if (*p == '\0')
-			break;
-		argv[argc++] = p;
-		while (*p && *p != ' ' && *p != '\t' && *p != '\n')
-			p++;
-		if (*p)
-			*p++ = '\0';
-	}
-	return argc;
-}
+	/* same gate as every other node here, susfs_control_visible() - 0777 is deliberate
+	 * (see susfs_kstat_init())
+	 */
+	SUSFS_PROC_ONE_OPEN(kstat_proc, kstat_proc_show)
 
 static ssize_t kstat_proc_write(struct file *file, const char __user *buf,
                                 size_t len, loff_t *off)
@@ -2325,7 +2818,8 @@ static ssize_t kstat_proc_write(struct file *file, const char __user *buf,
 	int argc, err;
 
 	/* Same gate as kstat_proc_open(): open() alone is not enough - an fd opened by root and
-	 * handed on would keep working, which is why the sibling files check both. */
+	 * handed on would keep working, which is why the sibling files check both.
+	 */
 	if (!susfs_control_visible())
 		return -ENOENT;
 
@@ -2335,7 +2829,7 @@ static ssize_t kstat_proc_write(struct file *file, const char __user *buf,
 		return -EFAULT;
 	cmd[len] = 0;
 
-	argc = split_ws(cmd, argv, 16);
+	argc = susfs_split_ws(cmd, argv, 16);
 	if (argc == 0)
 		return len;
 
@@ -2367,7 +2861,8 @@ static ssize_t kstat_proc_write(struct file *file, const char __user *buf,
 		pr_warn("kstat proc write '%s' -> err %d\n", argv[0], err);
 		/* Reported to the writer: a command that did not take effect must not look like a
 		 * successful full write.  Success still returns len, so callers that expect a complete
-		 * write keep working. */
+		 * write keep working.
+		 */
 		return err;
 	}
 	return len;

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef __SUSFS_LSM_HOOK_H
 #define __SUSFS_LSM_HOOK_H
 
@@ -22,48 +22,57 @@ struct ksu_lsm_hook;
 /* The per-hook decision for the Samsung kprobe path: it runs the hook's own replacement
  * (through its exact LSM type, so kCFI is satisfied) and answers what the dispatcher should
  * return, 0 meaning "no opinion, run the real chain".  Defined next to the replacement it
- * calls - sus_path.c - because that is the only place the exact type is in scope. */
+ * calls - sus_path.c - because that is the only place the exact type is in scope.
+ */
 typedef int (*susfs_lsm_kprobe_fn)(struct ksu_lsm_hook *hook, struct pt_regs *regs);
 #endif
 
-/* Field offsets inside struct security_hook_list, measured on the running kernel.
+/* Field offsets inside struct security_hook_list.
  *
- * Both that struct and security_hook_heads are __randomize_layout on retail Samsung kernels, so
- * offsetof() from our headers is wrong: on a 5.15 build the hook word sits at 0 rather than 24,
- * and inode_permission's head at 0x1c0 rather than the value the header computes.  lsm_hook.c
- * fills this in from a live entry before anything is written; a hook whose layout was never
- * measured refuses to build or patch a node rather than write at the wrong offset. */
+ * The struct is a __randomize_layout candidate, so offsetof() in this build describes the tree it
+ * was compiled against and not necessarily the kernel it is loaded into.  lsm_hook.c reads the
+ * offsets from the running kernel's BTF and requires its live measurement of an entry to agree
+ * with them (ksu_lsm_resolve_layout()); a hook whose layout cannot be agreed on refuses to build
+ * or patch a node rather than write at a guessed offset.
+ *
+ * Measured identical on all six kernels this port was checked against - the three DDK images
+ * (5.15, 6.1, 6.6) and the three retail Samsung kernels (S9180 5.15.197, S9280 6.1.162, S9380
+ * 6.6.127): hook=24 list=0 head=16 lsm=32.  Kernels from 6.12 on do not take these offsets at
+ * all; lsm_hook.c uses struct lsm_static_calls_table for them.
+ */
 struct ksu_lsm_layout {
-    size_t hook;		/* the union member holding the function pointer */
-    size_t list;		/* the hlist_node that links the entry into a head */
-    size_t head_field;		/* the hlist_head this entry belongs to */
-    size_t lsm;			/* the owning LSM's name */
+	size_t hook;		/* the union member holding the function pointer */
+	size_t list;		/* the hlist_node that links the entry into a head */
+	size_t head_field;		/* the hlist_head this entry belongs to */
+	size_t lsm;			/* the owning LSM's name */
 };
 
 struct ksu_lsm_hook {
-    const char *head_name;
-    const char *target_name;
-    size_t head_offset;
-    size_t hook_offset;
-    struct ksu_lsm_layout layout;
-    bool layout_ok;
-    void *replacement;
-    void *original;
-    struct security_hook_list *entry;
+	const char *head_name;
+	const char *target_name;
+	size_t head_offset;
+	size_t hook_offset;
+	struct ksu_lsm_layout layout;
+	bool layout_ok;
+	void *replacement;
+	void *original;
+	struct security_hook_list *entry;
 #if SUSFS_SAMSUNG_NO_PATCH_TEXT
-    /* Samsung (RKP): the hook is installed as a kprobe on the hook's
+	/* Samsung (RKP): the hook is installed as a kprobe on the hook's
      * `security_<member>()` dispatcher instead of by rewriting the hook list, so the
-     * object carries the probe and its decision function.  See lsm_hook.c. */
-    struct kprobe kp;
-    susfs_lsm_kprobe_fn kprobe_fn;
-    /* The symbol the probe is actually placed on.  NULL means the hook's own
+     * object carries the probe and its decision function.  See lsm_hook.c.
+     */
+	struct kprobe kp;
+	susfs_lsm_kprobe_fn kprobe_fn;
+	/* The symbol the probe is actually placed on.  NULL means the hook's own
      * `security_<member>()` dispatcher; a name means the VFS function that calls it.
      * CONFIG_LTO_CLANG_FULL inlines the small dispatchers into their callers and leaves
      * the out-of-line copy unreferenced, so a probe on the dispatcher arms and never
-     * fires - see the note above lsm_kprobe_install_one() in lsm_hook.c. */
-    const char *probe_name;
+     * fires - see the note above lsm_kprobe_install_one() in lsm_hook.c.
+     */
+	const char *probe_name;
 #endif
-    /* true = INSERT our own hook instead of overwriting the slot of an entry resolved by
+	/* true = INSERT our own hook instead of overwriting the slot of an entry resolved by
      * symbol name (see lsm_hook.c).  Nothing is resolved by name, so target_name stays
      * unused, and what happens depends on the version:
      *
@@ -76,23 +85,24 @@ struct ksu_lsm_hook {
      *           by identity, see ksu_lsm_hook_insert_scall()), so the replacement runs
      *           at SELinux's position: `original` IS set to the function that was
      *           there, and a pass-through has to call it or SELinux's decision for that
-     *           hook is dropped for every call. */
-    bool insert;
+     *           hook is dropped for every call.
+     */
+	bool insert;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-    struct lsm_static_call *scall;
+	struct lsm_static_call *scall;
 #else
-    struct security_hook_list list;
+	struct security_hook_list list;
 #endif
-    /* the offset from target_name to the real hook target */
-    int offset;
+	/* the offset from target_name to the real hook target */
+	int offset;
 };
 
 #define KSU_LSM_HOOK_INIT(member, target_symbol, replacement_fn, off)                                                  \
-    {                                                                                                                  \
-        .head_name = #member, .target_name = target_symbol, .head_offset = offsetof(KSU_LSM_HOOK_HEADS_TYPE, member),  \
-        .hook_offset = offsetof(struct security_hook_list, hook.member), .replacement = (void *)(replacement_fn),      \
-        .offset = off,                                                                                                 \
-    }
+	{                                                                                                                  \
+		.head_name = #member, .target_name = target_symbol, .head_offset = offsetof(KSU_LSM_HOOK_HEADS_TYPE, member),  \
+		.hook_offset = offsetof(struct security_hook_list, hook.member), .replacement = (void *)(replacement_fn),      \
+		.offset = off,                                                                                                 \
+	}
 
 /* Insert-shaped initialiser: no symbol is resolved by name (nothing to find), so there
  * is no target_name and `original` starts as NULL.  head_offset comes from
@@ -102,45 +112,49 @@ struct ksu_lsm_hook {
  * ksu_lsm_hook_head_at() in lsm_hook.c) and struct lsm_static_calls_table (>= 6.12,
  * where each member is `struct lsm_static_call <member>[MAX_LSM_COUNT]`, so the offset
  * names the first slot of that hook's array and is only the fallback of the identity
- * scan) - which is why one macro serves both dispatch types. */
+ * scan) - which is why one macro serves both dispatch types.
+ */
 #define KSU_LSM_HOOK_INSERT(member, replacement_fn)                                          \
-    {                                                                                        \
-        .head_name = #member, .head_offset = offsetof(KSU_LSM_HOOK_HEADS_TYPE, member),       \
-        .hook_offset = offsetof(struct security_hook_list, hook.member),                      \
-        .replacement = (void *)(replacement_fn), .insert = true,                              \
-    }
+	{                                                                                        \
+		.head_name = #member, .head_offset = offsetof(KSU_LSM_HOOK_HEADS_TYPE, member),       \
+		.hook_offset = offsetof(struct security_hook_list, hook.member),                      \
+		.replacement = (void *)(replacement_fn), .insert = true,                              \
+	}
 
 #if SUSFS_SAMSUNG_NO_PATCH_TEXT
 /* Same insert shape, reached with a kprobe instead of a rewritten hook list.  The kprobe
  * target is built from head_name ("security_<member>"), so nothing else is needed here.
  * The parameter is `kfn` and not `kprobe_fn`: the preprocessor replaces a parameter wherever
  * its token appears, and the designator `.kprobe_fn` in the body would then have its name
- * substituted by the argument instead of naming the field. */
+ * substituted by the argument instead of naming the field.
+ */
 #define KSU_LSM_HOOK_INSERT_KPROBE(member, replacement_fn, kfn)                              \
-    {                                                                                        \
-        .head_name = #member, .head_offset = offsetof(KSU_LSM_HOOK_HEADS_TYPE, member),       \
-        .hook_offset = offsetof(struct security_hook_list, hook.member),                      \
-        .replacement = (void *)(replacement_fn), .insert = true,                              \
-        .kprobe_fn = (kfn),                                                                   \
-    }
+	{                                                                                        \
+		.head_name = #member, .head_offset = offsetof(KSU_LSM_HOOK_HEADS_TYPE, member),       \
+		.hook_offset = offsetof(struct security_hook_list, hook.member),                      \
+		.replacement = (void *)(replacement_fn), .insert = true,                              \
+		.kprobe_fn = (kfn),                                                                   \
+	}
 
 
 /* Same as KSU_LSM_HOOK_INSERT_KPROBE, but the probe sits on `probe` instead of on the
  * dispatcher named by `member`.  The decision function still has to match the LSM hook
  * type, and it reads its arguments from the registers of the *probed* function - the two
  * agree only where the caller passes the same value in the same register, so every site
- * has to be checked by hand. */
+ * has to be checked by hand.
+ */
 #define KSU_LSM_HOOK_INSERT_KPROBE_AT(member, probe, replacement_fn, kfn)                    \
-    {                                                                                        \
-        .head_name = #member, .head_offset = offsetof(KSU_LSM_HOOK_HEADS_TYPE, member),       \
-        .hook_offset = offsetof(struct security_hook_list, hook.member),                      \
-        .replacement = (void *)(replacement_fn), .insert = true,                              \
-        .kprobe_fn = (kfn), .probe_name = (probe),                                            \
-    }
+	{                                                                                        \
+		.head_name = #member, .head_offset = offsetof(KSU_LSM_HOOK_HEADS_TYPE, member),       \
+		.hook_offset = offsetof(struct security_hook_list, hook.member),                      \
+		.replacement = (void *)(replacement_fn), .insert = true,                              \
+		.kprobe_fn = (kfn), .probe_name = (probe),                                            \
+	}
 #endif
 
 /* Runtime patching of existing LSM hook slots (workaround for out-of-tree modules; the normal
- * path is security_add_hooks()), made coherent by text patching + RCU synchronization. */
+ * path is security_add_hooks()), made coherent by text patching + RCU synchronization.
+ */
 
 int ksu_lsm_hook(struct ksu_lsm_hook *hook);
 void ksu_lsm_unhook(struct ksu_lsm_hook *hook);
@@ -148,24 +162,26 @@ void ksu_lsm_unhook(struct ksu_lsm_hook *hook);
 /* Whether this hook is currently installed.  The two install paths publish it in different
  * fields - the hook list / static-call path sets `entry`, the Samsung kprobe path sets the
  * probe's `addr` - so callers that tear a set of hooks down ask here instead of testing one
- * of them and silently skipping the other build's hooks. */
+ * of them and silently skipping the other build's hooks.
+ */
 static inline bool susfs_lsm_hook_armed(const struct ksu_lsm_hook *hook)
 {
 #if SUSFS_SAMSUNG_NO_PATCH_TEXT
-    return hook->kp.addr != NULL;
+	return hook->kp.addr != NULL;
 #else
-    return hook->entry != NULL;
+	return hook->entry != NULL;
 #endif
 }
 
 /* The address this hook is actually installed at, for logs: the probed dispatcher on the
- * Samsung kprobe path, the hook-list node (or patched slot) on the other. */
+ * Samsung kprobe path, the hook-list node (or patched slot) on the other.
+ */
 static inline const void *susfs_lsm_hook_target(const struct ksu_lsm_hook *hook)
 {
 #if SUSFS_SAMSUNG_NO_PATCH_TEXT
-    return (const void *)hook->kp.addr;
+	return (const void *)hook->kp.addr;
 #else
-    return (const void *)hook->entry;
+	return (const void *)hook->entry;
 #endif
 }
 
@@ -177,7 +193,15 @@ void ksu_lsm_hook_exit(void);
 
 /* Whether the table hook insertion walks (security_hook_heads below 6.12, static_calls_table
  * from 6.12) is resolvable on this kernel.  The layer table makes lsm_hook fatal: without it no
- * sus_path/LSM layer can be inserted, so the module would load but apply nothing. */
+ * sus_path/LSM layer can be inserted, so the module would load but apply nothing.
+ */
 bool ksu_lsm_hook_ready(void);
+
+/* Deliveries the kprobe carrier actually saw, and the one-shot answer to "is it called at
+ * all on this kernel": 1 fires, 0 registered but never called, -1 no answer (the check
+ * could not run, or this build has no kprobe carrier to count).
+ */
+unsigned int ksu_lsm_hit_count(void);
+int ksu_lsm_selfcheck(void);
 
 #endif

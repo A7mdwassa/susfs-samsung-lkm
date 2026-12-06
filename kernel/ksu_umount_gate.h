@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef __SUSFS_KSU_UMOUNT_GATE_H
 #define __SUSFS_KSU_UMOUNT_GATE_H
 
@@ -9,7 +9,8 @@
 /* Set once, by ksu_umount_gate.c's init, from whether KernelSU's symbol was found: false = the gates
  * ask KernelSU, true = answer the pre-#34 way (uid >= 10000) without calling anything.  Read by the
  * gates, never recomputed, and never a loader parameter: the only thing that matters is one fact
- * about the device, and it is established where the module can still see the whole picture. */
+ * about the device, and it is established where the module can still see the whole picture.
+ */
 extern bool susfs_ksu_umount_gate_off;
 
 /* Defined in ksu_umount_gate.c: the one indirect call, through the address resolved at load. */
@@ -17,7 +18,8 @@ bool susfs_ksu_umount_ask(uid_t uid);
 
 /* Upstream's susfs_is_current_proc_umounted_app(): app uid AND KernelSU would umount for it.  The
  * uid half is upstream's literal 10000; the flag half is the predicate that flag is set from, so a
- * su-granted app, the manager and a profile with "umount modules" off are not hidden from. */
+ * su-granted app, the manager and a profile with "umount modules" off are not hidden from.
+ */
 #define SUSFS_PER_USER_RANGE		100000
 #define SUSFS_FIRST_ISOLATED_UID	99000
 #define SUSFS_LAST_ISOLATED_UID		99999
@@ -39,7 +41,8 @@ static inline bool susfs_is_current_proc_umounted_app(void)
 		return true;	/* nothing resolved to ask: hide from app uids, as this module did before #34 */
 
 	/* KernelSU has no profile for an isolated uid, so asking it answers the global default; both
-	 * its kernel_umount.c:97 (`|| is_isolated_process`) and the SUSFS patch force umount for them. */
+	 * its kernel_umount.c:97 (`|| is_isolated_process`) and the SUSFS patch force umount for them.
+	 */
 	if (susfs_uid_is_isolated(uid))
 		return true;
 
@@ -61,7 +64,8 @@ static inline bool susfs_is_current_proc_umounted_app(void)
  * Asking ksu_uid_should_umount() about a uid outside this set does not answer the same question
  * either way: for a uid with no profile it returns default_non_root_profile.umount_modules, and
  * that value is TRUE (kernel/policy/allowlist.c:54-55) - so uid 0, 1000 and 2000 would all be
- * answered "yes" without the boundary below. */
+ * answered "yes" without the boundary below.
+ */
 static inline bool susfs_ksu_umount_uid_applies(uid_t uid)
 {
 	uid_t appid = uid % 100000;			/* PER_USER_RANGE */
@@ -85,7 +89,8 @@ static inline bool susfs_ksu_umount_uid_applies(uid_t uid)
  * su included, and 1053 is inside it.  What this gate mirrors is the question the umount schemes
  * are actually about - "would KernelSU umount for this uid" - and that one has a definite answer
  * for root, init, system_server and the adb shell instead of the "no profile, therefore umount"
- * default. */
+ * default.
+ */
 static inline bool susfs_is_current_proc_umounted(void)
 {
 	uid_t uid = current_uid().val;
@@ -93,7 +98,8 @@ static inline bool susfs_is_current_proc_umounted(void)
 	if (READ_ONCE(susfs_ksu_umount_gate_off))
 		return false;
 	/* KernelSU forces isolated uids to umount (kernel_umount.c:97 `|| is_isolated_process`) and
-	 * the SUSFS patch sets TIF_PROC_UMOUNTED for them; the no-uid-half scheme must match. */
+	 * the SUSFS patch sets TIF_PROC_UMOUNTED for them; the no-uid-half scheme must match.
+	 */
 	if (susfs_uid_is_isolated(uid))
 		return true;
 	if (!susfs_ksu_umount_uid_applies(uid))
@@ -105,7 +111,8 @@ static inline bool susfs_is_current_proc_umounted(void)
 int susfs_ksu_umount_gate_init(void);
 
 /* Unregisters the module notifier.  Called from the layer table on unload and from the rollback
- * of a failed load; idempotent. */
+ * of a failed load; idempotent.
+ */
 void susfs_ksu_umount_gate_exit(void);
 
 #endif /* __SUSFS_KSU_UMOUNT_GATE_H */

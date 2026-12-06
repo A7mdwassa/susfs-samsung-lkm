@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * susfs_abi.h - SUSFS kernel<->userspace ABI (supercall via reboot(2)).  Mirrors upstream
  * susfs_def.h + susfs.h layouts exactly, so the prebuilt ksu_susfs tool (and SukiSU's ksud
@@ -10,6 +10,7 @@
 #define __SUSFS_ABI_H
 
 #include <linux/types.h>
+#include <linux/bitops.h>	/* BITS_TO_LONGS, for the uid filter bitmaps */
 #include <linux/utsname.h>	/* __NEW_UTS_LEN (struct st_susfs_uname) */
 
 #define KSU_INSTALL_MAGIC1 0xDEADBEEF
@@ -17,7 +18,8 @@
 
 /* command IDs (shared with ksu_susfs / ksud; identical to upstream susfs_def.h, including the
  * ids upstream marks *deprecated* - defined for ABI completeness only, no handler wired,
- * exactly like upstream kernels, which no longer dispatch them either. */
+ * exactly like upstream kernels, which no longer dispatch them either.
+ */
 #define CMD_SUSFS_ADD_SUS_PATH                  0x55550
 #define CMD_SUSFS_SET_ANDROID_DATA_ROOT_PATH    0x55551 /* deprecated */
 #define CMD_SUSFS_SET_SDCARD_ROOT_PATH          0x55552 /* deprecated */
@@ -41,6 +43,8 @@
 #define CMD_SUSFS_SUS_SU                        0x60000 /* deprecated */
 #define CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING       0x60010
 #define CMD_SUSFS_ADD_SUS_MAP                   0x60020
+#define CMD_SUSFS_SET_PRIORITY_UID_FILTER       0x60030
+#define CMD_SUSFS_SET_SUS_PATH_UID_FILTER       0x55554 /* upstream susfs_def.h, added by 95cfbcb */
 
 /* 126 is a USERSPACE-side sentinel the kernel never produces: the ksu_susfs C tool pre-seeds payload.err with it and
  * prints "SUSFS operation not supported, please enable it in kernel" when the field is STILL 126 after the syscall,
@@ -50,20 +54,35 @@
  *   ksu_susfs/jni/features/sus_map.c:51-53   info.err = ERR_CMD_NOT_SUPPORTED; syscall(...); PRT
  *   KernelSU/10_enable_susfs_for_ksu.patch:2925-2926  default: return -EINVAL, payload untouched
  * The kernel half of the contract is only "do not write err for a command you do not handle"; susfs_supercall.c mirrors
- * it (the kprobe does not hijack a command susfs_cmd_handled() rejects and writes nothing).  Userspace defines it only. */
+ * it (the kprobe does not hijack a command susfs_cmd_handled() rejects and writes nothing).  Userspace defines it only.
+ */
 #define ERR_CMD_NOT_SUPPORTED 126
 
 #define SUSFS_MAX_LEN_PATHNAME                  256
 #define SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE   8192
+#define SUSFS_APP_STR_BUF_SIZE                 65535 /* upstream susfs_def.h: the app name list of
+ * CMD_SUSFS_SET_PRIORITY_UID_FILTER and
+ * CMD_SUSFS_SET_SUS_PATH_UID_FILTER
+ */
+
+/* Geometry shared by both app uid filters (upstream susfs_def.h after 95cfbcb moved the priority
+ * filter's private macros here, because the sus_path filter covers the same range).
+ */
+#define SUSFS_UID_FILTER_MIN_UID               10000
+#define SUSFS_UID_FILTER_MAX_UID               19999
+#define SUSFS_UID_FILTER_UID_NUM               (SUSFS_UID_FILTER_MAX_UID - SUSFS_UID_FILTER_MIN_UID + 1)
+#define SUSFS_UID_FILTER_BITMAP_LEN            BITS_TO_LONGS(SUSFS_UID_FILTER_UID_NUM)
 #define SUSFS_ENABLED_FEATURES_SIZE             8192
 #define SUSFS_MAX_VERSION_BUFSIZE               16
 #define SUSFS_MAX_VARIANT_BUFSIZE               16
 
-#define SUSFS_VERSION_STR "v2.3.0"
-#define SUSFS_VARIANT_STR "GKI"	/* keep "GKI": ksud's checksum parser accepts only GKI|NON-GKI */
+#define SUSFS_VERSION_STR "v2.4.0"
+/* GKI / NON-GKI / GKI-LKM */
+#define SUSFS_VARIANT_STR "GKI-LKM"
 
 /* uid_scheme values of struct st_susfs_open_redirect (upstream enum UID_SCHEME, declared in
- * susfs.h next to the structs) */
+ * susfs.h next to the structs)
+ */
 enum UID_SCHEME {
 	UID_NON_APP_PROC = 0,
 	UID_ROOT_PROC_EXCEPT_SU_PROC,
@@ -93,7 +112,8 @@ struct st_susfs_sus_map {
  * i.e. the typo lives on BOTH upstream sides, so bit 8 is really an alias of bit 0 (INO) there and
  * upstream's ctime spoof never fires from either side.  We keep the corrected value so bit 8 really
  * does spoof ctime.tv_sec, which also matches what ksud sends; a caller that follows the typo simply
- * spoofs ino, so both sides stay self-consistent.  If upstream ever fixes the typo, the two converge. */
+ * spoofs ino, so both sides stay self-consistent.  If upstream ever fixes the typo, the two converge.
+ */
 #define KSTAT_SPOOF_INO           (1 << 0)
 #define KSTAT_SPOOF_DEV           (1 << 1)
 #define KSTAT_SPOOF_NLINK         (1 << 2)
@@ -108,7 +128,9 @@ struct st_susfs_sus_map {
 #define KSTAT_SPOOF_BLKSIZE       (1 << 11)
 
 struct st_susfs_sus_kstat {
-	int is_statically;
+	bool is_statically;	/* 2.4.0: upstream changed this from int; the padding before
+	 * target_ino is the same, so the ABI does not move
+	 */
 	unsigned long target_ino;
 	char target_pathname[SUSFS_MAX_LEN_PATHNAME];
 	unsigned long spoofed_ino;
@@ -172,6 +194,26 @@ struct st_susfs_variant {
 
 struct st_susfs_enabled_features {
 	char enabled_features[SUSFS_ENABLED_FEATURES_SIZE];
+	int err;
+};
+
+/* CMD_SUSFS_SET_PRIORITY_UID_FILTER.  A comma separated list of app package names; the kernel
+ * resolves each one to its uid and answers -ESRCH to the four syscalls that can probe app uids.
+ * Appended in 2.4.0, so this is the only struct whose buffer is larger than the feature it serves;
+ * it is written in full by the caller and read once by the kernel, and the err field after it is
+ * what the caller checks (same order as every other payload here).
+ */
+struct st_susfs_priority_uid_filter {
+	char app_strings[SUSFS_APP_STR_BUF_SIZE];
+	int err;
+};
+
+/* CMD_SUSFS_SET_SUS_PATH_UID_FILTER (95cfbcb).  Same payload as the priority filter above, opposite
+ * polarity: this one names the apps that ARE allowed to see a sus path, and every other app uid in
+ * [10000, 19999] stops seeing it.
+ */
+struct st_susfs_sus_path_uid_filter {
+	char app_strings[SUSFS_APP_STR_BUF_SIZE];
 	int err;
 };
 

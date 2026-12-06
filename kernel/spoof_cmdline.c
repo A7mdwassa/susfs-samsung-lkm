@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * spoof_cmdline.c - spoof /proc/bootconfig (SUSFS SPOOF_CMDLINE_OR_BOOTCONFIG).  boot_config_proc_show()
  * (fs/proc/bootconfig.c) does `if (saved_boot_config) seq_puts(m, saved_boot_config);`, so rewriting the static
@@ -19,7 +19,8 @@ extern char *saved_boot_config;
 
 /* The supercall's field is 8192 wide, but this insmod parameter cannot be: module_param_string()'s value goes through a
  * sysfs attribute and a sysfs write is capped at one page, so the parameter tops out at 4095 bytes where the supercall
- * accepts 8191. */
+ * accepts 8191.
+ */
 static char param_bootconfig[4096];
 module_param_string(bootconfig, param_bootconfig, sizeof(param_bootconfig), 0644);
 
@@ -30,7 +31,8 @@ static bool spoof_active;
 /* Strings that saved_boot_config used to point at.  A published string must NEVER be freed while saved_boot_config
  * might reach it: /proc/bootconfig is read via seq_puts with no lock of ours, so freeing the old buffer before
  * republishing let a reader touch freed memory, and a set() that then failed kstrdup left saved_boot_config dangling
- * at the buffer it had just freed.  Retiring instead costs one 8 KB string per update. */
+ * at the buffer it had just freed.  Retiring instead costs one 8 KB string per update.
+ */
 struct retired_str {
 	struct list_head list;
 	char *s;
@@ -39,12 +41,14 @@ struct retired_str {
 static LIST_HEAD(retired_strs);
 /* Serialises publication and the retired list: two concurrent supercalls could otherwise
  * both take the !spoof_active branch and record a FAKE pointer as orig_boot_config, leaving
- * /proc/bootconfig spoofed after unload. */
+ * /proc/bootconfig spoofed after unload.
+ */
 static DEFINE_MUTEX(spoof_lock);
 
 /* Free what nobody can still be reading.  Retiring without ever freeing leaked up to 8 KB
  * per set() for the module's lifetime, unbounded over repeated supercalls and unreachable
- * after unload. */
+ * after unload.
+ */
 static void spoof_drain_retired(void)
 {
 	struct retired_str *r, *tmp;
@@ -139,7 +143,8 @@ void susfs_spoof_cmdline_exit(void)
 
 	/* The pointer is unpublished now, so wait out whoever may still hold it and then free
 	 * everything this feature allocated - the live buffer included, which used to be
-	 * dropped on the floor at unload along with the whole retired list. */
+	 * dropped on the floor at unload along with the whole retired list.
+	 */
 	spoof_drain_retired();
 }
 
@@ -155,7 +160,8 @@ void susfs_spoof_cmdline_supercall(void __user **arg)
 		 * caller's pre-seeded 126 (ERR_CMD_NOT_SUPPORTED) in place: the C tool then reports "please
 		 * enable SUSFS in kernel" for a command this kernel implements, and ksud's err==126 check turns
 		 * it into a silent success.  Upstream writes -ENOMEM here (fs/susfs.c:707-713); task_work
-		 * context, so the writeback is safe. */
+		 * context, so the writeback is safe.
+		 */
 		err = -ENOMEM;
 		if (copy_to_user(&((struct st_susfs_spoof_cmdline_or_bootconfig __user *)*arg)->err,
 				 &err, sizeof(err)))

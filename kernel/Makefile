@@ -11,7 +11,7 @@ obj-m += susfs_samsung_lkm.o
 susfs_samsung_lkm-objs := susfs_main.o patch_memory.o symbol_resolver.o lsm_hook.o \
               susfs_uname.o susfs_kstat.o sus_map.o sus_path.o sus_mount.o \
               spoof_cmdline.o susfs_open_redirect.o susfs_enable_log.o \
-              susfs_avc_spoof.o susfs_supercall.o susfs_hide_syms.o imports_guard.o \
+              susfs_avc_spoof.o susfs_supercall.o susfs_hide_syms.o susfs_puid.o susfs_appuid.o susfs_spuid.o imports_guard.o \
               ksu_umount_gate.o ksu_allow_gate.o susfs_fp_hook.o susfs_opath.o susfs_or_entry.o \
               susfs_create_gate.o susfs_create_vfs.o susfs_create_data.o susfs_create_policy.o \
               sus_mount_identity.o sus_mount_idmap.o sus_mount_prefix.o sus_mount_policy.o sus_mount_view.o sus_mount_ns_iter.o \
@@ -21,14 +21,28 @@ susfs_samsung_lkm-objs := susfs_main.o patch_memory.o symbol_resolver.o lsm_hook
 # kallrecon: the symbol-recovery library symbol_resolver.c is built on (vendored,
 # upstream kernel/kallrecon).  anchor.S carries the in-text anchor the slide scan
 # starts from, so it must be listed as a .o like the rest.
+#
+# lib/raana is gone (local change): upstream only compiles it under KALLRECON_RAANA, which
+# nothing here defines, so it never entered a build.  Its ifdef guards in deps.mk and
+# discover.c are left as upstream has them; they simply never fire.
 susfs_samsung_lkm-objs += kallrecon/lib/core.o kallrecon/lib/access.o kallrecon/lib/discover.o \
               kallrecon/lib/symbol.o kallrecon/lib/slide.o kallrecon/lib/fastboot.o \
               kallrecon/lib/hint.o kallrecon/lib/variant.o kallrecon/lib/anchor.o
 
 # HooKern: the inline-hook engine vendored from upstream (kernel/HooKern, GPL-2.0,
-# Copyright (C) 2026 dere3046).  Only the five objects the module needs are built; the
-# kprobe, kretprobe, pointer, sighook and redirect families are compiled out with the
-# HK_NO_* switches, which is the same set upstream's own Makefile builds.
+# Copyright (C) 2026 dere3046).  Only the five objects the module needs are built - the same
+# five upstream's own Makefile builds.
+#
+# The sources of the six families this tree does not use are gone (local change against
+# upstream): hk_kprobe, hk_kretprobe, hk_redir and hk_ptr already have an equivalent here
+# (susfs_kprobe.h, susfs_kstat.c, lsm_hook.c, patch_memory.c), while hk_binder and hk_sighook
+# had no caller at all.  The HK_NO_* switches stay, and are now load-bearing: the call sites in
+# hk.c reach the families through the static inline no-ops their headers define under those
+# switches.  The headers themselves stay upstream-verbatim so a later sync diffs clean.
+#
+# hk_lsm.c and hk_cfi.c are kept uncompiled on purpose: the first is the reference for the
+# 6.12+ static_calls_table route, the second is the only piece with no equivalent here (it
+# demotes a kCFI mismatch instead of letting it panic) and costs nothing while unused.
 #
 # One local change against upstream: HK_ALLOW_PTE_WRITE is 0, so the engine never writes a
 # page table to clear the BTI guarded bit.  That write is the only thing in HooKern that a

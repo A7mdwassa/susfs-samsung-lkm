@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * susfs_main.c - SUSFS LKM entry point: the layer table plus this module's control nodes.
  * Loaded via `ksud insmod`, with unexported symbols relocated via kallsyms.
@@ -15,6 +15,7 @@
 #include <linux/seq_file.h>	/* single_open()/seq_read() for the same node */
 #include <linux/cred.h>		/* current_uid(): the status node's own gate, without KernelSU */
 #include <linux/uaccess.h>	/* copy_from_kernel_nofault(): reading invoke_syscall's body */
+#include <linux/spinlock.h>	/* the refusal table below is read by a proc handler */
 
 #include "symbol_resolver.h"
 #include "ksu_allow_gate.h"	/* susfs_ksu_allow_kind: whether ksu_file applies at all */
@@ -30,14 +31,18 @@
 #include "HooKern/hk.h"		/* hk_init/exit: the inline-hook engine, resolved through the same table */
 #include "lsm_hook.h"
 #include "susfs.h"
+#include "susfs_puid.h"	/* the two uid filters: their layer entries below */
+#include "susfs_spuid.h"
 #include "susfs_opath.h"	/* SUSFS_OPATH_NODE + the layer's init/exit */
 #include "susfs_fp_hook.h"	/* susfs_fp_init: the sys_call_table cache every fp layer installs through;
-				 * susfs_fp_drain(): "no task is still inside this module" */
+ * susfs_fp_drain(): "no task is still inside this module"
+ */
 
 /* The module's own name lives in susfs.h (SUSFS_LKM_MODULE_NAME / SUSFS_LKM_SYSFS_DIR):
  * /sys/module's directory and the rules that hide it (susfs_hide_syms.c) must agree, and the
  * version lives there as well (SUSFS_LKM_VERSION) because the load-time guard can refuse the
- * module before this file's banner runs. */
+ * module before this file's banner runs.
+ */
 
 /* The /proc/susfs_* control nodes are created by default and are 0777 on purpose.
  * Measured on device, 0600 plus sus_path hiding does not work: `ls -l /proc/susfs_kstat`
@@ -49,50 +54,66 @@
  * Hence 0777: DAC passes, the LSM layer is the only thing that answers (ENOENT for every
  * non-root caller).
  * The nodes exist only when the layer that hides them is installed
- * (susfs_control_visible()), so an unprotected world-writable node cannot happen, and
- * root-only access is enforced by the handlers' uid checks, not by the mode.  expose_proc=0
- * removes the nodes entirely. */
+ * (susfs_control_visible()), so an unprotected world-writable node cannot happen.  What the gate
+ * answers is not simply "root": while the nodes still carry proc's label it is uid 0, and once
+ * susfs_relabel_control_nodes() has put the ksu_file label on them it is KernelSU's own predicate
+ * (the ksu domain, the manager, every su-granted uid).  expose_proc=0 removes the nodes entirely.
+ * ksu_allow_gate.h has why the gate and the label have to move together.
+ */
+/* The one body every /proc node opens through (SUSFS_PROC_ONE_OPEN, susfs_control.h). */
+int susfs_control_single_open(struct file *file, int (*show)(struct seq_file *, void *))
+{
+	if (!susfs_control_visible())
+		return -ENOENT;
+	return single_open(file, show, NULL);
+}
+
 bool susfs_expose_proc = true;
 module_param_named(expose_proc, susfs_expose_proc, bool, 0600);
 
 static const char *const susfs_self_hide_paths[] = {
-    "/proc/susfs_kstat",
-    "/proc/susfs_open_redirect",
-    "/proc/susfs_enable_log",
-    "/proc/susfs_avc_spoof",
-    SUSFS_HIDE_MODULES_NODE,
-    SUSFS_HIDE_MOUNTS_NODE,
-    /* sus_path's own interface (the rule listing): it goes through the same table it
-     * prints, so a broken rule table is visible in the very view that reports it. */
-    SUSFS_PATH_NODE,
-    /* The O_PATH layer's node: it reports the four sys_call_table/compat_sys_call_table
-     * entries and the counters that say whether a wrapper ever ran. */
-    SUSFS_OPATH_NODE,
-    SUSFS_MAP_NODE,
-    /* This ko's own status node: it reports which route the table-entry layers took, so an
-     * operator probing for it must get ENOENT like for every other control node. */
-    "/proc/susfs_status",
-    /* The module's own sysfs directory is NOT here: it belongs to hide_module
-     * (susfs_hide_syms.c), which adds and drops that rule at runtime. */
+	"/proc/susfs_kstat",
+	"/proc/susfs_open_redirect",
+	"/proc/susfs_enable_log",
+	"/proc/susfs_avc_spoof",
+	SUSFS_HIDE_MODULES_NODE,
+	SUSFS_HIDE_MOUNTS_NODE,
+	/* sus_path's own interface (the rule listing): it goes through the same table it
+	 * prints, so a broken rule table is visible in the very view that reports it.
+	 */
+	SUSFS_PATH_NODE,
+	/* The O_PATH layer's node: it reports the four sys_call_table/compat_sys_call_table
+	 * entries and the counters that say whether a wrapper ever ran.
+	 */
+	SUSFS_OPATH_NODE,
+	SUSFS_MAP_NODE,
+	/* This ko's own status node: it reports which route the table-entry layers took, so an
+	 * operator probing for it must get ENOENT like for every other control node.
+	 */
+	"/proc/susfs_status",
+	/* The module's own sysfs directory is NOT here: it belongs to hide_module
+	 * (susfs_hide_syms.c), which adds and drops that rule at runtime.
+	 */
 };
 
 /* Register our control nodes in sus_path's hidden set: probing them must answer ENOENT,
  * not EACCES.  Runs after every feature init (the nodes must exist for kern_path() to
- * resolve them) and after sus_path_init(), so the hooks are already patched. */
+ * resolve them) and after sus_path_init(), so the hooks are already patched.
+ */
 void susfs_self_hide_nodes(void)
 {
-    int i;
+	int i;
 
-    if (!susfs_expose_proc)
-        return;
+	if (!susfs_expose_proc)
+		return;
 
-    for (i = 0; i < ARRAY_SIZE(susfs_self_hide_paths); i++) {
-        int rc = sus_path_add_self_hidden(susfs_self_hide_paths[i]);
+	for (i = 0; i < ARRAY_SIZE(susfs_self_hide_paths); i++) {
+		int rc = sus_path_add_self_hidden(susfs_self_hide_paths[i]);
 
-        if (rc)
-            pr_warn("susfs_samsung_lkm: self-hide %s failed %d\n",
-                    susfs_self_hide_paths[i], rc);
-    }
+		if (rc)
+			pr_warn("susfs_samsung_lkm: self-hide %s failed %d\n",
+					susfs_self_hide_paths[i], rc);
+	}
 }
 
 /* The control nodes are born with procfs's default label, u:object_r:proc:s0, whose policy refuses
@@ -109,7 +130,8 @@ void susfs_self_hide_nodes(void)
  * from BTF and the member's type is verified, so a kernel whose layout moved it is refused instead
  * of being written at a guess.
  *
- * This runs once at load, on inodes nobody has opened yet; a plain 32-bit store needs no lock. */
+ * This runs once at load, on inodes nobody has opened yet; a plain 32-bit store needs no lock.
+ */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0)
 static const char susfs_control_selinux_ctx[] = "u:object_r:ksu_file:s0";
 static const char susfs_proc_selinux_ctx[] = "u:object_r:proc:s0";
@@ -120,115 +142,120 @@ static u32 susfs_proc_sid;
 
 static bool susfs_prepare_control_sid(void)
 {
-    unsigned long blob_sizes;
-    size_t lbs_inode_off;
-    int sel_off;
-    int rc;
+	unsigned long blob_sizes;
+	size_t lbs_inode_off;
+	int sel_off;
+	int rc;
 
-    if (security_secctx_to_secid(susfs_control_selinux_ctx,
+	if (security_secctx_to_secid(susfs_control_selinux_ctx,
                                  strlen(susfs_control_selinux_ctx),
                                  &susfs_control_sid) ||
-        !susfs_control_sid)
-        return false;
-    if (security_secctx_to_secid(susfs_proc_selinux_ctx,
+		!susfs_control_sid)
+		return false;
+	if (security_secctx_to_secid(susfs_proc_selinux_ctx,
                                  strlen(susfs_proc_selinux_ctx),
                                  &susfs_proc_sid) ||
-        !susfs_proc_sid)
-        return false;
-    /* Idempotent: the fsnotify layer has usually called this already. */
-    if (susfs_btf_layout_init())
-        return false;
-    /* Every Android 5.15 here carries the per-LSM blob allocation even though the split landed
-     * upstream later: inode->i_security is then a blob whose SELinux slot starts at
-     * selinux_blob_sizes.lbs_inode.  A kernel without that symbol is the older shape, where
-     * inode->i_security IS the struct and the base stays 0. */
-    blob_sizes = find_kernel_symbol_exact("selinux_blob_sizes");
-    if (blob_sizes) {
-        if (susfs_btf_member_offset("lsm_blob_sizes", "lbs_inode", "int",
-                                    &lbs_inode_off))
-            return false;
-        sel_off = READ_ONCE(*(int *)((char *)blob_sizes + lbs_inode_off));
-        if (sel_off < 0 || sel_off > 4096)
-            return false;
-        susfs_isec_base_offset = (size_t)sel_off;
-    }
-    rc = susfs_btf_member_offset("inode_security_struct", "sid", "uint",
+		!susfs_proc_sid)
+		return false;
+	/* Idempotent: the fsnotify layer has usually called this already. */
+	if (susfs_btf_layout_init())
+		return false;
+	/* Every Android 5.15 here carries the per-LSM blob allocation even though the split landed
+	 * upstream later: inode->i_security is then a blob whose SELinux slot starts at
+	 * selinux_blob_sizes.lbs_inode.  A kernel without that symbol is the older shape, where
+	 * inode->i_security IS the struct and the base stays 0.
+	 */
+	blob_sizes = find_kernel_symbol_exact("selinux_blob_sizes");
+	if (blob_sizes) {
+		if (susfs_btf_member_offset("lsm_blob_sizes", "lbs_inode", "int",
+									&lbs_inode_off))
+			return false;
+		sel_off = READ_ONCE(*(int *)((char *)blob_sizes + lbs_inode_off));
+		if (sel_off < 0 || sel_off > 4096)
+			return false;
+		susfs_isec_base_offset = (size_t)sel_off;
+	}
+	rc = susfs_btf_member_offset("inode_security_struct", "sid", "uint",
                                  &susfs_isec_sid_offset);
-    return !rc;
+	return !rc;
 }
 
 /* The write is only made where the field already holds the proc label: that is what proves the
  * base, the offset and the blob ownership are all right on the kernel actually running.  Anything
- * else is left alone - a wrong guess here would corrupt a live struct. */
+ * else is left alone - a wrong guess here would corrupt a live struct.
+ */
 static void susfs_set_inode_sid(struct inode *inode, u32 sid)
 {
-    u32 *field;
+	u32 *field;
 
-    if (!inode->i_security)
-        return;
-    field = (u32 *)((char *)inode->i_security + susfs_isec_base_offset +
-                    susfs_isec_sid_offset);
-    if (READ_ONCE(*field) != susfs_proc_sid)
-        return;
-    WRITE_ONCE(*field, sid);
+	if (!inode->i_security)
+		return;
+	field = (u32 *)((char *)inode->i_security + susfs_isec_base_offset +
+					susfs_isec_sid_offset);
+	if (READ_ONCE(*field) != susfs_proc_sid)
+		return;
+	WRITE_ONCE(*field, sid);
 }
 #endif
 
 static void susfs_relabel_control_nodes(void)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
-    /* The split is upstream here and the blob walk above is untested there, so the nodes keep their
-     * default (proc) label.  That is exactly why the gate must NOT widen here: susfs_control_visible()
-     * stays root-only until susfs_control_relabelled is set, because proc's policy answers EACCES to
-     * the shell and to su-granted apps - the gate letting them in would turn the nodes' ENOENT into
-     * an EACCES that proves they exist (susfs4ksu-lkm#108). */
-    return;
+	/* The split is upstream here and the blob walk above is untested there, so the nodes keep their
+	 * default (proc) label.  That is exactly why the gate must NOT widen here: susfs_control_visible()
+	 * stays root-only until susfs_control_relabelled is set, because proc's policy answers EACCES to
+	 * the shell and to su-granted apps - the gate letting them in would turn the nodes' ENOENT into
+	 * an EACCES that proves they exist (susfs4ksu-lkm#108).
+	 */
+	return;
 #else
-    int i, found = 0, changed = 0;
+	int i, found = 0, changed = 0;
 
-    if (!susfs_expose_proc)
-        return;
-    /* No KernelSU, no ksu_file label.  That label exists so the KernelSU predicate's set
-     * (shell, the manager, su-granted apps) may read the nodes; without the predicate there is
-     * nobody to widen to, so the nodes keep proc's own label and the gate stays the original
-     * root-only one.  susfs_prepare_control_sid() would otherwise succeed here on BTF alone -
-     * a Magisk device has no KernelSU predicate but does have SELinux - and stamp a label this
-     * build has no use for. */
-    if (READ_ONCE(susfs_ksu_allow_kind) != 1) {
-        SUSFS_LOGI("susfs: no KernelSU predicate - control nodes keep proc's label, gate stays root-only\n");
-        return;
-    }
-    if (!susfs_prepare_control_sid()) {
-        SUSFS_LOGI("susfs: no ksu_file label applied (context or BTF layout unavailable)\n");
-        return;
-    }
-    for (i = 0; i < ARRAY_SIZE(susfs_self_hide_paths); i++) {
-        struct path p;
-        struct inode *inode;
+	if (!susfs_expose_proc)
+		return;
+	/* No KernelSU, no ksu_file label.  That label exists so the KernelSU predicate's set
+	 * (shell, the manager, su-granted apps) may read the nodes; without the predicate there is
+	 * nobody to widen to, so the nodes keep proc's own label and the gate stays the original
+	 * root-only one.  susfs_prepare_control_sid() would otherwise succeed here on BTF alone -
+	 * a Magisk device has no KernelSU predicate but does have SELinux - and stamp a label this
+	 * build has no use for.
+	 */
+	if (READ_ONCE(susfs_ksu_allow_kind) != 1) {
+		SUSFS_LOGI("susfs: no KernelSU predicate - control nodes keep proc's label, gate stays root-only\n");
+		return;
+	}
+	if (!susfs_prepare_control_sid()) {
+		SUSFS_LOGI("susfs: no ksu_file label applied (context or BTF layout unavailable)\n");
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(susfs_self_hide_paths); i++) {
+		struct path p;
+		struct inode *inode;
 
-        if (kern_path(susfs_self_hide_paths[i], 0, &p))
-            continue;
-        found++;
-        inode = d_inode(p.dentry);
-        if (inode && inode->i_security) {
-            u32 *field = (u32 *)((char *)inode->i_security +
+		if (kern_path(susfs_self_hide_paths[i], 0, &p))
+			continue;
+		found++;
+		inode = d_inode(p.dentry);
+		if (inode && inode->i_security) {
+			u32 *field = (u32 *)((char *)inode->i_security +
                                  susfs_isec_base_offset +
                                  susfs_isec_sid_offset);
 
-            if (READ_ONCE(*field) == susfs_proc_sid) {
-                susfs_set_inode_sid(inode, susfs_control_sid);
-                changed++;
-            }
-        }
-        path_put(&p);
-    }
-    SUSFS_LOGI("susfs: %d of %d control node(s) relabelled to %s\n",
+			if (READ_ONCE(*field) == susfs_proc_sid) {
+				susfs_set_inode_sid(inode, susfs_control_sid);
+				changed++;
+			}
+		}
+		path_put(&p);
+	}
+	SUSFS_LOGI("susfs: %d of %d control node(s) relabelled to %s\n",
                changed, found, susfs_control_selinux_ctx);
-    /* Only a node that is actually relabelled may be widened to the KernelSU set: a node left under
-     * proc's label answers EACCES to exactly the callers the wider gate just admitted, and EACCES
-     * says "it is here" where ENOENT says "nothing here".  All-or-nothing on purpose - a partial
-     * relabel means the set is not usable, and root-only is what those labels say anyway. */
-    WRITE_ONCE(susfs_control_relabelled, found > 0 && changed == found);
+	/* Only a node that is actually relabelled may be widened to the KernelSU set: a node left under
+	 * proc's label answers EACCES to exactly the callers the wider gate just admitted, and EACCES
+	 * says "it is here" where ENOENT says "nothing here".  All-or-nothing on purpose - a partial
+	 * relabel means the set is not usable, and root-only is what those labels say anyway.
+	 */
+	WRITE_ONCE(susfs_control_relabelled, found > 0 && changed == found);
 #endif
 }
 
@@ -243,111 +270,139 @@ static void susfs_relabel_control_nodes(void)
  * every process during the unload - here the nodes go first and the LSM layer last.
  * The load plan marks four layers as fatal: fp_hook, lsm_hook, sus_path and supercall; the
  * rest log their own failure and degrade to "off".  The exits are idempotent, which lets one
- * path serve rollback and unload alike. */
+ * path serve rollback and unload alike.
+ */
 static int layer_lsm_hook_init(void)
 {
-    ksu_lsm_hook_init();
-    if (!ksu_lsm_hook_ready()) {
-        pr_err("lsm_hook: the table hook insertion walks is not resolvable on this kernel - refusing to load\n");
-        return -ENOENT;
-    }
-    return 0;
+	ksu_lsm_hook_init();
+	if (!ksu_lsm_hook_ready()) {
+		pr_err("lsm_hook: the table hook insertion walks is not resolvable on this kernel - refusing to load\n");
+		return -ENOENT;
+	}
+	return 0;
 }
 
 /* Layer ids: the load order indexes susfs_layers[] through these, and susfs_load_plan[] below
  * carries the per-layer FATAL bool passed to susfs_load_layer().  Keep the enum and the table in
- * the same order. */
+ * the same order.
+ */
 enum susfs_layer_id {
-    /* The branch route is asked first: susfs_fp_hook.c turns the answer into "patch the
-     * table entry" (no RKP) or "route through a branch in the function" (RKP present), and
-     * that must be known before the first entry is installed.  Torn down last, which the
-     * reversed walk gives for free.  NOT fatal: without RKP the direct route still works. */
-    SUSFS_L_RKP_BRANCH = 0,
-    SUSFS_L_FP_HOOK,
-    SUSFS_L_KSU_UMOUNT_GATE,
-    SUSFS_L_KSU_ALLOW_GATE,
-    SUSFS_L_LSM_HOOK,
-    SUSFS_L_SUS_PATH,
-    SUSFS_L_CREATE_GATE,
-    SUSFS_L_OPATH,
-    SUSFS_L_DIRENT,
-    SUSFS_L_UNAME,
-    SUSFS_L_KSTAT,
-    SUSFS_L_SUS_MAP,
-    SUSFS_L_SUS_MOUNT,
-    SUSFS_L_CMDLINE,
-    SUSFS_L_OPEN_REDIRECT,
-    SUSFS_L_ENABLE_LOG,
-    SUSFS_L_AVC_SPOOF,
-    SUSFS_L_SUPERCALL,
-    SUSFS_L_HIDE_SYMS,
-    SUSFS_L_COUNT,
+	/* The branch route is asked first: susfs_fp_hook.c turns the answer into "patch the
+	 * table entry" (no RKP) or "route through a branch in the function" (RKP present), and
+	 * that must be known before the first entry is installed.  Torn down last, which the
+	 * reversed walk gives for free.  NOT fatal: without RKP the direct route still works.
+	 */
+	SUSFS_L_RKP_BRANCH = 0,
+	SUSFS_L_FP_HOOK,
+	SUSFS_L_KSU_UMOUNT_GATE,
+	SUSFS_L_KSU_ALLOW_GATE,
+	SUSFS_L_LSM_HOOK,
+	SUSFS_L_SUS_PATH,
+	SUSFS_L_CREATE_GATE,
+	SUSFS_L_OPATH,
+	SUSFS_L_DIRENT,
+	/* The two 2.4.0 uid filters: priority/ioprio answers and sus_path's app rule.  They are
+	 * separate layers because they fail for different reasons (one needs the package list, the
+	 * other needs nothing at all) and neither is fatal.
+	 */
+	SUSFS_L_PUID,
+	SUSFS_L_SPUID,
+	SUSFS_L_UNAME,
+	SUSFS_L_KSTAT,
+	SUSFS_L_SUS_MAP,
+	SUSFS_L_SUS_MOUNT,
+	SUSFS_L_CMDLINE,
+	SUSFS_L_OPEN_REDIRECT,
+	SUSFS_L_ENABLE_LOG,
+	SUSFS_L_AVC_SPOOF,
+	SUSFS_L_SUPERCALL,
+	SUSFS_L_HIDE_SYMS,
+	SUSFS_L_COUNT,
 };
 
 /* Not const: the `armed` flags live here (the pointers must outlive __init too). */
 static struct susfs_layer {
-    const char *name;
-    int (*init)(void);
-    void (*exit)(void);
-    bool armed;			/* exit is run for every layer that was attempted */
-    bool up;			/* init returned 0 - what /proc/susfs_status reports */
-    int feature;			/* enum susfs_feature armed on a successful init, or -1 */
+	const char *name;
+	int (*init)(void);
+	void (*exit)(void);
+	bool armed;			/* exit is run for every layer that was attempted */
+	bool up;			/* init returned 0 - what /proc/susfs_status reports */
+	int feature;			/* enum susfs_feature armed on a successful init, or -1 */
 } susfs_layers[] = {
-    /* Only asks whether the RKP branch-patch helper resolves; nothing is patched here, so a
-     * kernel without RKP simply reports the table route and load carries on. */
-    { "rkp_branch",	susfs_rkp_init,			susfs_rkp_exit,		false, false, -1 },
-    /* First of the fp-hook layers, and FATAL: every fp-hook layer below (create_gate, opath, dirent, kstat, ...)
-     * installs its entries through this cache.  A module that loaded without it would accept
-     * rules that no fp-hook layer can ever apply - the "loaded but inert" shape this table
-     * exists to avoid - so a missing sys_call_table refuses the load.  The init is idempotent
-     * (the later layers' own susfs_fp_init() calls are no-ops once the cache is set), and
-     * there is no exit: only the pointer is cached, the entries are restored by their owner. */
-    { "fp_hook",	susfs_fp_init,			NULL,			false, false, -1 },
-    /* NOT fatal: this layer only decides whether KernelSU's predicate was found at load.
-     * When it was not, the gates answer the pre-#34 way and every other layer still works - so a
-     * failure here is a degradation, not a reason to refuse the module.  Skipping this init entirely
-     * (fail_layer=3) is safe for the same reason: the flag it sets defaults to the pre-#34 answer. */
-    { "ksu_umount_gate", susfs_ksu_umount_gate_init,	NULL,			false, false, -1 },
-    { "ksu_allow_gate",	susfs_ksu_allow_gate_init,	NULL,			false, false, -1 },
-    /* FATAL: every LSM layer below (sus_path first) inserts through this file's table hooks.
-     * A module that loads without it would accept rules no LSM layer can apply - the same
-     * "loaded but inert" shape fp_hook is fatal for.  ksu_lsm_hook_init() itself only
-     * reports; the refusal lives here, where a failure can fail the load. */
-    { "lsm_hook",	layer_lsm_hook_init,		ksu_lsm_hook_exit,	false, false, -1 },
-    { "sus_path",	sus_path_init,			sus_path_exit,		false, false, SUSFS_FEAT_SUS_PATH },
-    /* After sus_path, whose rule table and per-caller gate it asks.  NOT fatal: when it
-     * cannot arm, the create family keeps answering the kernel's own way (EEXIST for a
-     * hidden name) - the read paths are unaffected. */
-    { "create_gate",	susfs_create_gate_init,		susfs_create_gate_exit,	false, false, SUSFS_FEAT_SUS_PATH },
-    /* After sus_path, because this layer asks sus_path's rule table for every open it
-     * post-checks - arming it first would install table entries that answer from a table
-     * nobody has filled in yet.  NOT fatal: a failure here only means open(..., O_PATH) keeps
-     * answering the pre-layer way (which is what the layer exists to fix, not what makes the
-     * module useful), and every entry carries its own reason in the log. */
-    { "opath",		susfs_opath_init,		susfs_opath_exit,	false, false, SUSFS_FEAT_SUS_PATH },
-    /* After sus_path, whose rule table it asks.  NOT fatal: when it does not arm the
-     * post-hoc filter still hides, it is only detectable while doing so. */
-    { "dirent",		susfs_sus_dirent_init,		susfs_sus_dirent_exit,	false, false, SUSFS_FEAT_SUS_PATH },
-    { "uname",		susfs_uname_init,		susfs_uname_exit,	false, false, SUSFS_FEAT_SPOOF_UNAME },
-    { "kstat",		susfs_kstat_init,		susfs_kstat_exit,	false, false, SUSFS_FEAT_SUS_KSTAT },
-    /* sus_map MUST stay after kstat.  Both put a probe on show_map_vma - kstat a kretprobe (it
-     * rewrites the printed dev:ino), sus_map a kprobe whose pre_handler returns 1 to skip the whole
-     * function for a hidden inode.  kprobes aggregates probes on one address and walks the list
-     * newest-first (add_new_kprobe() does list_add_rcu() at the head), and aggr_pre_handler()
-     * STOPS at the first handler that returns non-zero.  With this order sus_map runs first, so a
-     * hidden line never reaches kstat's pre_handler at all - which is also what keeps the kretprobe
-     * from leaking: pre_handler_kretprobe() replaces the return address and always returns 0, so a
-     * skip that arrived *after* it would leave the instance allocated forever (the function never
-     * returns through the trampoline).  kstat's pool is maxactive=16, and once it is drained its
-     * return handler silently stops running.  Reversing these two lines reintroduces exactly that. */
-    { "sus_map",	susfs_sus_map_init,		susfs_sus_map_exit,	false, false, SUSFS_FEAT_SUS_MAP },
-    { "sus_mount",	susfs_sus_mount_init,		susfs_sus_mount_exit,	false, false, SUSFS_FEAT_SUS_MOUNT },
-    { "cmdline",	susfs_spoof_cmdline_init,	susfs_spoof_cmdline_exit, false, false, SUSFS_FEAT_SPOOF_CMDLINE },
-    { "open_redirect",	susfs_open_redirect_init,	susfs_open_redirect_exit, false, false, SUSFS_FEAT_OPEN_REDIRECT },
-    { "enable_log",	susfs_enable_log_init,		susfs_enable_log_exit,	false, false, SUSFS_FEAT_ENABLE_LOG },
-    { "avc_spoof",	susfs_avc_spoof_init,		susfs_avc_spoof_exit,	false, false, SUSFS_FEAT_AVC_SPOOF },
-    { "supercall",	susfs_supercall_init,		susfs_supercall_exit,	false, false, -1 },
-    { "hide_syms",	susfs_hide_syms_init,		susfs_hide_syms_exit,	false, false, SUSFS_FEAT_HIDE_SYMS },
+	/* Only asks whether the RKP branch-patch helper resolves; nothing is patched here, so a
+	 * kernel without RKP simply reports the table route and load carries on.
+	 */
+	{ "rkp_branch",	susfs_rkp_init,			susfs_rkp_exit,		false, false, -1 },
+	/* First of the fp-hook layers, and FATAL: every fp-hook layer below (create_gate, opath, dirent, kstat, ...)
+	 * installs its entries through this cache.  A module that loaded without it would accept
+	 * rules that no fp-hook layer can ever apply - the "loaded but inert" shape this table
+	 * exists to avoid - so a missing sys_call_table refuses the load.  The init is idempotent
+	 * (the later layers' own susfs_fp_init() calls are no-ops once the cache is set), and
+	 * there is no exit: only the pointer is cached, the entries are restored by their owner.
+	 */
+	{ "fp_hook",	susfs_fp_init,			NULL,			false, false, -1 },
+	/* NOT fatal: this layer only decides whether KernelSU's predicate was found at load.
+	 * When it was not, the gates answer the pre-#34 way and every other layer still works - so a
+	 * failure here is a degradation, not a reason to refuse the module.  Skipping this init entirely
+	 * (fail_layer=3) is safe for the same reason: the flag it sets defaults to the pre-#34 answer.
+	 */
+	{ "ksu_umount_gate", susfs_ksu_umount_gate_init,	NULL,			false, false, -1 },
+	{ "ksu_allow_gate",	susfs_ksu_allow_gate_init,	NULL,			false, false, -1 },
+	/* FATAL: every LSM layer below (sus_path first) inserts through this file's table hooks.
+	 * A module that loads without it would accept rules no LSM layer can apply - the same
+	 * "loaded but inert" shape fp_hook is fatal for.  ksu_lsm_hook_init() itself only
+	 * reports; the refusal lives here, where a failure can fail the load.
+	 */
+	{ "lsm_hook",	layer_lsm_hook_init,		ksu_lsm_hook_exit,	false, false, -1 },
+	{ "sus_path",	sus_path_init,			sus_path_exit,		false, false, SUSFS_FEAT_SUS_PATH },
+	/* After sus_path, whose rule table and per-caller gate it asks.  NOT fatal: when it
+	 * cannot arm, the create family keeps answering the kernel's own way (EEXIST for a
+	 * hidden name) - the read paths are unaffected.
+	 */
+	{ "create_gate",	susfs_create_gate_init,		susfs_create_gate_exit,	false, false, SUSFS_FEAT_SUS_PATH },
+	/* After sus_path, because this layer asks sus_path's rule table for every open it
+	 * post-checks - arming it first would install table entries that answer from a table
+	 * nobody has filled in yet.  NOT fatal: a failure here only means open(..., O_PATH) keeps
+	 * answering the pre-layer way (which is what the layer exists to fix, not what makes the
+	 * module useful), and every entry carries its own reason in the log.
+	 */
+	{ "opath",		susfs_opath_init,		susfs_opath_exit,	false, false, SUSFS_FEAT_SUS_PATH },
+	/* After sus_path, whose rule table it asks.  NOT fatal: when it does not arm the
+	 * post-hoc filter still hides, it is only detectable while doing so.
+	 */
+	{ "dirent",		susfs_sus_dirent_init,		susfs_sus_dirent_exit,	false, false, SUSFS_FEAT_SUS_PATH },
+	/* Sits beside the other fp-hook layers, but asks none of them anything: its predicate is a
+	 * bitmap of uids, so it does not matter whether sus_path armed.  NOT fatal - a kernel without
+	 * the two by-name symbols it resolves for the package list still hides the uids it is told
+	 * about, it just cannot resolve names to uids (see susfs_puid.c).
+	 */
+	{ "puid",		susfs_puid_init,		susfs_puid_exit,	false, false, SUSFS_FEAT_PRIORITY_UID_FILTER },
+	/* The other half of the same idea, and it must stay after sus_path: it is what sus_path
+	 * asks when a path is a sus path.  NOT fatal - without the package list sus_path keeps
+	 * hiding by the owner rule it had before this feature.
+	 */
+	{ "spuid",		susfs_spuid_init,		susfs_spuid_exit,	false, false, SUSFS_FEAT_SUS_PATH_UID_FILTER },
+	{ "uname",		susfs_uname_init,		susfs_uname_exit,	false, false, SUSFS_FEAT_SPOOF_UNAME },
+	{ "kstat",		susfs_kstat_init,		susfs_kstat_exit,	false, false, SUSFS_FEAT_SUS_KSTAT },
+	/* sus_map MUST stay after kstat.  Both put a probe on show_map_vma - kstat a kretprobe (it
+	 * rewrites the printed dev:ino), sus_map a kprobe whose pre_handler returns 1 to skip the whole
+	 * function for a hidden inode.  kprobes aggregates probes on one address and walks the list
+	 * newest-first (add_new_kprobe() does list_add_rcu() at the head), and aggr_pre_handler()
+	 * STOPS at the first handler that returns non-zero.  With this order sus_map runs first, so a
+	 * hidden line never reaches kstat's pre_handler at all - which is also what keeps the kretprobe
+	 * from leaking: pre_handler_kretprobe() replaces the return address and always returns 0, so a
+	 * skip that arrived *after* it would leave the instance allocated forever (the function never
+	 * returns through the trampoline).  kstat's pool is maxactive=16, and once it is drained its
+	 * return handler silently stops running.  Reversing these two lines reintroduces exactly that.
+	 */
+	{ "sus_map",	susfs_sus_map_init,		susfs_sus_map_exit,	false, false, SUSFS_FEAT_SUS_MAP },
+	{ "sus_mount",	susfs_sus_mount_init,		susfs_sus_mount_exit,	false, false, SUSFS_FEAT_SUS_MOUNT },
+	{ "cmdline",	susfs_spoof_cmdline_init,	susfs_spoof_cmdline_exit, false, false, SUSFS_FEAT_SPOOF_CMDLINE },
+	{ "open_redirect",	susfs_open_redirect_init,	susfs_open_redirect_exit, false, false, SUSFS_FEAT_OPEN_REDIRECT },
+	{ "enable_log",	susfs_enable_log_init,		susfs_enable_log_exit,	false, false, SUSFS_FEAT_ENABLE_LOG },
+	{ "avc_spoof",	susfs_avc_spoof_init,		susfs_avc_spoof_exit,	false, false, SUSFS_FEAT_AVC_SPOOF },
+	{ "supercall",	susfs_supercall_init,		susfs_supercall_exit,	false, false, -1 },
+	{ "hide_syms",	susfs_hide_syms_init,		susfs_hide_syms_exit,	false, false, SUSFS_FEAT_HIDE_SYMS },
 };
 
 /* ---- /proc/susfs_status: the route the table-entry layers took, and which layers are up ----
@@ -362,12 +417,29 @@ static struct susfs_layer {
  * `armed` flag: that one means "exit must run", is set before the call and stays set for a layer
  * that failed, so it would report a full module on a kernel where every layer declined.
  */
-/* Refusal accounting, filled by the carrier wrappers and printed below.  A pointer to the
- * literal name is stored instead of a copy, so a reader can never see a half-written string
- * and nothing has to be freed on unload. */
-static const char *susfs_denied_what __read_mostly;
-static int susfs_denied_err __read_mostly;
-static unsigned int susfs_denied_total __read_mostly;
+/* Refusal accounting, filled by the carrier wrappers and printed below.
+ *
+ * One slot per carrier NAME rather than a running total, because the question the status node and
+ * the module description ask is "is anything refusing RIGHT NOW": a table tier that refuses once at
+ * init and is then replaced by its kprobe tier is not a degraded device, and a cumulative counter
+ * could never say so.  A carrier that arms clears its own entry (susfs_clear_denied()), so a
+ * successful retry after a refusal also stops being reported.
+ *
+ * The name is the caller's literal pointer, so a lookup compares pointers and a reader can never
+ * see a half-written string.  Sixteen carriers exist today; if the table ever fills, the oldest
+ * entry is reused, because losing one refusal beats losing the write.
+ */
+#define SUSFS_DENIED_SLOTS 16
+
+struct susfs_denied_entry {
+	const char *what;
+	int err;
+	unsigned int seq;
+};
+
+static struct susfs_denied_entry susfs_denied[SUSFS_DENIED_SLOTS];
+static unsigned int susfs_denied_seq __read_mostly;
+static DEFINE_SPINLOCK(susfs_denied_lock);
 
 char susfs_owner_nonce[SUSFS_OWNER_NONCE_LEN];
 module_param_string(owner_nonce, susfs_owner_nonce, sizeof(susfs_owner_nonce), 0444);
@@ -375,95 +447,139 @@ MODULE_PARM_DESC(owner_nonce, "userspace instance that loaded this module; /proc
 
 void susfs_note_denied(const char *what, int err)
 {
-    WRITE_ONCE(susfs_denied_total, READ_ONCE(susfs_denied_total) + 1);
-    WRITE_ONCE(susfs_denied_err, err);
-    WRITE_ONCE(susfs_denied_what, what);
+	struct susfs_denied_entry *slot = NULL;
+	struct susfs_denied_entry *oldest = &susfs_denied[0];
+	unsigned long flags;
+	unsigned int i;
+
+	if (!what)
+		what = "unknown";
+
+	spin_lock_irqsave(&susfs_denied_lock, flags);
+	susfs_denied_seq++;
+	for (i = 0; i < SUSFS_DENIED_SLOTS; i++) {
+		struct susfs_denied_entry *e = &susfs_denied[i];
+
+		if (e->what == what) {
+			slot = e;
+			break;
+		}
+		if (!slot && !e->what)
+			slot = e;
+		if (e->seq < oldest->seq)
+			oldest = e;
+	}
+	if (!slot)
+		slot = oldest;
+
+	slot->what = what;
+	slot->err = err;
+	slot->seq = susfs_denied_seq;
+	spin_unlock_irqrestore(&susfs_denied_lock, flags);
 }
 
-unsigned int susfs_denied_count(void)
+void susfs_clear_denied(const char *what)
 {
-    return READ_ONCE(susfs_denied_total);
+	unsigned long flags;
+	unsigned int i;
+
+	if (!what)
+		return;
+
+	spin_lock_irqsave(&susfs_denied_lock, flags);
+	for (i = 0; i < SUSFS_DENIED_SLOTS; i++) {
+		if (susfs_denied[i].what == what) {
+			susfs_denied[i].what = NULL;
+			susfs_denied[i].err = 0;
+			susfs_denied[i].seq = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&susfs_denied_lock, flags);
 }
 
-const char *susfs_denied_last(void)
+/* One snapshot for both halves of the line: taking them separately would print a count that does
+ * not belong to the name beside it whenever a carrier is noted in between.
+ */
+void susfs_denied_report(unsigned int *count, const char **what, int *err)
 {
-    return READ_ONCE(susfs_denied_what);
-}
+	const char *latest = NULL;
+	int latest_err = 0;
+	unsigned int latest_seq = 0;
+	unsigned int live = 0;
+	unsigned long flags;
+	unsigned int i;
 
-int susfs_denied_last_err(void)
-{
-    return READ_ONCE(susfs_denied_err);
+	spin_lock_irqsave(&susfs_denied_lock, flags);
+	for (i = 0; i < SUSFS_DENIED_SLOTS; i++) {
+		const struct susfs_denied_entry *e = &susfs_denied[i];
+
+		if (!e->what)
+			continue;
+		live++;
+		if (e->seq >= latest_seq) {
+			latest_seq = e->seq;
+			latest = e->what;
+			latest_err = e->err;
+		}
+	}
+	spin_unlock_irqrestore(&susfs_denied_lock, flags);
+
+	if (count)
+		*count = live;
+	if (what)
+		*what = latest;
+	if (err)
+		*err = latest_err;
 }
 
 /* ---- RKP protection query ------------------------------------------------------------
  *
- * Three walls on this device, and they are the same question asked of three addresses: is
- * the page this symbol lives on writable from EL1?
+ * Three addresses, one question: is the page writable from EL1?
+ *   sys_call_table / security_hook_heads -> .rodata (the writes upstream's carriers do)
+ *   aarch64_insn_patch_text            -> .text   (the branch patch, and it works)
  *
- *   sys_call_table           .rodata  - the pointer write ksu_patch_text() would do
- *   security_hook_heads      .rodata  - the write upstream's whole LSM carrier is built on
- *   aarch64_insn_patch_text  .text    - the write the branch patch does, and that works
- *
- * RKP keeps the answer in EL2 and exposes queries only, never a "make it writable": there
- * is no command in its table for that.  This node reports the three addresses, and what
- * the kernel's own queries say about them when the operator asks for that.
- *
- * THE QUERIES ARE NOT FREE.  A symbol that resolves is not a symbol that is safe to call:
- * on retail 5.15.197 (S9180, CP2A.260605.016) is_kdp_protect_addr() walks a KDP bitmap
- * whose base is unmapped for kernel-image addresses, so calling it from a procfs read
- * faults inside the query itself:
- *
- *   Internal error: Oops: 0000000096000005 [#1] PREEMPT SMP
- *   pc : is_kdp_protect_addr+0x60/0xbc
- *   lr : susfs_status_proc_show+0x290/0x498 [susfs_samsung_lkm]
- *
- * (ESR 0x96000005 = data abort from EL1, translation fault level 1.)  That is a panic on
- * a plain `cat`, and it took the module's own post-mount.sh down with it, so:
- *
- *   - is_kdp_protect_addr() is NEVER called.  Its address is still reported, because
- *     knowing the symbol exists is what tells an operator which firmware they are on.
- *   - is_rkp_ro_buffer() is a pure comparison against two globals - disassembled on
- *     5.15.197 and 6.1.162, both are `ldr` from the image's own .data, `cmp`, `ret`, with
- *     no load through the argument - but it is still only called when the operator asks
- *     with rkp_query_call=1, because reading this node must never be able to fault on a
- *     firmware nobody has disassembled yet.
- *
- * `ro=-1` / `kdp=-1` therefore mean "not queried", which is different from 0 ("queried,
- * not protected").
+ * RKP keeps the answer in EL2 and has no "make it writable" command.  The queries are NOT free:
+ * on retail 5.15.197 is_kdp_protect_addr() walks a bitmap whose base is unmapped for image
+ * addresses and faults inside the query (Oops 0x96000005 at is_kdp_protect_addr+0x60).  So it is
+ * never called - only its address is reported - and is_rkp_ro_buffer(), a pure comparison, runs
+ * only when rkp_query_call=1.  ro=-1 / kdp=-1 mean "not queried".
  */
 static bool (*susfs_rkp_ro_buffer_fn)(u64 addr);
 static int (*susfs_rkp_kdp_protect_fn)(unsigned long addr);
 
 /* 0 = report the addresses only (default); 1 = also ask is_rkp_ro_buffer().  Neither value
- * makes the is_kdp_protect_addr() call - see above. */
+ * makes the is_kdp_protect_addr() call - see above.
+ */
 static int rkp_query_call;
 module_param_named(rkp_query_call, rkp_query_call, int, 0644);
 MODULE_PARM_DESC(rkp_query_call,
                  "1 = also call is_rkp_ro_buffer() for the status node's ro= field; the is_kdp_protect_addr() query is never called because it faults on retail firmware");
 
 static const char *const susfs_rkp_probe_name[] = {
-    "sys_call_table",
-    "security_hook_heads",
-    "aarch64_insn_patch_text",
+	"sys_call_table",
+	"security_hook_heads",
+	"aarch64_insn_patch_text",
 };
 static unsigned long susfs_rkp_probe_addr[ARRAY_SIZE(susfs_rkp_probe_name)];
 
 static void susfs_rkp_query_init(void)
 {
-    int i;
+	int i;
 
-    susfs_rkp_ro_buffer_fn = (bool (*)(u64))find_kernel_symbol_exact("is_rkp_ro_buffer");
-    susfs_rkp_kdp_protect_fn = (int (*)(unsigned long))find_kernel_symbol_exact("is_kdp_protect_addr");
-    for (i = 0; i < (int)ARRAY_SIZE(susfs_rkp_probe_name); i++)
-        susfs_rkp_probe_addr[i] = find_kernel_symbol_exact(susfs_rkp_probe_name[i]);
+	susfs_rkp_ro_buffer_fn = (bool (*)(u64))find_kernel_symbol_exact("is_rkp_ro_buffer");
+	susfs_rkp_kdp_protect_fn = (int (*)(unsigned long))find_kernel_symbol_exact("is_kdp_protect_addr");
+	for (i = 0; i < (int)ARRAY_SIZE(susfs_rkp_probe_name); i++)
+		susfs_rkp_probe_addr[i] = find_kernel_symbol_exact(susfs_rkp_probe_name[i]);
 
-    if (!susfs_rkp_ro_buffer_fn && !susfs_rkp_kdp_protect_fn) {
-        SUSFS_LOGI("rkp query: this kernel exposes neither is_rkp_ro_buffer nor is_kdp_protect_addr\n");
-        return;
-    }
-    /* SUSFS_LOGN: why kdp= is always -1 has to survive enable_log=0, because "the query is
-     * missing" and "the query would fault" otherwise look identical in the node. */
-    SUSFS_LOGN("rkp query: ro_buffer=%s kdp_protect=%s (kdp query not called: it walks a bitmap that is unmapped for kernel addresses on retail firmware)\n",
+	if (!susfs_rkp_ro_buffer_fn && !susfs_rkp_kdp_protect_fn) {
+		SUSFS_LOGI("rkp query: this kernel exposes neither is_rkp_ro_buffer nor is_kdp_protect_addr\n");
+		return;
+	}
+	/* SUSFS_LOGN: why kdp= is always -1 has to survive enable_log=0, because "the query is
+	 * missing" and "the query would fault" otherwise look identical in the node.
+	 */
+	SUSFS_LOGN("rkp query: ro_buffer=%s kdp_protect=%s (kdp query not called: it walks a bitmap that is unmapped for kernel addresses on retail firmware)\n",
                susfs_rkp_ro_buffer_fn ? "yes" : "no",
                susfs_rkp_kdp_protect_fn ? "yes" : "no");
 }
@@ -471,107 +587,124 @@ static void susfs_rkp_query_init(void)
 /* -1 = not queried, which is different from 0 = queried and not protected. */
 static int susfs_rkp_ro_value(unsigned long a)
 {
-    if (!susfs_rkp_ro_buffer_fn || !READ_ONCE(rkp_query_call))
-        return -1;
-    return susfs_rkp_ro_buffer_fn(a) ? 1 : 0;
+	if (!susfs_rkp_ro_buffer_fn || !READ_ONCE(rkp_query_call))
+		return -1;
+	return susfs_rkp_ro_buffer_fn(a) ? 1 : 0;
 }
 
 static void susfs_rkp_query_show(struct seq_file *m)
 {
-    int i;
+	int i;
 
-    if (!susfs_rkp_ro_buffer_fn && !susfs_rkp_kdp_protect_fn) {
-        seq_puts(m, "rkp_query=none\n");
-        return;
-    }
-    seq_printf(m, "rkp_query=%s%s%s\n",
+	if (!susfs_rkp_ro_buffer_fn && !susfs_rkp_kdp_protect_fn) {
+		seq_puts(m, "rkp_query=none\n");
+		return;
+	}
+	seq_printf(m, "rkp_query=%s%s%s\n",
                susfs_rkp_ro_buffer_fn ? "is_rkp_ro_buffer" : "",
                (susfs_rkp_ro_buffer_fn && susfs_rkp_kdp_protect_fn) ? "+" : "",
                susfs_rkp_kdp_protect_fn ? "is_kdp_protect_addr" : "");
-    for (i = 0; i < (int)ARRAY_SIZE(susfs_rkp_probe_name); i++) {
-        unsigned long a = susfs_rkp_probe_addr[i];
+	for (i = 0; i < (int)ARRAY_SIZE(susfs_rkp_probe_name); i++) {
+		unsigned long a = susfs_rkp_probe_addr[i];
 
-        if (!a)
-            continue;
-        /* kdp is always -1: the query faults on retail firmware, see the comment above. */
-        seq_printf(m, "rkp_%s=%px ro=%d kdp=-1\n", susfs_rkp_probe_name[i], (void *)a,
+		if (!a)
+			continue;
+		/* kdp is always -1: the query faults on retail firmware, see the comment above. */
+		seq_printf(m, "rkp_%s=%px ro=%d kdp=-1\n", susfs_rkp_probe_name[i], (void *)a,
                    susfs_rkp_ro_value(a));
-    }
+	}
 }
 
 static int susfs_status_proc_show(struct seq_file *m, void *v)
 {
-    int i, up = 0;
+	int i, up = 0;
 
-    for (i = 0; i < (int)ARRAY_SIZE(susfs_layers); i++) {
-        if (susfs_layers[i].up)
-            up++;
-    }
+	for (i = 0; i < (int)ARRAY_SIZE(susfs_layers); i++) {
+		if (susfs_layers[i].up)
+			up++;
+	}
 
-    /* The two fields the manager's protocol check reads, spelled exactly as the supercall sends
-     * them: `variant` is the KERNEL flavour (GKI|NON-GKI) - it is not a statement about how SUSFS
-     * was delivered, and a built-in SUSFS on the same kernel reports the same value.  That is why
-     * the implementation is a line of its own: this ko is the LKM port, which the manager derives
-     * from the SUSFS_LKM_MODULES feature token, and SUSFS_LKM_VERSION ("2.3.0-gki") is that port's
-     * own build id - printing it as `version` would read like the protocol version, which is what
-     * the manager actually compares. */
-    seq_printf(m, "susfs_version=%s\n", SUSFS_VERSION_STR);
-    seq_printf(m, "susfs_variant=%s\n", SUSFS_VARIANT_STR);
-    seq_printf(m, "susfs_implementation=lkm\n");
-    /* One route for the whole module: every table-entry layer asks this same question
-     * (susfs_fp_hook.c), so it cannot differ between layers. */
-    seq_printf(m, "route=%s\n", susfs_rkp_active() ? "branch" : "table");
-    seq_printf(m, "total=%d armed=%d\n", (int)ARRAY_SIZE(susfs_layers), up);
-    /* A carrier that declined leaves its layer `up`, so the counters above cannot show it;
-     * denied/last_denied are that answer, and owner= is the instance that loaded this ko. */
-    seq_printf(m, "denied=%u last_denied=%s:%d\n", susfs_denied_count(),
-           susfs_denied_last() ?: "none", susfs_denied_last_err());
-    seq_printf(m, "owner=%s\n", susfs_owner_nonce[0] ? susfs_owner_nonce : "none");
-    susfs_rkp_query_show(m);
-    for (i = 0; i < (int)ARRAY_SIZE(susfs_layers); i++)
-        seq_printf(m, "layer %s %s\n", susfs_layers[i].name, susfs_layers[i].up ? "up" : "down");
-    return 0;
+	/* The two fields the manager's protocol check reads, spelled exactly as the supercall sends
+	 * them: `variant` is the KERNEL flavour (GKI|NON-GKI) - it is not a statement about how SUSFS
+	 * was delivered, and a built-in SUSFS on the same kernel reports the same value.  That is why
+	 * the implementation is a line of its own: this ko is the LKM port, which the manager derives
+	 * from the SUSFS_LKM_MODULES feature token, and SUSFS_LKM_VERSION ("2.4.0-gki") is that port's
+	 * own build id - printing it as `version` would read like the protocol version, which is what
+	 * the manager actually compares.
+	 */
+	seq_printf(m, "susfs_version=%s\n", SUSFS_VERSION_STR);
+	seq_printf(m, "susfs_variant=%s\n", SUSFS_VARIANT_STR);
+	seq_printf(m, "susfs_implementation=lkm\n");
+	/* One route for the whole module: every table-entry layer asks this same question
+	 * (susfs_fp_hook.c), so it cannot differ between layers.
+	 */
+	seq_printf(m, "route=%s\n", susfs_rkp_active() ? "branch" : "table");
+	seq_printf(m, "total=%d armed=%d\n", (int)ARRAY_SIZE(susfs_layers), up);
+	/* Not the same question as the two counters above: those count layers whose init
+	 * returned 0, these say whether anything the module installed is ever called.  The
+	 * self check is one-shot and already ran at load (see ksu_lsm_selfcheck()).
+	 */
+	{
+		int selfcheck = ksu_lsm_selfcheck();
+
+		seq_printf(m, "lsm_hits=%u lsm_selfcheck=%s\n", ksu_lsm_hit_count(),
+				selfcheck > 0 ? "ok" : selfcheck == 0 ? "silent" : "n/a");
+	}
+	/* A carrier that declined leaves its layer `up`, so the counters above cannot show it;
+	 * denied/last_denied are that answer, and owner= is the instance that loaded this ko.
+	 */
+	{
+		const char *denied_what;
+		unsigned int denied_count;
+		int denied_err;
+
+		susfs_denied_report(&denied_count, &denied_what, &denied_err);
+		seq_printf(m, "denied=%u last_denied=%s:%d\n", denied_count,
+               denied_what ?: "none", denied_err);
+	}
+	seq_printf(m, "owner=%s\n", susfs_owner_nonce[0] ? susfs_owner_nonce : "none");
+	susfs_rkp_query_show(m);
+	for (i = 0; i < (int)ARRAY_SIZE(susfs_layers); i++)
+		seq_printf(m, "layer %s %s\n", susfs_layers[i].name, susfs_layers[i].up ? "up" : "down");
+	return 0;
 }
 
-static int susfs_status_proc_open(struct inode *inode, struct file *file)
-{
-    /* Same contract as the other nodes (susfs_enable_log.c): 0777 so DAC passes and sus_path's
-     * hidden set is what answers ENOENT for non-root callers - plus this check, for the case
-     * where that hook is not the one answering. */
-    if (!susfs_control_visible())
-        return -ENOENT;
-    return single_open(file, susfs_status_proc_show, NULL);
-}
+	/* Same contract as the other nodes (susfs_enable_log.c): 0777 so DAC passes and sus_path's
+	 * hidden set is what answers ENOENT for non-root callers - plus this check, for the case
+	 * where that hook is not the one answering.
+	 */
+	SUSFS_PROC_ONE_OPEN(susfs_status_proc, susfs_status_proc_show)
 
 static const struct proc_ops susfs_status_proc_ops = {
-    .proc_open = susfs_status_proc_open,
-    .proc_read = seq_read,
-    .proc_lseek = seq_lseek,
-    .proc_release = single_release,
+	.proc_open = susfs_status_proc_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
 };
 
 static struct proc_dir_entry *susfs_status_entry;
 
 /* Created after every layer has run (the answer it prints is their state) and removed BEFORE
  * susfs_layers_down(): the node is 0777 and sus_path's LSM layer is what hides it, so taking that
- * layer down first would expose it for the length of the unload. */
+ * layer down first would expose it for the length of the unload.
+ */
 static void susfs_status_node_up(void)
 {
-    if (!susfs_control_node_allowed())
-        return;
+	if (!susfs_control_node_allowed())
+		return;
 
-    susfs_status_entry = proc_create("susfs_status", 0777, NULL, &susfs_status_proc_ops);
-    if (!susfs_status_entry)
-        pr_warn("proc_create(susfs_status) failed\n");
+	susfs_status_entry = proc_create("susfs_status", 0777, NULL, &susfs_status_proc_ops);
+	if (!susfs_status_entry)
+		pr_warn("proc_create(susfs_status) failed\n");
 }
 
 static void susfs_status_node_down(void)
 {
-    if (!susfs_status_entry)
-        return;
+	if (!susfs_status_entry)
+		return;
 
-    proc_remove(susfs_status_entry);
-    susfs_status_entry = NULL;
+	proc_remove(susfs_status_entry);
+	susfs_status_entry = NULL;
 }
 
 /* Diagnostic: make one layer's init fail, by 1-based index, to exercise the rollback path
@@ -589,102 +722,110 @@ static int fail_layer;
 module_param_named(fail_layer, fail_layer, int, 0644);
 
 /* Not __init/__exit: it is called from both, and an __exit callee in __init code is a
- * modpost section mismatch. */
+ * modpost section mismatch.
+ */
 /* noinline: its indirect calls through susfs_layers[] belong to this allow-listed function;
- * inlined into module_exit they would land in cleanup_module, which the CFI gate does not allow. */
+ * inlined into module_exit they would land in cleanup_module, which the CFI gate does not allow.
+ */
 static noinline void susfs_layers_down(int upto)
 {
-    int i;
+	int i;
 
-    for (i = upto; i >= 0; i--) {
-        if (!susfs_layers[i].armed)
-            continue;
-        susfs_layers[i].armed = false;
-        susfs_layers[i].up = false;
-        if (susfs_layers[i].exit)
-            susfs_layers[i].exit();
-    }
+	for (i = upto; i >= 0; i--) {
+		if (!susfs_layers[i].armed)
+			continue;
+		susfs_layers[i].armed = false;
+		susfs_layers[i].up = false;
+		if (susfs_layers[i].exit)
+			susfs_layers[i].exit();
+	}
 
-    /* Everything that could still be inside this module has left.  A kretprobe return handler
-     * runs *after* the probed function returns, on that task's stack, so the task can be preempted
-     * inside it while this unload frees the code it is about to return into - only a task grace
-     * period closes that window (susfs_fp_drain() is synchronize_rcu_tasks, resolved by name).  It
-     * runs once per teardown, on unload and on a failed load's rollback; the per-layer exits are
-     * idempotent and therefore need no barrier of their own. */
-    susfs_fp_drain();
+	/* Everything that could still be inside this module has left.  A kretprobe return handler
+	 * runs *after* the probed function returns, on that task's stack, so the task can be preempted
+	 * inside it while this unload frees the code it is about to return into - only a task grace
+	 * period closes that window (susfs_fp_drain() is synchronize_rcu_tasks, resolved by name).  It
+	 * runs once per teardown, on unload and on a failed load's rollback; the per-layer exits are
+	 * idempotent and therefore need no barrier of their own.
+	 */
+	susfs_fp_drain();
 }
 
 /* The load order and the fatal decision live here, not in the table: susfs_load_layer()
- * receives the bool and owns the rollback-or-warn policy. */
+ * receives the bool and owns the rollback-or-warn policy.
+ */
 static const struct {
-    int id;
-    bool fatal;
+	int id;
+	bool fatal;
 } susfs_load_plan[] = {
-    { SUSFS_L_RKP_BRANCH, false },
-    { SUSFS_L_FP_HOOK, true },
-    { SUSFS_L_KSU_UMOUNT_GATE, false },
-    { SUSFS_L_KSU_ALLOW_GATE, false },
-    { SUSFS_L_LSM_HOOK, true },
-    { SUSFS_L_SUS_PATH, true },
-    { SUSFS_L_CREATE_GATE, false },
-    { SUSFS_L_OPATH, false },
-    { SUSFS_L_DIRENT, false },
-    { SUSFS_L_UNAME, false },
-    { SUSFS_L_KSTAT, false },
-    { SUSFS_L_SUS_MAP, false },
-    { SUSFS_L_SUS_MOUNT, false },
-    { SUSFS_L_CMDLINE, false },
-    { SUSFS_L_OPEN_REDIRECT, false },
-    { SUSFS_L_ENABLE_LOG, false },
-    { SUSFS_L_AVC_SPOOF, false },
-    { SUSFS_L_SUPERCALL, true },
-    { SUSFS_L_HIDE_SYMS, false },
+	{ SUSFS_L_RKP_BRANCH, false },
+	{ SUSFS_L_FP_HOOK, true },
+	{ SUSFS_L_KSU_UMOUNT_GATE, false },
+	{ SUSFS_L_KSU_ALLOW_GATE, false },
+	{ SUSFS_L_LSM_HOOK, true },
+	{ SUSFS_L_SUS_PATH, true },
+	{ SUSFS_L_CREATE_GATE, false },
+	{ SUSFS_L_OPATH, false },
+	{ SUSFS_L_DIRENT, false },
+	{ SUSFS_L_PUID, false },
+	{ SUSFS_L_SPUID, false },
+	{ SUSFS_L_UNAME, false },
+	{ SUSFS_L_KSTAT, false },
+	{ SUSFS_L_SUS_MAP, false },
+	{ SUSFS_L_SUS_MOUNT, false },
+	{ SUSFS_L_CMDLINE, false },
+	{ SUSFS_L_OPEN_REDIRECT, false },
+	{ SUSFS_L_ENABLE_LOG, false },
+	{ SUSFS_L_AVC_SPOOF, false },
+	{ SUSFS_L_SUPERCALL, true },
+	{ SUSFS_L_HIDE_SYMS, false },
 };
 
 static int susfs_load_layer(int id, bool fatal)
 {
-    struct susfs_layer *l;
-    int ret;
+	struct susfs_layer *l;
+	int ret;
 
-    if (id < 0 || id >= SUSFS_L_COUNT) {
-        susfs_layers_down(SUSFS_L_COUNT - 1);
-        return -EINVAL;
-    }
-    l = &susfs_layers[id];
+	if (id < 0 || id >= SUSFS_L_COUNT) {
+		susfs_layers_down(SUSFS_L_COUNT - 1);
+		return -EINVAL;
+	}
+	l = &susfs_layers[id];
 
-    /* Marked before the call: a layer that half-ran still has to be taken down. */
-    l->armed = true;
-    if (fail_layer == id + 1) {
-        pr_warn("susfs_samsung_lkm: fail_layer=%d - forcing %s's init to fail (diagnostic)\n",
-                fail_layer, l->name);
-        ret = -EIO;
-    } else {
-        ret = l->init ? l->init() : 0;
-    }
-    if (!ret) {
-        l->up = true;
-        if (l->feature >= 0)
-            susfs_supercall_arm_feature(l->feature);
-        return 0;
-    }
-    if (fatal) {
-        pr_err("susfs_samsung_lkm: %s init failed %d, refusing to load\n", l->name, ret);
-        /* The kernel is about to free this module; a hook left behind points into it. */
-        susfs_layers_down(SUSFS_L_COUNT - 1);
-        return ret;
-    }
-    pr_warn("susfs_samsung_lkm: %s init failed %d - that feature stays off\n", l->name, ret);
-    return 0;
+	/* Marked before the call: a layer that half-ran still has to be taken down. */
+	l->armed = true;
+	if (fail_layer == id + 1) {
+		pr_warn("susfs_samsung_lkm: fail_layer=%d - forcing %s's init to fail (diagnostic)\n",
+				fail_layer, l->name);
+		ret = -EIO;
+	} else {
+		ret = l->init ? l->init() : 0;
+	}
+	if (!ret) {
+		l->up = true;
+		if (l->feature >= 0)
+			susfs_supercall_arm_feature(l->feature);
+		return 0;
+	}
+	if (fatal) {
+		pr_err("susfs_samsung_lkm: %s init failed %d, refusing to load\n", l->name, ret);
+		/* The kernel is about to free this module; a hook left behind points into it. */
+		susfs_layers_down(SUSFS_L_COUNT - 1);
+		return ret;
+	}
+	pr_warn("susfs_samsung_lkm: %s init failed %d - that feature stays off\n", l->name, ret);
+	return 0;
 }
 
 /* Where a pre_handler resumes when it decides the syscall must not run.  Zero until the scan
  * below finds a single indirect call to point at; handlers then strip x30 instead - see
- * susfs_kp_skip_syscall() in susfs_kprobe.h. */
+ * susfs_kp_skip_syscall() in susfs_kprobe.h.
+ */
 unsigned long susfs_skip_resume_pc;
 
 /* Whether this core signs and authenticates a pointer with the two .inst words in
  * susfs_arm64.h.  Set once from susfs_arm64_pac_selftest() before any layer arms and read
- * by every skip handler. */
+ * by every skip handler.
+ */
 bool susfs_pac_strip_ok;
 
 /*
@@ -698,172 +839,200 @@ bool susfs_pac_strip_ok;
  */
 static void susfs_skip_resolve(void)
 {
-    unsigned long addr = find_kernel_symbol_exact("invoke_syscall");
-    unsigned long hit = 0;
-    u32 insn;
-    int i;
+	unsigned long addr = find_kernel_symbol_exact("invoke_syscall");
+	unsigned long hit = 0;
+	u32 insn;
+	int i;
 
-    if (!addr) {
-        SUSFS_LOGW("susfs skip: invoke_syscall not found - no syscall can be skipped\n");
-        return;
-    }
-    for (i = 0; i < 0x100; i++) {
-        if (copy_from_kernel_nofault(&insn, (void *)(addr + (unsigned long)i * 4),
+	if (!addr) {
+		SUSFS_LOGW("susfs skip: invoke_syscall not found - no syscall can be skipped\n");
+		return;
+	}
+	for (i = 0; i < 0x100; i++) {
+		if (copy_from_kernel_nofault(&insn, (void *)(addr + (unsigned long)i * 4),
                                      sizeof(insn)))
-            break;
-        if (insn == SUSFS_ARM64_RET)
-            break;
-        if (insn != SUSFS_ARM64_BLR_X20)
-            continue;
-        if (hit) {
-            SUSFS_LOGW("susfs skip: invoke_syscall has more than one indirect call - "
-                    "no syscall can be skipped\n");
-            return;
-        }
-        hit = addr + (unsigned long)i * 4 + 4;
-    }
-    if (!hit) {
-        SUSFS_LOGW("susfs skip: invoke_syscall has no indirect call - no syscall can be "
-                "skipped\n");
-        return;
-    }
-    susfs_skip_resume_pc = hit;
-    /* SUSFS_LOGN, not SUSFS_LOGI: this line decides whether a supercall can be delivered at
-     * all, so it must not depend on the logging switch - and it has to reach the module's own
-     * ring, because its absence from a field report is what made that crash hard to read. */
-    SUSFS_LOGN("susfs skip: resume point %px (invoke_syscall+0x%lx)\n",
-            (void *)hit, hit - addr);
+			break;
+		if (insn == SUSFS_ARM64_RET)
+			break;
+		if (insn != SUSFS_ARM64_BLR_X20)
+			continue;
+		if (hit) {
+			SUSFS_LOGW("susfs skip: invoke_syscall has more than one indirect call - "
+					"no syscall can be skipped\n");
+			return;
+		}
+		hit = addr + (unsigned long)i * 4 + 4;
+	}
+	if (!hit) {
+		SUSFS_LOGW("susfs skip: invoke_syscall has no indirect call - no syscall can be "
+				"skipped\n");
+		return;
+	}
+	susfs_skip_resume_pc = hit;
+	/* SUSFS_LOGN, not SUSFS_LOGI: this line decides whether a supercall can be delivered at
+	 * all, so it must not depend on the logging switch - and it has to reach the module's own
+	 * ring, because its absence from a field report is what made that crash hard to read.
+	 */
+	SUSFS_LOGN("susfs skip: resume point %px (invoke_syscall+0x%lx)\n",
+			(void *)hit, hit - addr);
 }
 
 /* HooKern resolves its text writer through the same table the rest of the module uses, so it
  * has to come up after ksu_init_symbol_resolver().  .write stays NULL: the engine then takes
  * the kernel's own aarch64_insn_patch_text, which is the primitive the branch patch already
  * writes through, so both carriers poke text the same way and are invisible to RKP for the
- * same reason. */
+ * same reason.
+ */
 static const struct hk_cfg susfs_hk_cfg = {
-    .resolve = find_kernel_symbol_exact_any,
-    .write = NULL,
+	.resolve = find_kernel_symbol_exact_any,
+	.write = NULL,
 };
 
 static int __init susfs_init(void)
 {
-    int i;
+	int i;
 
-    /* First, before any layer runs and while nothing is armed: an import that was not filled in
-     * is an address this module would jump to on its first call through it.  See
-     * imports_guard.c - a loader that continues after an unresolved name leaves it zero, which
-     * the kernel accepts without a word. */
-    if (susfs_imports_guard())
-        return -EINVAL;
+	/* First, before any layer runs and while nothing is armed: an import that was not filled in
+	 * is an address this module would jump to on its first call through it.  See
+	 * imports_guard.c - a loader that continues after an unresolved name leaves it zero, which
+	 * the kernel accepts without a word.
+	 */
+	if (susfs_imports_guard())
+		return -EINVAL;
 
-    SUSFS_LOGI("init v%s\n", SUSFS_LKM_VERSION);
-    /* Since upstream 87e738c4 this returns int and a failure is fatal: every layer
-     * below resolves its symbols through it, so a module that loaded without it
-     * would accept rules that nothing can apply. */
-    if (ksu_init_symbol_resolver())
-        return -ENODATA;
+	SUSFS_LOGI("init v%s\n", SUSFS_LKM_VERSION);
+	/* Since upstream 87e738c4 this returns int and a failure is fatal: every layer
+	 * below resolves its symbols through it, so a module that loaded without it
+	 * would accept rules that nothing can apply.
+	 */
+	if (ksu_init_symbol_resolver())
+		return -ENODATA;
 
-    /* The credential pair sus_path uses.  On a Samsung kernel the inline get_cred()/
-     * put_cred() write a usecount that KDP keeps at EL2, which is the fault behind the
-     * original S25U panic; this resolves Samsung's own helpers and stays on the inline
-     * pair when they are absent.  Not fatal: the fallback is upstream's behaviour. */
-    susfs_samsung_cred_init();
+	/* The credential pair sus_path uses.  On a Samsung kernel the inline get_cred()/
+	 * put_cred() write a usecount that KDP keeps at EL2, which is the fault behind the
+	 * original S25U panic; this resolves Samsung's own helpers and stays on the inline
+	 * pair when they are absent.  Not fatal: the fallback is upstream's behaviour.
+	 */
+	susfs_samsung_cred_init();
 
-    /* The inline-hook engine, now that the resolver can answer.  Not fatal: a kernel where it
-     * cannot find its text writer simply has no inline hooks, and every site that asks for one
-     * says so in its own log rather than failing the load. */
-    if (hk_init(&susfs_hk_cfg))
-        pr_warn("susfs_samsung_lkm: HooKern did not come up - inline hooks stay unavailable\n");
-    else
-        SUSFS_LOGN("susfs hk: inline-hook engine ready\n");
+	/* The inline-hook engine, now that the resolver can answer.  Not fatal: a kernel where it
+	 * cannot find its text writer simply has no inline hooks, and every site that asks for one
+	 * says so in its own log rather than failing the load.
+	 */
+	if (hk_init(&susfs_hk_cfg))
+		pr_warn("susfs_samsung_lkm: HooKern did not come up - inline hooks stay unavailable\n");
+	else
+		SUSFS_LOGN("susfs hk: inline-hook engine ready\n");
 
-    /* Now that kallsyms answers, find where a skipped syscall has to resume.  Not fatal by
-     * itself: the supercall layer refuses to arm when this comes back empty, because the
-     * register fallback is exactly what cannot work once an entry has signed x30. */
-    susfs_skip_resolve();
+	/* Now that kallsyms answers, find where a skipped syscall has to resume.  Not fatal by
+	 * itself: the supercall layer refuses to arm when this comes back empty, because the
+	 * register fallback is exactly what cannot work once an entry has signed x30.
+	 */
+	susfs_skip_resolve();
 
-    /* Pin the two PAC encodings against the core that will run them.  Also not fatal: with
-     * the strip out of service no handler takes a call away, which costs the features that
-     * hide output but cannot jump anywhere unintended. */
-    susfs_pac_strip_ok = susfs_arm64_pac_selftest();
-    SUSFS_LOGN("susfs skip: pac round trip %s\n",
-            susfs_pac_strip_ok ? "ok - a skip may authenticate x30"
+	/* Pin the two PAC encodings against the core that will run them.  Also not fatal: with
+	 * the strip out of service no handler takes a call away, which costs the features that
+	 * hide output but cannot jump anywhere unintended.
+	 */
+	susfs_pac_strip_ok = susfs_arm64_pac_selftest();
+	SUSFS_LOGN("susfs skip: pac round trip %s\n",
+			susfs_pac_strip_ok ? "ok - a skip may authenticate x30"
                                : "failed - no call will be skipped");
 
-    /* Ask RKP what it protects, so the three walls are visible without a crash. */
-    susfs_rkp_query_init();
+	/* Ask RKP what it protects, so the three walls are visible without a crash. */
+	susfs_rkp_query_init();
 
-    /* Now that kallsyms lookups work, check the addresses themselves: see imports_guard.c. */
-    if (susfs_imports_crosscheck())
-        return -EINVAL;
+	/* Now that kallsyms lookups work, check the addresses themselves: see imports_guard.c. */
+	if (susfs_imports_crosscheck())
+		return -EINVAL;
 
-    /* Text/data patching needs a cache-flush helper whose name differs between kernels; resolve it
-     * here, before any layer can patch.  Not fatal by itself, but below 6.12 sus_path is a fatal
-     * layer and it installs its hooks by patching text, so a kernel carrying neither spelling ends
-     * up refusing to load the module - with the reason in the log right here.  On 6.12+ that path
-     * goes through static calls and this only costs the layers that do patch. */
-    if (ksu_patch_memory_init())
-        pr_warn("susfs_samsung_lkm: patching unavailable on this kernel (see patch_memory.c)\n");
+	/* Text/data patching needs a cache-flush helper whose name differs between kernels; resolve it
+	 * here, before any layer can patch.  Not fatal by itself, but below 6.12 sus_path is a fatal
+	 * layer and it installs its hooks by patching text, so a kernel carrying neither spelling ends
+	 * up refusing to load the module - with the reason in the log right here.  On 6.12+ that path
+	 * goes through static calls and this only costs the layers that do patch.
+	 */
+	if (ksu_patch_memory_init())
+		pr_warn("susfs_samsung_lkm: patching unavailable on this kernel (see patch_memory.c)\n");
 
-    BUILD_BUG_ON(ARRAY_SIZE(susfs_layers) != SUSFS_L_COUNT);
-    BUILD_BUG_ON(ARRAY_SIZE(susfs_load_plan) != SUSFS_L_COUNT);
-    for (i = 0; i < (int)ARRAY_SIZE(susfs_load_plan); i++) {
-        if (susfs_load_plan[i].id != i) {
-            pr_err("susfs_samsung_lkm: load plan entry %d names layer %d - refusing to load\n",
+	BUILD_BUG_ON(ARRAY_SIZE(susfs_layers) != SUSFS_L_COUNT);
+	BUILD_BUG_ON(ARRAY_SIZE(susfs_load_plan) != SUSFS_L_COUNT);
+	for (i = 0; i < (int)ARRAY_SIZE(susfs_load_plan); i++) {
+		if (susfs_load_plan[i].id != i) {
+			pr_err("susfs_samsung_lkm: load plan entry %d names layer %d - refusing to load\n",
                    i, susfs_load_plan[i].id);
-            return -EINVAL;
-        }
-    }
+			return -EINVAL;
+		}
+	}
 
-    for (i = 0; i < (int)ARRAY_SIZE(susfs_load_plan); i++) {
-        int ret;
+	for (i = 0; i < (int)ARRAY_SIZE(susfs_load_plan); i++) {
+		int ret;
 
-        ret = susfs_load_layer(susfs_load_plan[i].id, susfs_load_plan[i].fatal);
-        if (ret) {
-            susfs_layers_down(SUSFS_L_COUNT - 1);
-            return ret;
-        }
-    }
+		ret = susfs_load_layer(susfs_load_plan[i].id, susfs_load_plan[i].fatal);
+		if (ret) {
+			susfs_layers_down(SUSFS_L_COUNT - 1);
+			return ret;
+		}
+	}
 
-    /* Registered last and undone implicitly: these are entries in sus_path's table, which
-     * sus_path_exit() empties while its LSM layer still answers ENOENT for the nodes. */
-    /* The node prints the table, so it is created after every layer has run and removed before
-     * the layers go down - see susfs_exit(). */
-    susfs_status_node_up();
-    susfs_self_hide_nodes();
-    susfs_relabel_control_nodes();
+	/* The layers above report whether their carrier installed; per-layer counters in their
+	 * own nodes report whether it ran, except for the LSM carrier, which has no node of its
+	 * own.  Ask once here so the answer belongs to the boot that produced it.
+	 */
+	{
+		int selfcheck = ksu_lsm_selfcheck();
 
-    /* Operator note.  The module hides its own traces from EVERY caller, root included (a
-     * built-in SUSFS has no module entry, so hiding it only from non-root would leave a
-     * trace upstream does not have): `lsmod | grep susfs` stays empty and a second `insmod`
-     * fails with -EEXIST, which reads like a broken module.
-     * THE ONE LINE THAT IGNORES THE LOG SWITCH: everything else follows enable_log
-     * (susfs_log.h), but this is the only evidence the module came up and the one thing an
-     * operator greps for, so it stays unconditional even for a silent load - otherwise
-     * "loaded but logging off" is indistinguishable from "not loaded".  The prefix comes
-     * from pr_fmt (susfs_log.h), so the message must not repeat it. */
-    pr_info("loaded. This module is filtered out of /proc/modules for every caller including root, so `lsmod | grep susfs` stays empty - check /sys/module/%s instead (a second insmod fails with -EEXIST while it is loaded).\n",
-            SUSFS_LKM_MODULE_NAME);
+		if (selfcheck > 0)
+			SUSFS_LOGI("lsm_hook: self check: the carrier runs (%u hit(s))\n",
+					ksu_lsm_hit_count());
+		else if (selfcheck == 0)
+			SUSFS_LOGW("lsm_hook: self check: armed but never called, the carrier is inert here\n");
+	}
 
-    /* A fallback kprobe on __arm64_sys_reboot is a visible breakpoint, not just an
-     * implementation detail.  Emit this after every layer has armed and only when the
-     * module is actually loaded; keep it unconditional (pr_warn, not SUSFS_LOGI) so it
-     * survives enable_log=0, like the loaded line above. */
-    if (susfs_supercall_kprobe_active())
-        pr_warn("supercall delivery fell back to the kprobe path: it leaves a breakpoint on __arm64_sys_reboot, visible through /sys/kernel/debug/kprobes/list and text/instruction inspection - treat this as a side channel.\n");
+	/* Registered last and undone implicitly: these are entries in sus_path's table, which
+	 * sus_path_exit() empties while its LSM layer still answers ENOENT for the nodes.
+	 */
+	/* The node prints the table, so it is created after every layer has run and removed before
+	 * the layers go down - see susfs_exit().
+	 */
+	susfs_status_node_up();
+	susfs_self_hide_nodes();
+	susfs_relabel_control_nodes();
 
-    return 0;
+	/* Operator note.  The module hides its own traces from EVERY caller, root included (a
+	 * built-in SUSFS has no module entry, so hiding it only from non-root would leave a
+	 * trace upstream does not have): `lsmod | grep susfs` stays empty and a second `insmod`
+	 * fails with -EEXIST, which reads like a broken module.
+	 * THE ONE LINE THAT IGNORES THE LOG SWITCH: everything else follows enable_log
+	 * (susfs_log.h), but this is the only evidence the module came up and the one thing an
+	 * operator greps for, so it stays unconditional even for a silent load - otherwise
+	 * "loaded but logging off" is indistinguishable from "not loaded".  The prefix comes
+	 * from pr_fmt (susfs_log.h), so the message must not repeat it.
+	 */
+	pr_info("loaded. This module is filtered out of /proc/modules for every caller including root, so `lsmod | grep susfs` stays empty - check /sys/module/%s instead (a second insmod fails with -EEXIST while it is loaded).\n",
+			SUSFS_LKM_MODULE_NAME);
+
+	/* A fallback kprobe on __arm64_sys_reboot is a visible breakpoint, not just an
+	 * implementation detail.  Emit this after every layer has armed and only when the
+	 * module is actually loaded; keep it unconditional (pr_warn, not SUSFS_LOGI) so it
+	 * survives enable_log=0, like the loaded line above.
+	 */
+	if (susfs_supercall_kprobe_active())
+		pr_warn("supercall delivery fell back to the kprobe path: it leaves a breakpoint on __arm64_sys_reboot, visible through /sys/kernel/debug/kprobes/list and text/instruction inspection - treat this as a side channel.\n");
+
+	return 0;
 }
 
 static void __exit susfs_exit(void)
 {
-    /* Removed first: the node is 0777 and sus_path's LSM layer is what answers ENOENT for it. */
-    susfs_status_node_down();
-    susfs_layers_down((int)ARRAY_SIZE(susfs_layers) - 1);
-    /* After the layers: one of them may have owned an inline hook, and its exit is what
-     * takes that hook out.  This only frees what is left. */
-    hk_exit();
-    SUSFS_LOGI("susfs_samsung_lkm: exit\n");
+	/* Removed first: the node is 0777 and sus_path's LSM layer is what answers ENOENT for it. */
+	susfs_status_node_down();
+	susfs_layers_down((int)ARRAY_SIZE(susfs_layers) - 1);
+	/* After the layers: one of them may have owned an inline hook, and its exit is what
+	 * takes that hook out.  This only frees what is left.
+	 */
+	hk_exit();
+	SUSFS_LOGI("susfs_samsung_lkm: exit\n");
 }
 
 module_init(susfs_init);
@@ -872,38 +1041,18 @@ MODULE_LICENSE("GPL");
 
 /* The VFS symbol namespace of this kernel's GKI builds.
  *
- * Four symbols this module imports - kern_path and ihold (fs/), override_creds and
- * revert_creds (kernel/cred.c) - are exported as
- * EXPORT_SYMBOL_NS(sym, ANDROID_GKI_VFS_EXPORT_ONLY), and the Android build maps that
- * name to the long string below with a per-directory ccflag before the compiler
- * stringifies it (fs/Makefile: subdir-ccflags-y += -DANDROID_GKI_VFS_EXPORT_ONLY=...,
- * plus kernel/Makefile for cred.o on some releases).  A module that does not import the
- * RESULTING string is refused by the kernel's module loader with
- *   "module uses symbol (kern_path) from namespace VFS_internal_... but does not import
- *    it"  ->  "Unknown symbol kern_path (err -22)"
- * which is why plain insmod failed on the phone before this line existed.
- *
- * The long form must be written out literally: MODULE_IMPORT_NS(ns) stringifies its
- * argument, so passing the macro name ANDROID_GKI_VFS_EXPORT_ONLY would import a
- * namespace that no kernel ever creates.  (Measured on the built .ko: .modinfo carried
- * no import_ns entry at all.)
- *
- * v6.13 turned that upside down: "module: Convert symbol namespace to string literal"
- * (upstream cdd30ebb1b9f, also in the Android common trees) made the macro's argument a
- * STRING LITERAL, so the old token form now stringifies into "\"VFS_...\"" and the import
- * is refused.  Both spellings are kept below and chosen by version, so the same source
- * builds from 5.10 through 6.18.
- *
- * Note this is necessary but NOT sufficient for plain insmod: further symbols we
- * reference are not in the kernel's export table in any of the six supported GKI
- * variants (kallsyms_lookup_name and friends, saved_boot_config, task_work_add, init_mm,
- * __set_fixmap, copy_to_kernel_nofault), so loading without a
- * helper still needs those to be resolved at runtime.  The userspace loader
- * (tools/susfs_insmod.c) sidesteps the whole question by rewriting undefined symbols to
- * absolute addresses, exactly as KernelSU's ksud does - see README. */
+ * kern_path, ihold, override_creds and revert_creds are exported with
+ * EXPORT_SYMBOL_NS(..., ANDROID_GKI_VFS_EXPORT_ONLY), and Android maps that name to the long
+ * string below with a per-directory ccflag, so the module must import the RESULTING string or
+ * the loader refuses it ("module uses symbol ... from namespace ... but does not import it").
+ * The long form is written literally because MODULE_IMPORT_NS() stringifies its argument.
+ * 6.13+ (cdd30ebb1b9f) made the macro's argument a string literal, hence both spellings selected
+ * by version.  Necessary but not sufficient for plain insmod: several referenced symbols are in
+ * no GKI export table, so tools/susfs_insmod.c rewrites them to absolute addresses as ksud does.
+ */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
 #else
 MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 #endif
-MODULE_DESCRIPTION("SUSFS guard LKM (susfs_samsung_lkm) v2.3.0-gki");
+MODULE_DESCRIPTION("SUSFS guard LKM (susfs_samsung_lkm) v2.4.0-gki");

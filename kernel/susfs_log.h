@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef __SUSFS_LOG_H
 #define __SUSFS_LOG_H
 
@@ -15,13 +15,15 @@
  * default ON, matching upstream's DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled).  pr_warn/pr_err stay
  * unconditional: a failure must be visible whether or not logging is on (upstream's SUSFS_LOGE is
  * unconditional too).  Measured before the fix: the flag had no readers, so `enable_log 0` plus a
- * rule add still printed "susfs_samsung_lkm: sus_path: ..." in dmesg - a root-side fingerprint. */
+ * rule add still printed "susfs_samsung_lkm: sus_path: ..." in dmesg - a root-side fingerprint.
+ */
 bool susfs_log_enabled(void);
 
 /* A log of our own, kept in memory.  The kernel ring buffer wraps long before a phone gets handed
  * back to a desk, and a panic erases it outright - which is exactly the case this module has to
  * explain.  So the lines that describe a load are also stored here, and read back through
- * /proc/susfs_log (256 lines, the timestamp reads like dmesg, write anything to clear). */
+ * /proc/susfs_log (256 lines, the timestamp reads like dmesg, write anything to clear).
+ */
 void susfs_log_store(const char *fmt, ...);
 
 #define SUSFS_LOGI(fmt, ...)						\
@@ -36,7 +38,8 @@ void susfs_log_store(const char *fmt, ...);
  * logging is on and at pr_info level because nothing failed: the resume point and the PAC
  * round trip are what say whether a skipped syscall can be delivered.  Without this they
  * were pr_info only, so they vanished with the first dmesg wrap - which is why one report
- * could not tell a working skip from a missing one. */
+ * could not tell a working skip from a missing one.
+ */
 #define SUSFS_LOGN(fmt, ...)						\
 	do {								\
 		susfs_log_store(fmt, ##__VA_ARGS__);			\
@@ -44,7 +47,8 @@ void susfs_log_store(const char *fmt, ...);
 	} while (0)
 
 /* Warnings and errors reach the ring whether or not logging is on, matching pr_warn/pr_err being
- * unconditional: a load that failed has to stay explainable after dmesg has moved on. */
+ * unconditional: a load that failed has to stay explainable after dmesg has moved on.
+ */
 #define SUSFS_LOGW(fmt, ...)						\
 	do {								\
 		susfs_log_store(fmt, ##__VA_ARGS__);			\

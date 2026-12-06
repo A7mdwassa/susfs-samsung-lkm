@@ -855,6 +855,7 @@ static __nocfi int hk_inline_apply(struct hk_inline *h, const char *sym,
 	u32 saved[HK_INLINE_ENTRY_MAX];
 	u32 i;
 	int ret;
+	enum hk_inline_stage stage = HK_STAGE_NONE;
 
 	memset(h, 0, sizeof(*h));
 	tramp = kzalloc(256, GFP_KERNEL);
@@ -920,6 +921,7 @@ static __nocfi int hk_inline_apply(struct hk_inline *h, const char *sym,
 	ctx.tramp_end = addr + HK_INLINE_PATCH_LEN;
 	ctx.backup_start = mem + 24;
 
+	stage = HK_STAGE_RELO;
 	for (i = 0; i < HK_INLINE_ENTRY_MAX; i++) {
 		ctx.inst_addr = addr + i * 4;
 		ret = hk_relo_inst(&ctx, saved[i]);
@@ -957,10 +959,12 @@ static __nocfi int hk_inline_apply(struct hk_inline *h, const char *sym,
 	 * why without going back to upstream.
 	 */
 	h->use_br_x17 = false;
+	stage = HK_STAGE_RELO;
 	ret = hk_relo_stub(&ctx, addr + HK_INLINE_PATCH_LEN, h->use_br_x17);
 	if (ret)
 		goto err_guard;
 
+	stage = HK_STAGE_TRAMP;
 	ret = hk_engine_write((void *)mem, tramp, ctx.count * 4 + 24);
 	if (ret)
 		goto err_guard;
@@ -977,8 +981,10 @@ static __nocfi int hk_inline_apply(struct hk_inline *h, const char *sym,
 	detour[2] = HK_INS_RET_X17;
 	detour[3] = mem & 0xFFFFFFFF;
 	detour[4] = mem >> 32;
+	stage = HK_STAGE_TEXT;
 	ret = hk_engine_write((void *)addr, detour, HK_INLINE_PATCH_LEN);
 	if (ret) {
+		stage = HK_STAGE_RESTORE;
 		hk_engine_write((void *)addr, h->saved, HK_INLINE_PATCH_LEN);
 		goto err_guard;
 	}
@@ -992,7 +998,7 @@ err_guard:
 	hk_bti_guard_restore(h);
 	hk_exec_free(h->mem);
 	h->mem = NULL;
-	pr_warn("[lkmhook] inline %s failed %d\n", sym, ret);
+	pr_warn("[lkmhook] inline %s failed %d stage=%d\n", sym, ret, stage);
 err_free:
 	kfree(tramp);
 	return ret;
@@ -1067,6 +1073,8 @@ int __nocfi hk_inline_disable(struct hk_inline *h)
 	}
 	if (hk_engine_write((void *)h->addr, h->saved, HK_INLINE_PATCH_LEN)) {
 		mutex_unlock(&g_inline_lock);
+		pr_warn("[lkmhook] inline %s restore failed stage=%d\n",
+			h->name, HK_STAGE_RESTORE);
 		return -EIO;
 	}
 	h->disabled = true;

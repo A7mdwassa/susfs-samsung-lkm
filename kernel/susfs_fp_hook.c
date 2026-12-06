@@ -1,34 +1,14 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * susfs_fp_hook.c - intercept syscalls by replacing a sys_call_table entry.
  *
- * Why this and not an inline hook
- * -------------------------------
- * sys_call_table[nr] holds a pointer to the kernel's CFI jump-table stub
- * (__arm64_sys_xxx.cfi_jt), and KernelSU reads that very array when it wants the
- * original behaviour (ksu_syscall_table[orig_nr](regs), see ksu_hook_faccessat).
- * Rewriting the instructions of such a wrapper therefore interferes with every
- * other caller of it - measured on this device as an unrecoverable
- *
- *     Internal error: Oops - FPAC: 0000000072000000
- *     pc : __arm64_sys_faccessat+0x2c4/0x848
- *     lr : ksu_hook_faccessat+0x44/0x58 [kernelsu]
- *
- * Replacing the table entry touches data only, so the whole chain stays as the
- * kernel built it:
- *
- *     invoke_syscall()          -> sys_call_table[nr]        (ours)
- *     sys_enter + dispatcher    -> ksu_syscall_table[nr]     (the same array)
- *     ksu_hook_faccessat()      -> our wrapper
- *     our wrapper (not hidden)  -> saved entry -> .cfi_jt stub -> real wrapper
- *
- * Nothing on that path has a rewritten instruction, so BTI, PAC, the CFI jump
- * table and LTO all remain untouched.
- *
- * The write itself reuses the fixmap primitive that the inline hook layer
- * already brought over from KernelSU/SukiSU (phys_from_virt + FIX_TEXT_POKE0 +
- * copy_to_kernel_nofault + stop_machine + d-cache flush): the table is data in
- * .rodata, so only the d-cache needs maintenance - never the i-cache.
+ * sys_call_table[nr] points at __arm64_sys_xxx.cfi_jt and KernelSU reads the same array for the
+ * original (ksu_syscall_table[nr]).  Rewriting that stub breaks every other caller of it
+ * (measured: unrecoverable "Oops - FPAC" in __arm64_sys_faccessat via ksu_hook_faccessat), so
+ * only the table entry - data in .rodata - is swapped and the chain stays as the kernel built it;
+ * BTI, PAC, the CFI jump table and LTO are untouched.
+ * The write reuses KernelSU's fixmap primitive (phys_from_virt + FIX_TEXT_POKE0 +
+ * copy_to_kernel_nofault + stop_machine + d-cache flush); only the d-cache needs maintenance.
  */
 
 #include <linux/kernel.h>
@@ -46,7 +26,8 @@
 #include "susfs_rkp.h"
 
 /* The BTI landing pad of an indirect call target: 'bti c' (an unallocated HINT
- * on cores without BTI, so checking for it is correct either way). */
+ * on cores without BTI, so checking for it is correct either way).
+ */
 #define SUSFS_ARM64_BTI_C	0xd503245fu
 #define SUSFS_ARM64_BTI_JC	0xd50324dfu
 #define SUSFS_ARM64_PACIASP	0xd503233fu
@@ -58,7 +39,8 @@ static susfs_syscall_fn_t *compat_sys_call_table_ptr;
 /* Upper bound for an index into compat_sys_call_table.  It is NOT __NR_syscalls: the 32-bit
  * table is sized __NR_compat_syscalls (arch/arm64/include/asm/unistd.h:41), which exists only
  * with CONFIG_COMPAT - i.e. exactly when the table does.  The native constant is used as the
- * fallback for the check's own sake, never to index with. */
+ * fallback for the check's own sake, never to index with.
+ */
 #ifdef __NR_compat_syscalls
 #define SUSFS_FP_COMPAT_MAX_NR	__NR_compat_syscalls
 #else
@@ -66,7 +48,8 @@ static susfs_syscall_fn_t *compat_sys_call_table_ptr;
 #endif
 
 /* The compat index of a hook, -1 when it has no 32-bit entry (nr_compat 0).  A negative value
- * is not a valid index and is refused by the caller, so it never reaches the table. */
+ * is not a valid index and is refused by the caller, so it never reaches the table.
+ */
 static int fp_compat_nr(const struct susfs_fp_hook *h)
 {
 	return h->nr_compat ? h->nr_compat : -1;
@@ -82,7 +65,8 @@ static int fp_compat_nr(const struct susfs_fp_hook *h)
  * original function pointer while the original's entry is the branch re-enters the wrapper
  * forever, and it would do so on every stat/open/getdents64 of the system.  The RKP route needs
  * no read-back: susfs_rkp_branch_patch_callthru() reports whether the kernel's own text patcher
- * accepted the branch. */
+ * accepted the branch.
+ */
 static int fp_patch_entry(susfs_syscall_fn_t *table, int nr, const char *name,
 			  susfs_syscall_fn_t wrapper, susfs_syscall_fn_t old,
 			  susfs_syscall_fn_t *callthru)
@@ -113,7 +97,8 @@ static int fp_patch_entry(susfs_syscall_fn_t *table, int nr, const char *name,
 }
 
 /* The inverse, on whichever route is in use.  On the RKP route the slot was never written, so
- * what has to go is the branch site - keyed on the function the slot still points at. */
+ * what has to go is the branch site - keyed on the function the slot still points at.
+ */
 static int fp_restore_entry(susfs_syscall_fn_t *table, int nr, const char *name,
 			    susfs_syscall_fn_t orig)
 {
@@ -135,7 +120,8 @@ static int fp_restore_entry(susfs_syscall_fn_t *table, int nr, const char *name,
 /* True when this entry is still ours on the RKP route: the slot names the original function and
  * a branch site for it is what the layer installed.  Without this the two "is it still ours"
  * checks below would refuse every restore on a Samsung target (the slot never becomes the
- * wrapper there) and leave the branch behind after the module is gone. */
+ * wrapper there) and leave the branch behind after the module is gone.
+ */
 static bool fp_ours_on_branch_route(susfs_syscall_fn_t entry, susfs_syscall_fn_t wrapper,
 				    susfs_syscall_fn_t orig)
 {
@@ -153,7 +139,8 @@ int susfs_fp_init(void)
 	 * find_kernel_symbol_exact() is kallsyms_lookup_name(), while
 	 * ksu_resolve_symbol_for_functable_hook() also walks kallsyms_on_each_symbol -
 	 * which is how KernelSU resolves this exact symbol.  Data symbols such as
-	 * sys_call_table are the reason to keep both. */
+	 * sys_call_table are the reason to keep both.
+	 */
 	direct = (void *)find_kernel_symbol_exact("sys_call_table");
 	sys_call_table_ptr = (susfs_syscall_fn_t *)direct;
 	if (!sys_call_table_ptr) {
@@ -163,7 +150,8 @@ int susfs_fp_init(void)
 
 	if (!sys_call_table_ptr) {
 		/* Keep the evidence in the log: direct lookup vs the kallsyms walk, on
-		 * this symbol and on a known-good one of each kind. */
+		 * this symbol and on a known-good one of each kind.
+		 */
 		pr_warn("susfs_fp: sys_call_table not found: direct=%px walk=%px "
 			"(control: jiffies direct=%px, openat walk=%px)\n",
 			direct, walked,
@@ -176,7 +164,8 @@ int susfs_fp_init(void)
 		sys_call_table_ptr, (void *)READ_ONCE(sys_call_table_ptr[0]));
 
 	/* Optional: only the hooks with a compat index (nr_compat) need it, and a kernel without
-	 * the table just means those hooks stay native-only or cannot arm at all. */
+	 * the table just means those hooks stay native-only or cannot arm at all.
+	 */
 	compat_sys_call_table_ptr =
 		(susfs_syscall_fn_t *)find_kernel_symbol_exact("compat_sys_call_table");
 	if (!compat_sys_call_table_ptr)
@@ -290,13 +279,15 @@ static int fp_install_one(struct susfs_fp_hook *h)
 			return err;
 	}
 	/* nr < 0 is "no native entry", not a typo (see struct susfs_fp_hook): the AArch32-only
-	 * syscalls live in the compat table alone, and arm64's sys_call_table[5] is setxattr. */
+	 * syscalls live in the compat table alone, and arm64's sys_call_table[5] is setxattr.
+	 */
 	if (h->nr >= __NR_syscalls) {
 		pr_warn("susfs_fp: %s: bogus nr %d\n", h->name, h->nr);
 		return -EINVAL;
 	}
 	/* The compat number has its own bound, and a negative one is refused here rather than
-	 * treated as "none": only nr_compat == 0 means "this hook has no 32-bit entry". */
+	 * treated as "none": only nr_compat == 0 means "this hook has no 32-bit entry".
+	 */
 	if (h->nr_compat < 0 || h->nr_compat >= SUSFS_FP_COMPAT_MAX_NR) {
 		pr_warn("susfs_fp: %s: bogus compat nr %d\n", h->name, h->nr_compat);
 		return -EINVAL;
@@ -337,7 +328,8 @@ static int fp_install_one(struct susfs_fp_hook *h)
 		/* Publish the original BEFORE the table points at us: the wrapper reads this
 		 * slot, so a table entry that is live while the slot is still NULL would jump
 		 * to zero on another CPU.  The slot is never cleared again for the same
-		 * reason - once the entry is restored, nothing calls the wrapper any more. */
+		 * reason - once the entry is restored, nothing calls the wrapper any more.
+		 */
 		h->orig = old;
 		if (h->orig_slot)
 			WRITE_ONCE(*h->orig_slot, old);
@@ -351,7 +343,8 @@ static int fp_install_one(struct susfs_fp_hook *h)
 
 	/* The 32-bit table is a second, independent entry: a compat task never reads
 	 * sys_call_table, so an entry that is only patched natively is simply not
-	 * there for it - and the compat index is its own number system, never h->nr. */
+	 * there for it - and the compat index is its own number system, never h->nr.
+	 */
 	if (cnr >= 0) {
 		if (!compat_sys_call_table_ptr) {
 			pr_warn("susfs_fp: %s: compat_sys_call_table absent, no 32-bit entry\n",
@@ -393,7 +386,8 @@ static int fp_install_one(struct susfs_fp_hook *h)
 
 	if (!native_done && !compat_done) {
 		/* Reported as a failure so a caller that counts its armed entries does not
-		 * record this one as live - there is nothing in either table. */
+		 * record this one as live - there is nothing in either table.
+		 */
 		pr_warn("susfs_fp: %s: no entry could be armed\n", h->name);
 		return -ENOENT;
 	}
@@ -407,13 +401,30 @@ static int fp_install_one(struct susfs_fp_hook *h)
 }
 
 /* Every refusal above returns through here, so the counter cannot fall out of step with the
- * pr_warn lines - a note at the call sites would miss the early returns. */
+ * pr_warn lines - a note at the call sites would miss the early returns.
+ */
 int susfs_fp_install(struct susfs_fp_hook *h)
 {
 	int err = fp_install_one(h);
 
 	if (err)
 		susfs_note_denied(h->name, err);
+	else
+		susfs_clear_denied(h->name);
+	return err;
+}
+
+/* The same install without the counter, for a caller that has a documented second tier and reports
+ * the denial itself only when that tier fails too.  Counting the first refusal would make a healthy
+ * device look degraded: the supercall's table tier cannot work on an RKP kernel, and every Samsung
+ * kernel is one.
+ */
+int susfs_fp_install_quiet(struct susfs_fp_hook *h)
+{
+	int err = fp_install_one(h);
+
+	if (!err)
+		susfs_clear_denied(h->name);
 	return err;
 }
 
@@ -468,7 +479,8 @@ void susfs_fp_remove(struct susfs_fp_hook *h)
  * it under its feet.  synchronize_rcu() alone does not cover it - the syscall
  * path is not an RCU read-side section for this purpose - so the same
  * synchronize_rcu_tasks() drain the LSM layer uses is repeated here (resolved at
- * runtime and called through a __nocfi wrapper; a delay is the fallback). */
+ * runtime and called through a __nocfi wrapper; a delay is the fallback).
+ */
 static void (*fp_sync_rcu_tasks_fn)(void);
 static bool fp_sync_looked_up;
 

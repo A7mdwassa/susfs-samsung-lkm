@@ -1,43 +1,25 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
- * susfs_open_redirect.c - redirect open of a target path to another path (SUSFS OPEN_REDIRECT feature), LKM port.
- * Forward direction: not in this file.  path_openat / do_sys_openat2 / do_filp_open are LTO-inlined into the syscall
- * entry, so none can be kprobed, and the only out-of-line symbol on the user-open path (vfs_open(file)) sits at the
- * inode layer, where the name is already gone - a swap there has to pin a dentry and a mount per rule, which then
- * blocks umount.  Redirection is done one level up instead, at the syscall entry, by susfs_or_entry.c (wrapper
- * replacement; see that file header).  Nothing here holds a struct path any more: a rule keeps (target_ino, target_dev,
- * target_igen), the spoofed kstatfs snapshot and the two pathnames, and the entry hook resolves the name it was given.
- * Because nothing is pinned, the numbers are all that identify a rule's files: a filesystem may reuse an inode number
- * after a file is deleted, so every match also compares i_generation (the same field NFS export handles use; a
- * filesystem that does not maintain it reports 0, which is no worse than matching the number alone).  The rule table
- * is a fixed array of SUS_OR_MAX slots that ARE reused: deleting or replacing a rule retires its slot, and the slot is
- * cleared and handed out again once a grace period has passed (or_reclaim_slot() - every reader copies what it needs
- * out of an entry under rcu_read_lock, which is what makes that safe).  Two fixed hash indexes (forward target and
- * reverse redirected) keep the open/inode lookups O(1) average; the slot array itself stays the stable storage.  susfs_open_redirect_rules counts live rules, so
- * the name layer stops paying a lookup once the last rule is gone.
- * uid_scheme: enum UID_SCHEME (susfs_abi.h:67-73), all five values with upstream's predicates (susfs.c:941-964); two of
- * the five need state an LKM cannot read - see the open view / or_in_su_domain().
- * Reverse disguise: upstream registers TWO hash entries per rule (susfs.c:844-863), the second with
- * reversed_lookup_only = true and the two pathnames swapped, and every "where did this file come from" reporter answers
- * from it - vfs_readlink() patch:510-548, do_proc_readlink() (/proc/<pid>/fd/N, exe, cwd, root) patch:1062-1083, fdinfo
- * seq_show() (mnt_id + ino) patch:1145-1217, show_map_vma() (maps dev:ino + name) patch:1257-1288, vfs_statfs()
- * (statfs/fstatfs) patch:2038-2056.  Gate: SUSFS_IS_INODE_OPEN_REDIRECT (susfs_def.h:148-151) = inode flag *and*
- * susfs_is_current_proc_umounted_app(), never the rule's uid_scheme - so even a scheme-0 rule is disguised for app
- * processes (or_reverse_visible() keeps that gate through susfs_is_current_proc_umounted_app()).
- * Reachability: none of those five is reachable from an LKM here (the first two and seq_show() are static; the
- * maps/fdinfo numbers are locals a kprobe cannot see).  Covered instead: d_path() and vfs_statfs() are kretprobed and
- * answer from the rule snapshot (both take the redirected file's dentry, so a return probe can replace what they
- * rendered - d_path() keeps its caller-supplied buffer, hence the rewrite rather than an argument swap), and where no
- * shared helper exists the line the function already formatted is rewritten the same way - show_map_vma()'s line
- * carries "maj:min ino" AND the name, both from the redirected file, and the name cannot be reached that way
- * (seq_file_path() -> seq_path() -> __d_path() is LTO-inlined: a probe on it registers and never fires - measured).
- * Never silent: registration outcome, entry-hook state and hit counts are logged and shown by
- * /proc/susfs_open_redirect, because registering only proves the symbol exists - this feature has hit that wall twice
- * (show_vma_header_prefix, then __d_path: both registered, both stayed at 0).
+ * susfs_open_redirect.c - redirect an open of one path to another (OPEN_REDIRECT), LKM port.
+ * The forward direction lives in susfs_or_entry.c.
+ *
+ * A rule holds no struct path: (target_ino, target_igen, target_dev), the spoofed kstatfs
+ * snapshot and the two names.  Inode numbers are reused after a delete, so every match also
+ * compares i_generation.  The table is a fixed array of recycled slots with two hash indexes
+ * (forward target / reverse redirected); a retired slot is handed out again after an RCU grace
+ * period and readers copy what they need under rcu_read_lock.  When two rules share an inode the
+ * oldest one (entry->seq) wins.
+ * uid_scheme: upstream's five predicates; two need state an LKM cannot read (or_in_su_domain()).
+ * Reverse disguise rewrites what d_path()/vfs_statfs() rendered and, where a shared helper
+ * exists, the line show_map_vma()/fdinfo already formatted; the gate is
+ * SUSFS_IS_INODE_OPEN_REDIRECT (inode flag AND app process), never the rule's scheme.
+ * Registration outcome and hit counts are in /proc/susfs_open_redirect, because registering only
+ * proves a symbol exists.
  *
  * /proc/susfs_open_redirect: add_open_redirect <target> <redirected> <uid_scheme> | del <target> | clear
  */
 #include <linux/module.h>
+#include "susfs_split.h"
 #include <linux/kprobes.h>
 #include <linux/fs.h>
 #include <linux/cred.h>
@@ -73,27 +55,28 @@
 #define OR_INDEX_COUNT 2
 #define OR_REHASH_MAX 20
 /* The ABI fields are char[256]; matching that width stops a legal long path from being truncated into a rule for a
- * different path. */
+ * different path.
+ */
 #define OR_PATH_MAX 256
 
 /* UID_SCHEME lives in susfs_abi.h, mirroring upstream susfs.h, where the enum sits next to the ABI structs. */
 
 /* FUSE is the one filesystem upstream refuses outright (susfs.c:824-829): the daemon resolves the name itself, so a
  * kernel-side swap does nothing or makes the request happen twice.  susfs_def.h:49-51 carries the constant for the same
- * reason: neither <linux/magic.h> (absent from this tree) nor <uapi/linux/magic.h> defines it; fs/fuse/fuse_i.h does. */
-#ifndef FUSE_SUPER_MAGIC
-#define FUSE_SUPER_MAGIC 0x65735546
-#endif
+ * reason.  The constant itself lives in susfs.h.
+ */
 
 /* Upstream's app threshold (susfs_def.h:122-125: TIF_PROC_UMOUNTED && current_uid().val >= 10000) is not a macro any
  * more: both gates that used it now go through susfs_is_current_proc_umounted_app(), whose uid half is that same literal
- * 10000 (ksu_umount_gate.h) and whose other half is KernelSU's answer. */
+ * 10000 (ksu_umount_gate.h) and whose other half is KernelSU's answer.
+ */
 
 /* SELinux context of the su/ksu domain, resolved to a sid at init.  Upstream gets the sid from KernelSU itself
  * (susfs_set_sid(KERNEL_SU_CONTEXT, &susfs_ksu_sid), 10_enable_susfs_for_ksu.patch:2496); an LKM has to resolve the
  * string.  "u:r:ksu:s0" is the SukiSU variant this device runs (KERNEL_SU_DOMAIN "ksu"), stock KernelSU uses
  * "u:r:su:s0" - override with susfs_samsung_lkm.or_su_ctx.  Kept separate from sus_mount's su_ctx and avc_spoof's
- * avc_su_ctx: parameters are per name, and defaulting to the wrong domain must not change other features' gating. */
+ * avc_su_ctx: parameters are per name, and defaulting to the wrong domain must not change other features' gating.
+ */
 static char or_su_ctx[128] = "u:r:ksu:s0";
 module_param_string(or_su_ctx, or_su_ctx, sizeof(or_su_ctx), 0644);
 
@@ -101,16 +84,19 @@ static u32 or_su_sid;
 
 /* security_cred_getsecid() is an EXPORT_SYMBOL, but GKI's module symbol list is not guaranteed to
  * carry it, so it is resolved in kallsyms like sus_mount.c does.  The wrapper needs __nocfi: kCFI
- * validates the type hash at a call through a function pointer. */
+ * validates the type hash at a call through a function pointer.
+ */
 static void (*or_cred_getsecid)(const struct cred *cred, u32 *secid);
 
 /* vfs_statfs, resolved by name: add time takes the target's statfs snapshot with it, and once the
- * entry holds no path that snapshot is the reverse statfs face's only source for those numbers. */
+ * entry holds no path that snapshot is the reverse statfs face's only source for those numbers.
+ */
 static int (*or_vfs_statfs_fn)(const struct path *path, struct kstatfs *buf);
 
 /* The one indirect call into the kernel this file still makes, in its own __nocfi noinline function: a checked indirect
  * call to a kernel symbol is a CFI panic rather than an error return, and or_add() must stay checkable -
- * including a helper that LTO inlined back into a caller without __nocfi. */
+ * including a helper that LTO inlined back into a caller without __nocfi.
+ */
 static __nocfi noinline int or_statfs_snapshot(const struct path *path, struct kstatfs *out)
 {
 	if (!or_vfs_statfs_fn)
@@ -131,20 +117,28 @@ struct sus_or_entry {
 	 * file can land on the old inode number, at which point the rule would hijack an unrelated file.
 	 * i_generation is what tells a reused number apart from the object the rule was registered for
 	 * (the same field NFS export handles use).  Filesystems that do not maintain it report 0, which
-	 * compares equal to itself - i.e. on those this is no worse than matching the number alone. */
+	 * compares equal to itself - i.e. on those this is no worse than matching the number alone.
+	 */
 	unsigned int target_igen;
 	unsigned int redirected_igen;
 	/* Reverse direction, second number: fdinfo also prints mnt_id, and for the redirected file that is the mount the
 	 * redirection really opened - which can differ from the target's (e.g. /system/etc/hosts vs
-	 * /data/local/tmp/hosts).  Cached at add time: the reporter has only numbers to work with. */
+	 * /data/local/tmp/hosts).  Cached at add time: the reporter has only numbers to work with.
+	 */
 	unsigned long target_mnt_id;
 	/* Snapshot taken at add time with vfs_statfs(), which the reverse statfs face answers from.
 	 * Nothing in this entry holds a reference of any kind - no dentry, no mount, no inode - and
-	 * that is what keeps a rule from pinning a filesystem in place. */
+	 * that is what keeps a rule from pinning a filesystem in place.
+	 */
 	struct kstatfs spoofed_kstatfs;
 	int uid_scheme;
+	/* Insertion order.  Slots are recycled from a free list, so the slot index is not age;
+	 * two rules for one inode resolve to the one added first, deterministically.
+	 */
+	u32 seq;
 	/* Set while the slot is being rewritten or has been deleted.  The reader checks this with
-	 * READ_ONCE and the writer clears it LAST, so false means the rest of the entry is complete. */
+	 * READ_ONCE and the writer clears it LAST, so false means the rest of the entry is complete.
+	 */
 	bool dead;
 };
 
@@ -163,25 +157,30 @@ static unsigned int or_rehash_count;
 static int nor;		/* highest index ever handed out, plus one: the allocation bound */
 /* Slots that were handed out and have been taken back (or_reclaim_slot()).  A slot returns here once
  * a grace period has passed, which is what turns the UPPER BOUND into "how many rules exist at the
- * same time" instead of "how many times a rule was ever added". */
+ * same time" instead of "how many times a rule was ever added".
+ */
 static unsigned int or_free[SUS_OR_MAX];
 static unsigned int or_free_n;
+static u32 or_next_seq;		/* guarded by or_lock */
 /* How many rules are live right now, which is what the name-layer hook reads before it resolves anything: the hook runs
  * for every open() on the system, so a table that once had a rule must not keep costing a path lookup after that rule
- * was deleted.  Written under or_lock, read locklessly (susfs.h states the contract). */
+ * was deleted.  Written under or_lock, read locklessly (susfs.h states the contract).
+ */
 unsigned int susfs_open_redirect_rules;
 static DEFINE_MUTEX(or_lock);
 
 /* Reverse-disguise bookkeeping.  The counters are the only way to tell a hook that never fires from one that fires and
  * matches nothing: a kprobe registers against a symbol's out-of-line copy, which GKI's full LTO may leave with no live
- * call sites (measured: five probes registered, zero hits). */
+ * call sites (measured: five probes registered, zero hits).
+ */
 static atomic_t or_rev_dpath_hits = ATOMIC_INIT(0);
 static atomic_t or_rev_statfs_hits = ATOMIC_INIT(0);
 
 /* No release path for a rule's FILES, because an entry holds no reference to them: no dentry, no mount, no inode, only
  * numbers, strings and the statfs snapshot (file-level note).  The SLOT a rule occupies does come back, though - see
  * or_reclaim_slot(): a deleted rule's slot is handed out again after a grace period, which is what keeps the table from
- * being a budget of "how many rules were ever added". */
+ * being a budget of "how many rules were ever added".
+ */
 static void or_resolve_su_sid(void)
 {
 	int err;
@@ -202,13 +201,15 @@ static void or_resolve_su_sid(void)
 }
 
 /* Upstream susfs_is_current_ksu_domain() = (current_sid() == susfs_ksu_sid) (10_enable_susfs_for_ksu.patch:2484-2486);
- * current_sid() lives in SELinux's private objsec.h, so the LSM-agnostic security_cred_getsecid() is used instead. */
+ * current_sid() lives in SELinux's private objsec.h, so the LSM-agnostic security_cred_getsecid() is used instead.
+ */
 static __nocfi bool or_in_su_domain(void)
 {
 	u32 sid = 0;
 
 	/* Unresolved symbol or unresolvable context: "not su" would be a guess, and for schemes 1/2 that guess redirects
-	 * the very process the rule exists to spare.  or_add() refuses those schemes instead. */
+	 * the very process the rule exists to spare.  or_add() refuses those schemes instead.
+	 */
 	if (!or_cred_getsecid || !or_su_sid)
 		return false;
 	/* interrupt context: reading current->cred and walking the (static) LSM hook list never sleeps. */
@@ -219,7 +220,8 @@ static __nocfi bool or_in_su_domain(void)
 /* Upstream's reverse-disguise gate, verbatim in shape: SUSFS_IS_INODE_OPEN_REDIRECT (susfs_def.h:148-151) = flag bit AND
  * susfs_is_current_proc_umounted_app().  TIF_PROC_UMOUNTED is set by the SUSFS-patched KernelSU, which this kernel does not
  * have, so the app half is KernelSU's own ksu_uid_should_umount() answer (ksu_umount_gate.h, issue #34) rather than the
- * `uid >= 10000` proxy that also covered the manager and su-granted apps. */
+ * `uid >= 10000` proxy that also covered the manager and su-granted apps.
+ */
 static bool or_reverse_visible(void)
 {
 	return susfs_is_current_proc_umounted_app();
@@ -260,7 +262,8 @@ static void or_index_reset(struct or_index *idx, u32 seed)
 }
 
 /* Rebuild the inactive index from the live slots, then publish it and wait for the readers that
- * were still using the old one.  Entries are unchanged, so the two indexes can coexist. */
+ * were still using the old one.  Entries are unchanged, so the two indexes can coexist.
+ */
 static void or_rehash_locked(void)
 {
 	struct or_index *old = or_active_index;
@@ -356,8 +359,9 @@ static void or_unlink(struct sus_or_entry *e)
 	}
 }
 
-/* Append, never prepend: the old linear scan returned the oldest matching slot for rules that
- * share one inode (hard links), and that order is observable through which rule wins. */
+/* Chain order is irrelevant now: the lookup compares entry->seq, so slot recycling cannot
+ * reorder which rule wins for two hard links to one inode.
+ */
 static void or_link(struct sus_or_entry *e)
 {
 	struct or_index *idx = or_active_index;
@@ -399,14 +403,15 @@ static struct sus_or_entry *or_find_by_inode(unsigned long ino, dev_t dev, unsig
 	for (i = smp_load_acquire(&idx->buckets[h]); i >= 0; i = smp_load_acquire(&idx->next[i])) {
 		e = &or_entries[i];
 		/* dead is cleared LAST by the writer, so skipping dead entries also skips any entry whose
-		 * fields are still being written. */
+		 * fields are still being written.
+		 */
 		if (READ_ONCE(e->dead))
 			continue;
 		smp_rmb();
 		if (e->target_ino == ino &&
 		    e->target_dev == dev &&
 		    e->target_igen == gen &&
-		    (best < 0 || i < best))
+		    (best < 0 || e->seq < READ_ONCE(or_entries[best].seq)))
 			best = i;
 	}
 	return best < 0 ? NULL : &or_entries[best];
@@ -420,7 +425,8 @@ static struct sus_or_entry *or_find_by_inode(unsigned long ino, dev_t dev, unsig
  * entry may not be used after the lookup returns.  A name that does not fit leaves buf alone and
  * counts as "no rule" - the caller then runs the original syscall, which is always correct.
  * The table read is lockless for the same reason the probes' is: `dead` is cleared LAST by the
- * writer, so a non-dead entry has complete fields. */
+ * writer, so a non-dead entry has complete fields.
+ */
 bool susfs_open_redirect_in_su_domain(void)
 {
 	return or_in_su_domain();
@@ -478,7 +484,7 @@ static struct sus_or_entry *or_find_by_redirected_inode(unsigned long ino, dev_t
 		if (e->redirected_ino == ino &&
 		    e->redirected_dev == dev &&
 		    e->redirected_igen == gen &&
-		    (best < 0 || i < best))
+		    (best < 0 || e->seq < READ_ONCE(or_entries[best].seq)))
 			best = i;
 	}
 	return best < 0 ? NULL : &or_entries[best];
@@ -488,7 +494,8 @@ static struct sus_or_entry *or_find_by_redirected_inode(unsigned long ino, dev_t
  * for the file an fd points at and no device, so this lookup is by ino alone; two rules sharing that ino refuses to
  * answer (a missed disguise beats disguising an unrelated file).  On success: the target's ino and mount id (0 unknown).
  * Only the inode number is available here, so unlike the other lookups this one cannot also compare i_generation - a
- * number that a filesystem reused stays indistinguishable from this caller's point of view. */
+ * number that a filesystem reused stays indistinguishable from this caller's point of view.
+ */
 bool susfs_open_redirect_spoof_ids(unsigned long ino, unsigned long *out_ino,
 				   unsigned long *out_mnt_id)
 {
@@ -499,7 +506,8 @@ bool susfs_open_redirect_spoof_ids(unsigned long ino, unsigned long *out_ino,
 	if (!ino || !out_ino || !or_reverse_visible())
 		return false;
 	/* The numbers are copied out inside the rcu section: rule slots are recycled after a grace
-	 * period (or_reclaim_slot()), so an entry may not be read after this function returns. */
+	 * period (or_reclaim_slot()), so an entry may not be read after this function returns.
+	 */
 	rcu_read_lock();
 	for (i = 0; i < READ_ONCE(nor); i++) {
 		if (READ_ONCE(or_entries[i].dead))
@@ -525,7 +533,8 @@ bool susfs_open_redirect_spoof_ids(unsigned long ino, unsigned long *out_ino,
 }
 
 /* Is `target` another rule's redirected path?  Upstream refuses to touch such a name (susfs.c:867-881): that name
- * belongs to the reverse entry of an existing rule, and replacing it would silently break that rule's disguise. */
+ * belongs to the reverse entry of an existing rule, and replacing it would silently break that rule's disguise.
+ */
 static bool or_is_redirected_path(const char *target)
 {
 	int i;
@@ -550,7 +559,8 @@ static bool or_is_redirected_path(const char *target)
  * does not (goto out_srcu_read_unlock, susfs.c:945/949/953/957/961), so there a non-matching entry also suppresses the
  * remaining same-inode entries; here the first live (ino, dev) match is the only candidate - the same outcome for
  * distinct inodes, while rules sharing one inode (hard links) differ only in which entry wins (upstream: newest
- * hash_add_rcu first, here: slot order). */
+ * hash_add_rcu first, here: slot order).
+ */
 
 /* ---- reverse: d_path(path, buf, buflen) ----
  * Covers readlink("/proc/<pid>/fd/N"): proc_pid_readlink() -> do_proc_readlink() -> d_path(&path, tmp, PAGE_SIZE)
@@ -560,13 +570,15 @@ static bool or_is_redirected_path(const char *target)
  * The /proc/<pid>/maps NAME column is NOT here: show_map_vma() prints it with seq_file_path() -> seq_path(), which calls
  * __d_path() directly, never d_path() (fs/seq_file.c); a probe on __d_path registers cleanly and never fires here (full
  * LTO inlines the primitive; measured dpath_seq=0 while the maps line still named the redirected file), so the name is
- * rewritten out of the already-printed line - see or_maps_ret(). */
+ * rewritten out of the already-printed line - see or_maps_ret().
+ */
 struct or_dpath_args {
 	char *buf;
 	int buflen;
 	/* The name is COPIED here in the entry handler, not pointed at: rule slots are recycled after a
 	 * grace period (or_reclaim_slot()), and the return handler runs long after the entry handler
-	 * returned - with no rcu_read_lock in between to cover a slot being handed out again. */
+	 * returned - with no rcu_read_lock in between to cover a slot being handed out again.
+	 */
 	char target[OR_PATH_MAX];
 };
 
@@ -588,7 +600,8 @@ static int or_dpath_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 		return 0;
 
 	/* The lookup and the copy are one rcu section: that is what makes it safe for or_del() to
-	 * recycle the slot afterwards (see or_reclaim_slot()). */
+	 * recycle the slot afterwards (see or_reclaim_slot()).
+	 */
 	rcu_read_lock();
 	e = or_find_by_redirected_inode(inode->i_ino, inode->i_sb->s_dev, inode->i_generation);
 	if (e && e->target_pathname[0] &&
@@ -616,12 +629,14 @@ static int or_dpath_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		return 0;		/* d_path failed: keep the error the caller expects */
 	/* Checked before writing: strscpy() truncates by filling the whole buffer and NUL-terminating
 	 * its last byte, so "it did not fit" would still have destroyed the name the kernel produced.
-	 * A target name that long leaves that name alone instead. */
+	 * A target name that long leaves that name alone instead.
+	 */
 	if (strnlen(a->target, (size_t)a->buflen) >= (size_t)a->buflen)
 		return 0;
 	strscpy(a->buf, a->target, (size_t)a->buflen);
 	/* d_path() may return a pointer into the middle of the buffer (it trims a leading " (deleted)"); the rewritten name
-	 * starts at buf, so the return value has to move with it or the caller reads from the wrong offset. */
+	 * starts at buf, so the return value has to move with it or the caller reads from the wrong offset.
+	 */
 	regs->regs[0] = (unsigned long)a->buf;
 	return 0;
 }
@@ -630,7 +645,8 @@ static int or_dpath_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
  * Upstream answers statfs()/fstatfs() of the redirected file with the target's kstatfs snapshot, taken with vfs_statfs()
  * at add time (susfs.c:1029-1046, susfs.c:851).  This does the same instead of swapping in a cached target path: the
  * snapshot is copied into the return-probe data and written over the caller's buffer, so there is no target path to
- * hold - which is what used to keep a filesystem busy while a rule pointed into it. */
+ * hold - which is what used to keep a filesystem busy while a rule pointed into it.
+ */
 struct or_statfs_args {
 	struct kstatfs *buf;	/* the caller's buffer, taken in the ENTRY probe - see or_statfs_entry() */
 	struct kstatfs kstatfs;
@@ -655,7 +671,8 @@ static int or_statfs_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 		return 0;
 
 	/* One rcu section for the lookup and the snapshot copy: rule slots are recycled after a grace
-	 * period (or_reclaim_slot()), so nothing inside an entry may be read outside it. */
+	 * period (or_reclaim_slot()), so nothing inside an entry may be read outside it.
+	 */
 	rcu_read_lock();
 	e = or_find_by_redirected_inode(inode->i_ino, inode->i_sb->s_dev, inode->i_generation);
 	if (!e) {
@@ -665,7 +682,8 @@ static int or_statfs_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 	/* Second argument of vfs_statfs().  Read HERE, not in the return probe: a return probe only has the return value,
 	 * the argument registers belong to whatever the callee last did with them (measured on 5.15 - the rewrite went to
-	 * a stale x1 and userspace kept seeing the redirected file's own numbers). */
+	 * a stale x1 and userspace kept seeing the redirected file's own numbers).
+	 */
 	a->buf = (struct kstatfs *)regs->regs[1];
 	if (!susfs_ptr_plausible(a->buf)) {
 		rcu_read_unlock();
@@ -673,7 +691,8 @@ static int or_statfs_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	}
 
 	/* The snapshot is copied here as well, not in the return probe: the entry could be rewritten in between, and the
-	 * copy is what the caller's buffer will be filled from, so it has to be one consistent moment. */
+	 * copy is what the caller's buffer will be filled from, so it has to be one consistent moment.
+	 */
 	a->kstatfs = e->spoofed_kstatfs;
 	rcu_read_unlock();
 	a->hit = true;
@@ -716,7 +735,8 @@ static struct kretprobe kr_or_vfs_statfs = {
  * the name face 1 (d_path) already disguises - without it a detector reads the target's name next to the redirected
  * file's device, which no file on this system can produce.  The run is rendered as fs/proc/task_mmu.c does it
  * (seq_put_hex_ll for major/minor: lowercase, min width 2; seq_put_decimal_ull for the ino), both surrounding spaces
- * included, so pgoff and name stay safe. */
+ * included, so pgoff and name stay safe.
+ */
 static atomic_t or_rev_maps_hits = ATOMIC_INIT(0);
 static atomic_t or_rev_maps_rewrites = ATOMIC_INIT(0);	/* the maj:min ino run */
 static atomic_t or_rev_maps_names = ATOMIC_INIT(0);	/* the name column */
@@ -736,7 +756,8 @@ static int or_maps_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 }
 
 /* Replace the first occurrence of old[0..old_len) in the seq_file buffer with new[0..new_len); growing is allowed as
- * long as the buffer has room, and without room the line is left alone rather than truncated. */
+ * long as the buffer has room, and without room the line is left alone rather than truncated.
+ */
 static bool or_buf_replace(struct seq_file *m, const char *old, size_t old_len,
 			   const char *new, size_t new_len)
 {
@@ -783,7 +804,8 @@ static int or_maps_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 	/* One rcu section around the lookup and everything read from the entry: rule slots are recycled
 	 * after a grace period (or_reclaim_slot()), so nothing inside an entry may be touched outside
-	 * this section.  Nothing here sleeps - the two buffer rewrites below are memmove/memcpy. */
+	 * this section.  Nothing here sleeps - the two buffer rewrites below are memmove/memcpy.
+	 */
 	rcu_read_lock();
 	e = or_find_by_redirected_inode(inode->i_ino, inode->i_sb->s_dev, inode->i_generation);
 	if (!e) {
@@ -802,7 +824,8 @@ static int or_maps_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 			    (unsigned int)MINOR(e->target_dev),
 			    (unsigned long)e->target_ino);
 	/* Keep the column width: the kernel padded the name out to a fixed column, so a shorter run would pull the name
-	 * left - a line that does not line up with its neighbours is visible on its own. */
+	 * left - a line that does not line up with its neighbours is visible on its own.
+	 */
 	while (new_len < old_len && new_len < (int)sizeof(new) - 1)
 		new[new_len++] = ' ';
 	if (old_len > 0 && new_len > 0 &&
@@ -811,7 +834,8 @@ static int or_maps_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 	/* The name column as well: show_map_vma() prints it via seq_file_path()/seq_path()/__d_path(), and (see the d_path
 	 * block above) a probe on that primitive never fires here - so the rendered name is matched as the REGISTERED
-	 * redirected path, and a rule through a symlink or another mount namespace misses instead of mislabelling a file. */
+	 * redirected path, and a rule through a symlink or another mount namespace misses instead of mislabelling a file.
+	 */
 	if (e->redirected_pathname[0] && e->target_pathname[0]) {
 		size_t rlen = strlen(e->redirected_pathname);
 		size_t tlen = strlen(e->target_pathname);
@@ -840,7 +864,8 @@ static bool or_maps_registered;
  * mount-hiding switch is on.  Measured with the first version (a sus_mount seq_show kretprobe, registered only when that
  * feature is enabled): with a rule present and hide off, fdinfo kept naming the redirected inode and the probe had
  * entry=0.  fdinfo has no device column, so the lookup is by ino alone and refuses when two rules share a redirected ino;
- * state is per-instance (ri->data) because seq_show() may sleep in seq_printf() and the task can migrate CPUs. */
+ * state is per-instance (ri->data) because seq_show() may sleep in seq_printf() and the task can migrate CPUs.
+ */
 static atomic_t or_rev_fdinfo_hits = ATOMIC_INIT(0);
 static atomic_t or_rev_fdinfo_rewrites = ATOMIC_INIT(0);
 
@@ -851,13 +876,15 @@ typedef int (*or_seqshow_fn)(struct seq_file *m, void *v);
 static or_seqshow_fn or_fdinfo_call[OR_FDINFO_MAX];
 static struct hk_inline or_fdinfo_site[OR_FDINFO_MAX];
 /* the address each site was installed on, as kallsyms gave it: m->op->show
- * holds that same pointer, not the body the branch chain walk lands on */
+ * holds that same pointer, not the body the branch chain walk lands on
+ */
 static unsigned long or_fdinfo_addr[OR_FDINFO_MAX];
 static int n_or_fdinfo_probes;
 
 /* The wrapper is shared by every seq_show the enumeration armed, so it has to know which
  * original to run.  seq_read() never calls ->show without an op and single_open() stores the
- * callback verbatim, so m->op->show is exactly the address the branch replaced. */
+ * callback verbatim, so m->op->show is exactly the address the branch replaced.
+ */
 static or_seqshow_fn or_fdinfo_original(struct seq_file *m)
 {
 	int i;
@@ -873,7 +900,8 @@ static or_seqshow_fn or_fdinfo_original(struct seq_file *m)
 /* Find `label` in the already formatted buffer and parse the decimal that follows it; false when
  * the label is absent or has no digits.  procfs prints inode and mount ids as unsigned long, so
  * keep the full native width here instead of the 32-bit limit that hid large inode numbers from
- * the rewrite. */
+ * the rewrite.
+ */
 static bool or_fdinfo_find_dec(struct seq_file *m, const char *label, size_t label_len,
 			       size_t *out_pos, size_t *out_len, unsigned long *out_val)
 {
@@ -904,7 +932,8 @@ static bool or_fdinfo_find_dec(struct seq_file *m, const char *label, size_t lab
 
 /* Write new_val over the len digits at pos, growing or shrinking as needed.  The replacement can be LONGER (measured:
  * 926498 -> 10166500 was refused by an earlier shrink-only version, so the hook reported hits with zero rewrites);
- * growing needs room in the seq_file buffer, and without room the line is left alone rather than truncated. */
+ * growing needs room in the seq_file buffer, and without room the line is left alone rather than truncated.
+ */
 static bool or_fdinfo_write_dec(struct seq_file *m, size_t pos, size_t len,
 				unsigned long new_val)
 {
@@ -953,7 +982,8 @@ int __nocfi or_fdinfo_wrap(struct seq_file *m, void *v)
 	 * named seq_show (see the site table): the file being read is m->file, and
 	 * /proc/<pid>/fdinfo/<fd> (and .../task/<tid>/fdinfo/<fd>) has a dentry whose parent is named
 	 * "fdinfo".  The "ino:\t" / "mnt_id:\t" label tests below already make the scan a no-op for
-	 * another file; this keeps it off other files' buffers in the first place. */
+	 * another file; this keeps it off other files' buffers in the first place.
+	 */
 	if (!m->file || !m->file->f_path.dentry || !m->file->f_path.dentry->d_parent ||
 	    strcmp(m->file->f_path.dentry->d_parent->d_name.name, "fdinfo") != 0)
 		return ret;
@@ -963,7 +993,8 @@ int __nocfi or_fdinfo_wrap(struct seq_file *m, void *v)
 	atomic_inc(&or_rev_fdinfo_hits);
 
 	/* The ino is the rule's key and the same rule knows the target's mount id, so one lookup answers both lines.  ino
-	 * first: it sits after mnt_id in the line, so shrinking or growing it cannot move that one. */
+	 * first: it sits after mnt_id in the line, so shrinking or growing it cannot move that one.
+	 */
 	if (or_fdinfo_find_dec(m, "ino:\t", 5, &pos, &len, &old) &&
 	    old && susfs_open_redirect_spoof_ids(old, &new_ino, &new_mnt) &&
 	    new_ino != old && or_fdinfo_write_dec(m, pos, len, new_ino))
@@ -971,7 +1002,8 @@ int __nocfi or_fdinfo_wrap(struct seq_file *m, void *v)
 
 	/* mnt_id, when a rule matched.  sus_mount rewrites this same label from ITS table and both probes are on the same
 	 * function, so for an fd that is both "inside a hidden mount" and "the redirected file" the two return handlers race
-	 * for which id wins - cosmetic (both are ids the caller could have been shown), and invisible in either module alone. */
+	 * for which id wins - cosmetic (both are ids the caller could have been shown), and invisible in either module alone.
+	 */
 	if (new_mnt && or_fdinfo_find_dec(m, "mnt_id:\t", 8, &pos, &len, &old) &&
 	    old != new_mnt && or_fdinfo_write_dec(m, pos, len, new_mnt))
 		rewrites++;
@@ -989,7 +1021,8 @@ int __nocfi or_fdinfo_wrap(struct seq_file *m, void *v)
  * sus_mount on those kernels (mountinfo showed the disguised id while /proc/<pid>/fdinfo/N printed
  * the real one - a one-file oracle), and the registration here was the same shape.  So enumerate
  * every match and hook all of them; the return handler decides by the file it sees, which makes an
- * unrelated seq_show cost one comparison and change nothing. */
+ * unrelated seq_show cost one comparison and change nothing.
+ */
 static bool or_registered;
 static bool or_dpath_registered;
 static bool or_statfs_registered;
@@ -998,12 +1031,14 @@ static bool or_statfs_registered;
  * The /proc node does NOT hold a module reference (proc_create(..., NULL, ...) takes no owner),
  * so a write that is already inside or_proc_write() can reach or_register() while the module is
  * being torn down: without this flag the forward probe would be registered again after
- * or_unregister() cleared or_registered, and its handler would outlive the module. */
+ * or_unregister() cleared or_registered, and its handler would outlive the module.
+ */
 static bool or_exiting;
 
 /* The forward direction is the feature, but it is no longer a probe in this file: it lives at the name layer
  * (kernel/susfs_or_entry.c, installed on the syscall entries).  A rule is useless if that layer is not armed - a rule that
- * cannot fire is worse than no rule - so "arming" here means checking it, and the failure is reported to the caller. */
+ * cannot fire is worse than no rule - so "arming" here means checking it, and the failure is reported to the caller.
+ */
 static int or_register(void)
 {
 	if (or_exiting)
@@ -1020,7 +1055,8 @@ static int or_register(void)
 /* Reverse-disguise hooks: best effort.  The forward redirect is already live and each of these only closes one report
  * path, so a failure must not reject the rule - but never silent either: registering proves the symbol exists, not that
  * the kernel's call sites reach it (GKI's full LTO inlines across translation units), hence the hit counters read back
- * from /proc/susfs_open_redirect.  Called from the rule-management paths (process context, may sleep). */
+ * from /proc/susfs_open_redirect.  Called from the rule-management paths (process context, may sleep).
+ */
 static void or_register_reverse(void)
 {
 	int rc;
@@ -1120,7 +1156,8 @@ static void or_register_reverse(void)
 /* Caller MUST hold or_lock: disarming outside it is what let a concurrent or_register() put the
  * probes back after they were removed - and those probes would then point into a module that is
  * about to be freed.  susfs_open_redirect_exit() takes the lock and sets or_exiting before it
- * calls this, so no registration can slip in between. */
+ * calls this, so no registration can slip in between.
+ */
 static void or_unregister(void)
 {
 	{
@@ -1150,7 +1187,8 @@ static void or_unregister(void)
 	}
 
 	/* Nothing of the forward direction to take down: it is the name layer's hook pointer, cleared by
-	 * susfs_or_entry_exit() from this layer's exit before the reverse probes come down. */
+	 * susfs_or_entry_exit() from this layer's exit before the reverse probes come down.
+	 */
 	or_registered = false;
 	SUSFS_LOGI("susfs_open_redirect: hooks removed\n");
 }
@@ -1180,7 +1218,8 @@ int susfs_open_redirect_init(void)
 	 * grows before its slot is filled.  With the flag raised here, "never used" and "reclaimed" are
 	 * the same state, or_add() can publish a slot by simply growing the bound, and no reader has to
 	 * order its load of `nor` against its load of `dead` (arm64 may reorder those two loads, so a
-	 * barrier in the writer would not have been enough - see the note in or_add()). */
+	 * barrier in the writer would not have been enough - see the note in or_add()).
+	 */
 	or_index_reset(&or_indexes[0], (u32)(unsigned long)&or_entries);
 	or_index_reset(&or_indexes[1], (u32)(unsigned long)&or_entries + 1);
 	or_active_index = &or_indexes[0];
@@ -1196,7 +1235,8 @@ int susfs_open_redirect_init(void)
 
 	/* Only the /proc node is optional.  This gate must never return early and skip other work: use_proc is a policy
 	 * switch, not a feature switch.  0777 so DAC passes and sus_path's LSM layer answers ENOENT;
-	 * without that layer the node would be world-writable, so it is not created at all (see susfs_kstat_init()). */
+	 * without that layer the node would be world-writable, so it is not created at all (see susfs_kstat_init()).
+	 */
 	if (susfs_control_node_allowed()) {
 		or_proc_entry = proc_create("susfs_open_redirect", 0777, NULL,
 					    &or_proc_ops);
@@ -1210,7 +1250,8 @@ int susfs_open_redirect_init(void)
 	/* The name layer is the forward direction now, so resolve what it needs and take the target's
 	 * statfs snapshot with it.  or_register() refuses a rule while it is not armed: a rule that
 	 * cannot fire is worse than no rule.  (The boolean is the layer's state, not or_registered:
-	 * that one only flips when the first rule is added, so it reads "lazy" before then.) */
+	 * that one only flips when the first rule is added, so it reads "lazy" before then.)
+	 */
 	or_vfs_statfs_fn = (void *)find_kernel_symbol_exact("vfs_statfs");
 	if (!or_vfs_statfs_fn)
 		pr_warn("open_redirect: vfs_statfs not found - the reverse statfs face will report a zeroed snapshot\n");
@@ -1226,13 +1267,15 @@ void susfs_open_redirect_exit(void)
 	int i;
 
 	/* Stop being reachable from the syscall table first: the hook pointer is cleared before the
-	 * probes come down, so no entry that is still installed can call into this layer's exit. */
+	 * probes come down, so no entry that is still installed can call into this layer's exit.
+	 */
 	susfs_or_entry_exit();
 
 	/* "Stop accepting registrations" and "drop the probes" are one critical section: a /proc
 	 * write holds no module reference, so it can be sitting inside or_proc_write() right now,
 	 * and it would otherwise walk into or_register() after or_unregister() had cleared
-	 * or_registered - re-registering probes with handlers that outlive the module. */
+	 * or_registered - re-registering probes with handlers that outlive the module.
+	 */
 	mutex_lock(&or_lock);
 	or_exiting = true;
 	or_unregister();
@@ -1246,7 +1289,8 @@ void susfs_open_redirect_exit(void)
 	/* Nothing can reach these any more: the probes are already gone.  There is nothing to release
 	 * either - an entry holds numbers, a kstatfs snapshot and two strings, and the paths it parsed
 	 * when it was added were dropped right there.  This used to walk the table path_put()ing each
-	 * entry's cached struct path. */
+	 * entry's cached struct path.
+	 */
 	for (i = 0; i < READ_ONCE(nor); i++)
 		or_entries[i].dead = true;
 	for (i = 0; i < OR_HASH_BUCKETS; i++) {
@@ -1282,7 +1326,8 @@ static int or_proc_show(struct seq_file *m, void *v)
 	}
 	/* "registered" is not "reached": a hook whose counter stays 0 across a real read means GKI inlined its call sites
 	 * and that surface is NOT disguised - hence the counters below (fdinfo's surface and provenance are in the face-4
-	 * block above).  mnt_id is NOT rewritten here: that id belongs to sus_mount's table. */
+	 * block above).  mnt_id is NOT rewritten here: that id belongs to sus_mount's table.
+	 */
 	seq_printf(m, "hooks: forward=%d dpath=%d statfs=%d maps=%d fdinfo=%d | rev hits: dpath=%d statfs=%d maps=%d/%d/%d fdinfo=%d/%d | su_sid=%u\n",
 		   susfs_or_entry_armed(), or_dpath_registered, or_statfs_registered,
 		   or_maps_registered, n_or_fdinfo_probes > 0,
@@ -1298,33 +1343,10 @@ static int or_proc_show(struct seq_file *m, void *v)
 	return 0;
 }
 
-static int or_proc_open(struct inode *inode, struct file *file)
-{
 	/* 0777 is deliberate (the ENOENT contract comes from sus_path's hidden set, not from the mode), so refuse non-root
-	 * callers here too - see the note in susfs_enable_log.c's log_proc_open(). */
-	if (!susfs_control_visible())
-		return -ENOENT;
-	return single_open(file, or_proc_show, NULL);
-}
-
-static int split_ws(char *buf, char **argv, int max)
-{
-	int argc = 0;
-	char *p = buf;
-
-	while (argc < max) {
-		while (*p == ' ' || *p == '\t' || *p == '\n')
-			p++;
-		if (*p == '\0')
-			break;
-		argv[argc++] = p;
-		while (*p && *p != ' ' && *p != '\t' && *p != '\n')
-			p++;
-		if (*p)
-			*p++ = '\0';
-	}
-	return argc;
-}
+	 * callers here too - see the note in susfs_enable_log.c's log_proc_open().
+	 */
+	SUSFS_PROC_ONE_OPEN(or_proc, or_proc_show)
 
 static void or_reclaim_slot(struct sus_or_entry *e);
 
@@ -1341,7 +1363,8 @@ static int or_add(const char *target, const char *redirected, int scheme)
 		return -EINVAL;
 
 	/* Both come from char[256] ABI fields (supercall) or a NUL-terminated command buffer (proc write); reject the
-	 * unterminated case instead of letting strcmp()/kern_path() read past the struct or truncate a path into a rule. */
+	 * unterminated case instead of letting strcmp()/kern_path() read past the struct or truncate a path into a rule.
+	 */
 	if (!susfs_abi_path_ok(target, OR_PATH_MAX) ||
 	    !susfs_abi_path_ok(redirected, OR_PATH_MAX))
 		return -ENAMETOOLONG;
@@ -1350,7 +1373,8 @@ static int or_add(const char *target, const char *redirected, int scheme)
 	if (rc)
 		return rc;
 	/* The statfs snapshot the reverse face answers from, taken here while the target's path is in
-	 * hand.  The path itself is dropped before this function returns; only the snapshot stays. */
+	 * hand.  The path itself is dropped before this function returns; only the snapshot stays.
+	 */
 	memset(&spoofed_kstatfs, 0, sizeof(spoofed_kstatfs));
 	(void)or_statfs_snapshot(&tp, &spoofed_kstatfs);
 	ti = d_backing_inode(tp.dentry);
@@ -1373,7 +1397,8 @@ static int or_add(const char *target, const char *redirected, int scheme)
 	}
 
 	/* upstream susfs.c:824-829 - FUSE is refused outright, on either side, and rejecting is the whole handling: no
-	 * silent rewrite, no partial rule.  (d_sb is the dentry's superblock: what upstream reads through inode->i_sb.) */
+	 * silent rewrite, no partial rule.  (d_sb is the dentry's superblock: what upstream reads through inode->i_sb.)
+	 */
 	if (tp.dentry->d_sb->s_magic == FUSE_SUPER_MAGIC ||
 	    rp.dentry->d_sb->s_magic == FUSE_SUPER_MAGIC) {
 		pr_warn("open_redirect: FUSE fs is not supported for open_redirect feature\n");
@@ -1384,7 +1409,8 @@ static int or_add(const char *target, const char *redirected, int scheme)
 
 	/* Schemes 1 and 2 are decisions about the KernelSU su domain.  Upstream always has that sid (KernelSU hands it
 	 * over at setuid-hook setup), an LKM resolves the context itself - and if it does not resolve, "not in su domain"
-	 * is true for the su process too, i.e. the one process the rule exists to spare would be redirected.  Refuse. */
+	 * is true for the su process too, i.e. the one process the rule exists to spare would be redirected.  Refuse.
+	 */
 	if (scheme == UID_ROOT_PROC_EXCEPT_SU_PROC ||
 	    scheme == UID_NON_SU_PROC) {
 		or_resolve_su_sid();
@@ -1398,7 +1424,8 @@ static int or_add(const char *target, const char *redirected, int scheme)
 	}
 
 	/* Register the hooks BEFORE touching any entry: a rule that is listed but cannot fire (hook missing) silently does
-	 * nothing while looking configured - worse than no rule at all. */
+	 * nothing while looking configured - worse than no rule at all.
+	 */
 	rc = or_register();
 	if (rc) {
 		path_put(&rp);
@@ -1409,7 +1436,8 @@ static int or_add(const char *target, const char *redirected, int scheme)
 	or_register_reverse();
 
 	/* upstream susfs.c:867-881: a name that another rule already uses as its redirected path belongs to that rule's
-	 * reverse entry and must not be taken over. */
+	 * reverse entry and must not be taken over.
+	 */
 	e = or_find_by_path(target);
 	if (!e && or_is_redirected_path(target)) {
 		pr_warn("open_redirect: '%s' cannot be added because it is used for reversed lookup only\n",
@@ -1422,7 +1450,8 @@ static int or_add(const char *target, const char *redirected, int scheme)
 	/* Capacity is checked before anything is retired, so a full table cannot silently kill the rule
 	 * that was working: the only way to fail here is a NEW rule with no free slot and no unused slot
 	 * left.  Rewriting an existing rule takes the slot the rewrite releases, so it never fails on
-	 * capacity - see the reclaim below. */
+	 * capacity - see the reclaim below.
+	 */
 	if (!e && !or_free_n && nor >= SUS_OR_MAX) {
 		path_put(&rp);
 		path_put(&tp);
@@ -1432,12 +1461,14 @@ static int or_add(const char *target, const char *redirected, int scheme)
 	if (e) {
 		/* Rewriting a rule: take the old slot back (grace period included), which is also what makes
 		 * the new entry possible even with every slot in use.  The live count does not change (one
-		 * rule out, one in below), so it is only touched in the branch that adds a rule. */
+		 * rule out, one in below), so it is only touched in the branch that adds a rule.
+		 */
 		or_reclaim_slot(e);
 		e = NULL;
 	} else {
 		/* A new rule: make it visible to the name-layer hook before the slot itself is filled.  That is the safe
-		 * direction - the hook then resolves one name it would not have had to resolve, instead of missing a rule. */
+		 * direction - the hook then resolves one name it would not have had to resolve, instead of missing a rule.
+		 */
 		WRITE_ONCE(susfs_open_redirect_rules, READ_ONCE(susfs_open_redirect_rules) + 1);
 	}
 
@@ -1447,7 +1478,8 @@ static int or_add(const char *target, const char *redirected, int scheme)
 	 * sees the new `nor` finds dead == true and skips the slot.  Ordering the flag against the bound
 	 * was tried and is not enough on arm64, which may reorder the reader's load of `nor` against its
 	 * load of `dead` - raising the flag up front is what removes the window instead of narrowing
-	 * it. */
+	 * it.
+	 */
 	if (or_free_n) {
 		e = &or_entries[or_free[--or_free_n]];
 	} else {
@@ -1456,7 +1488,8 @@ static int or_add(const char *target, const char *redirected, int scheme)
 
 	/* Then fill it in, and publish by clearing the flag last.  Every field is written before that
 	 * store, the snapshot and both pathnames included - so a reader that passed its own `dead` check
-	 * sees a complete rule. */
+	 * sees a complete rule.
+	 */
 	strscpy(e->target_pathname, target, OR_PATH_MAX);
 	strscpy(e->redirected_pathname, redirected, OR_PATH_MAX);
 	e->target_ino = ti->i_ino;
@@ -1468,12 +1501,14 @@ static int or_add(const char *target, const char *redirected, int scheme)
 	e->redirected_igen = ri->i_generation;
 	e->spoofed_kstatfs = spoofed_kstatfs;
 	e->uid_scheme = scheme;
+	e->seq = ++or_next_seq;
 
 	WRITE_ONCE(e->dead, false);	/* fields are complete before the index publishes it */
 	or_link(e);
 
 	/* Both parsed paths are dropped right here: the entry keeps the numbers and the snapshot, and
-	 * the names as strings, so the rule holds nothing that a filesystem teardown would wait for. */
+	 * the names as strings, so the rule holds nothing that a filesystem teardown would wait for.
+	 */
 	path_put(&rp);
 	path_put(&tp);
 	return 0;
@@ -1487,7 +1522,8 @@ static int or_add(const char *target, const char *redirected, int scheme)
  * stops a NEW reader from matching the slot, and the wait is what covers the readers that got past it
  * (they copy what they need out of the entry while they hold rcu_read_lock).  The assertion below
  * states that requirement instead of raising the flag here, because raising it here would silently
- * accept a caller that skipped the wait. */
+ * accept a caller that skipped the wait.
+ */
 static void or_release_slot(struct sus_or_entry *e)
 {
 	WARN_ON_ONCE(!READ_ONCE(e->dead));
@@ -1506,7 +1542,8 @@ static void or_release_slot(struct sus_or_entry *e)
 	smp_wmb();
 	/* Cannot overflow while the accounting is right: only a live slot is pushed, and a live slot is
 	 * off the list until it is handed out again.  The check is here so a future path that frees the
-	 * same slot twice says so instead of writing past the array - or_free_n sits right after it. */
+	 * same slot twice says so instead of writing past the array - or_free_n sits right after it.
+	 */
 	WARN_ON_ONCE(or_free_n >= SUS_OR_MAX);
 	if (or_free_n < SUS_OR_MAX)
 		or_free[or_free_n++] = (unsigned int)(e - or_entries);
@@ -1520,7 +1557,8 @@ static void or_release_slot(struct sus_or_entry *e)
  *
  * Called with or_lock held, i.e. from process context: it sleeps, and that is fine because the only
  * callers are the rule-management paths (a /proc write or the supercall).  Nothing else may hold a
- * pointer into the table across a sleep. */
+ * pointer into the table across a sleep.
+ */
 static void or_reclaim_slot(struct sus_or_entry *e)
 {
 	or_unlink(e);
@@ -1534,7 +1572,8 @@ static void or_reclaim_slot(struct sus_or_entry *e)
  * marked dead first, so a reader inside its rcu section has either already copied what it needs or
  * skips them, and after synchronize_rcu() the fields can be cleared and the slots handed out again.
  * Called with or_lock held (it sleeps), like or_reclaim_slot() - and unlike a loop over or_del() it
- * waits once, not once per rule, and never hands a callee the inside of a table it is clearing. */
+ * waits once, not once per rule, and never hands a callee the inside of a table it is clearing.
+ */
 static void or_clear_all(void)
 {
 	bool marked[SUS_OR_MAX] = { false };
@@ -1552,7 +1591,8 @@ static void or_clear_all(void)
 	/* The live count drops before the wait, not after: the name-layer hook reads it on every open, and
 	 * every rule is already dead at this point - a lookup during the grace period would only resolve a
 	 * name to find nothing.  The buckets are emptied here too; a reader that already took a head keeps
-	 * walking the stable entries until the grace period below. */
+	 * walking the stable entries until the grace period below.
+	 */
 	WRITE_ONCE(susfs_open_redirect_rules, 0);
 	for (i = 0; i < OR_HASH_BUCKETS; i++) {
 		WRITE_ONCE(or_active_index->buckets[i], -1);
@@ -1570,7 +1610,8 @@ static void or_clear_all(void)
 }
 
 /* Only the rules whose target path matches are dropped; the reverse entry is not
- * a separate object here, so it goes with the rule by definition. */
+ * a separate object here, so it goes with the rule by definition.
+ */
 static void or_del(const char *target)
 {
 	struct sus_or_entry *e;
@@ -1582,7 +1623,8 @@ static void or_del(const char *target)
 	/* The slot goes back to the free list after a grace period, so the fields may be cleared and the
 	 * slot handed out again - the pointers this used to leave behind are gone (see or_reclaim_slot()),
 	 * and a name that a reader is still looking at is safe because every reader copies it out under
-	 * rcu_read_lock. */
+	 * rcu_read_lock.
+	 */
 	or_reclaim_slot(e);
 
 	if (READ_ONCE(susfs_open_redirect_rules))
@@ -1591,7 +1633,8 @@ static void or_del(const char *target)
 
 /* Slots are never compacted (that array move was itself part of the race).  The kprobes stay registered for the whole
  * module lifetime: unregistering and re-registering them was observed to leave the hook silently gone after a burst of
- * add/del cycles, while an empty rule table already makes the lookups miss - so staying registered costs nothing. */
+ * add/del cycles, while an empty rule table already makes the lookups miss - so staying registered costs nothing.
+ */
 
 static ssize_t or_proc_write(struct file *file, const char __user *buf,
 			     size_t len, loff_t *off)
@@ -1611,7 +1654,7 @@ static ssize_t or_proc_write(struct file *file, const char __user *buf,
 		return -EFAULT;
 	cmd[len] = 0;
 
-	argc = split_ws(cmd, argv, 8);
+	argc = susfs_split_ws(cmd, argv, 8);
 	if (argc == 0)
 		return len;
 
@@ -1630,7 +1673,8 @@ static ssize_t or_proc_write(struct file *file, const char __user *buf,
 		/* All rules at once: mark every live slot dead, wait ONE grace period for the readers, then
 		 * clear them and put them on the free list.  Going through or_del() per rule would wait a
 		 * grace period per rule with the rule lock held, and it would hand the inside of the table to
-		 * a callee that clears the very slot it was given. */
+		 * a callee that clears the very slot it was given.
+		 */
 		or_clear_all();
 		err = 0;
 	}

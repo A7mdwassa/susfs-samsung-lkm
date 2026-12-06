@@ -1,26 +1,15 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 
-/* issue #34: the hide gates ask KernelSU whether it would umount modules for a uid, instead of the
- * old `uid >= 10000` proxy that hid from the manager and from su-granted apps too.
+/* issue #34: the hide gates ask KernelSU whether it would umount modules for a uid, instead of
+ * the old `uid >= 10000` proxy that also hid from the manager and from su-granted apps.
  *
- * The address is resolved ONCE, at load, by name through kallsyms (kernel/symbol_resolver.c) and kept
- * in a function pointer - it is not imported from kernelsu.ko, for two reasons:
- *
- *   - an import would have to be strong.  A __weak one is emitted as a GOT entry
- *     (R_AARCH64_ADR_GOT_PAGE + R_AARCH64_LD64_GOT_LO12_NC), and arm64's module relocator implements
- *     neither, so the module would refuse to load at all - measured on the artifacts, including with
- *     visibility("hidden") and with -fno-pic, neither of which removes that entry (it comes from the
- *     weak reference itself, not from PIC);
- *   - resolving by name answers the environment question directly: the symbol is there or it is not.
- *     Nothing here depends on which loader ran the module or on the SELinux domain it ran in, so no
- *     loader-side detection is needed either.
- *
- * The answer is decided once, here, and the gates only read the flag afterwards.  Two consequences
- * worth knowing.  A KernelSU loaded AFTER this module is not noticed until this module is reloaded
- * (the warning below says so).  A KernelSU that is UNLOADED would leave the saved address dangling -
- * a call would jump into freed module text - so this file keeps a module notifier to clear the
- * pointer when its provider goes away and runs the call inside an RCU read-side section; see
- * susfs_ksu_umount_ask() and susfs_ksu_umount_gate_notify() below. */
+ * The address is resolved once at load by name (symbol_resolver.c), not imported from
+ * kernelsu.ko: a weak import is emitted as a GOT entry and arm64's module relocator implements
+ * neither R_AARCH64_ADR_GOT_PAGE nor LD64_GOT_LO12_NC, so the module would refuse to load.
+ * A KernelSU loaded after this one is not noticed until reload (the warning says so); one that
+ * unloads would leave a dangling address, so a module notifier clears the pointer and the call
+ * runs inside an RCU read-side section (susfs_ksu_umount_ask()).
+ */
 
 #include <linux/kernel.h>
 #include <linux/kallsyms.h>	/* KSYM_SYMBOL_LEN, for ksu_symbol_name_of()'s buffer */
@@ -38,19 +27,22 @@
 /* Fail-safe default: the pre-#34 answer, until the init below proves that KernelSU's symbol exists.
  * A path that skips that init entirely - the fail_layer=2 diagnostic in susfs_main.c is one, and this
  * layer is deliberately not fatal - therefore leaves the gates on the safe branch instead of calling
- * through a NULL pointer.  Only a successful resolve turns it off. */
+ * through a NULL pointer.  Only a successful resolve turns it off.
+ */
 bool susfs_ksu_umount_gate_off = true;
 
 /* Written once in init, read by every gate through susfs_ksu_umount_ask().  Non-NULL exactly while
  * the gate is off == false, which is the invariant the helper relies on instead of testing the
  * pointer on every call; the default above is what makes that invariant hold even when init is
- * skipped. */
+ * skipped.
+ */
 static bool (*ksu_uid_should_umount_fn)(uid_t uid);
 
 /* Name of the module that actually provided the symbol, recorded at resolve time
  * (ksu_symbol_name_of() hands the owner back).  The notifier below uses it to tell "the provider
  * is going away" from "something unrelated was unloaded" - the second must not silently turn
- * issue #34's fix off. */
+ * issue #34's fix off.
+ */
 static char susfs_ksu_umount_gate_owner[MODULE_NAME_LEN];
 static struct notifier_block susfs_ksu_umount_gate_nb;
 static bool susfs_ksu_umount_gate_nb_registered;
@@ -73,7 +65,8 @@ static bool susfs_ksu_umount_gate_nb_registered;
  * call, and the provider's text is only released after it.  Nothing in the section sleeps:
  * susfs_ksu_umount_ask() is reached from kprobe handlers as well as from process context, and
  * KernelSU's predicate is rcu_read_lock() + kref_get_unless_zero() + kfree_rcu() - no mutex (the
- * allowlist mutex is write-side only). */
+ * allowlist mutex is write-side only).
+ */
 bool noinline __nocfi susfs_ksu_umount_ask(uid_t uid)
 {
 	bool (*fn)(uid_t);
@@ -96,14 +89,16 @@ bool noinline __nocfi susfs_ksu_umount_ask(uid_t uid)
  * provider's code is still mapped, and it is released only later, after free_module()'s own
  * synchronize_rcu().  Clearing here is therefore enough on its own for every reader that has not
  * yet loaded the pointer; the ones that have are covered by the RCU section in
- * susfs_ksu_umount_ask(). */
+ * susfs_ksu_umount_ask().
+ */
 static int susfs_ksu_umount_gate_notify(struct notifier_block *nb,
 					unsigned long action, void *data)
 {
 	struct module *mod = data;
 
 	/* nb is the API's own handle for this block, not something to interpret (MISRA C++ 0-1-11:
-	 * the parameter is imposed by the notifier interface, and the module never looks at it). */
+	 * the parameter is imposed by the notifier interface, and the module never looks at it).
+	 */
 	(void)nb;
 
 	if (action != MODULE_STATE_GOING || !READ_ONCE(ksu_uid_should_umount_fn))
@@ -113,7 +108,8 @@ static int susfs_ksu_umount_gate_notify(struct notifier_block *nb,
 		return NOTIFY_DONE;
 
 	/* Pointer first, flag second: a reader that already passed the flag check has to find the
-	 * pointer either still valid or already NULL, never a freed address. */
+	 * pointer either still valid or already NULL, never a freed address.
+	 */
 	WRITE_ONCE(ksu_uid_should_umount_fn, NULL);
 	WRITE_ONCE(susfs_ksu_umount_gate_off, true);
 	pr_warn("susfs_samsung_lkm: %s went away - the hide gates fall back to the uid >= 10000 rule\n",
@@ -130,7 +126,8 @@ int susfs_ksu_umount_gate_init(void)
 	if (!addr) {
 		susfs_ksu_umount_gate_off = true;
 		/* pr_warn, not SUSFS_LOGI: "issue #34's fix is not in effect on this device" is something an
-		 * operator has to be able to see, and the load is otherwise silent about it. */
+		 * operator has to be able to see, and the load is otherwise silent about it.
+		 */
 		pr_warn("susfs_samsung_lkm: %s is not in kallsyms - the hide gates keep the uid >= 10000 rule, so issue #34's fix (hiding follows KernelSU's exclusion list) is NOT in effect here.  A KernelSU loaded after this module needs this module reloaded to be picked up.\n",
 			KSU_UMOUNT_GATE_SYMBOL);
 		return 0;
@@ -143,11 +140,13 @@ int susfs_ksu_umount_gate_init(void)
 	 * one outcome this file exists to prevent - so that case refuses the gate instead, which is the
 	 * same answer as "no symbol" (the pre-#34 rule).  MODULE_NAME_LEN bounds both sides, so it
 	 * cannot happen today; reading strscpy()'s return is what CERT ERR33-C asks for around a
-	 * bounded copy whose result is then used as a key. */
+	 * bounded copy whose result is then used as a key.
+	 */
 	if (ksu_symbol_name_of(addr, name, &owner) >= 0 && owner) {
 		/* The copy is a statement of its own, not the right-hand side of the test above: it
 		 * has a persistent side effect, which MISRA C 2012 Rule 13.5 keeps out of a
-		 * short-circuited operand. */
+		 * short-circuited operand.
+		 */
 		if (strscpy(susfs_ksu_umount_gate_owner, owner,
 			    sizeof(susfs_ksu_umount_gate_owner)) < 0) {
 			pr_warn("susfs_samsung_lkm: %s comes from %s, whose name does not fit %zu bytes - "
@@ -177,7 +176,8 @@ int susfs_ksu_umount_gate_init(void)
 }
 
 /* Runs on unload and on the rollback of a failed load.  Idempotent: the flag is what makes it so,
- * and this layer's init may never have got as far as registering. */
+ * and this layer's init may never have got as far as registering.
+ */
 void susfs_ksu_umount_gate_exit(void)
 {
 	if (!susfs_ksu_umount_gate_nb_registered)
@@ -186,11 +186,13 @@ void susfs_ksu_umount_gate_exit(void)
 	/* Checked rather than ignored (CERT ERR33-C): a block the chain did not have would stay
 	 * registered, and the kernel would then call it after this module's text is freed.  It cannot
 	 * fail - the flag above is only set when registration succeeded - but an operator has to be
-	 * able to see it if it ever does. */
+	 * able to see it if it ever does.
+	 */
 	if (unregister_module_notifier(&susfs_ksu_umount_gate_nb) != 0)
 		pr_warn("susfs_samsung_lkm: unregister_module_notifier failed - this module's notifier may outlive it\n");
 	/* The gates are about to lose the answer they were given, and the module is going away
-	 * anyway - but leave the state consistent for a reload in the same boot. */
+	 * anyway - but leave the state consistent for a reload in the same boot.
+	 */
 	WRITE_ONCE(ksu_uid_should_umount_fn, NULL);
 	WRITE_ONCE(susfs_ksu_umount_gate_off, true);
 }

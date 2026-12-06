@@ -22,7 +22,8 @@ struct sus_path_match {
 
 /* Match an already-resolved create target against the registered SUS_PATH rules.
  * Returns 0 when the lookup ran, -errno when it could not.  A miss is not an error:
- * rule_matched stays false. */
+ * rule_matched stays false.
+ */
 int sus_path_rule_match(const struct susfs_create_view *v,
 			struct sus_path_match *out);
 

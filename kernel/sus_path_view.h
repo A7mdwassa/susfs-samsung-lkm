@@ -47,10 +47,13 @@ struct sus_path_view {
 	bool self_protect;
 	bool user_rule;
 
-	bool is_resolver;
 	uid_t caller_uid;
 	bool caller_is_app;
-	bool caller_is_su;
+	/* Set when the sus_path uid filter layer is armed: the decision then follows upstream
+	 * 95cfbcb and asks the allow list instead of the owner rule.
+	 */
+	bool caller_filter_enabled;
+	bool caller_allowed;
 	bool hide_from_apps;
 	bool control_visible;
 };
@@ -58,7 +61,7 @@ struct sus_path_view {
 static inline enum sus_path_decision
 sus_path_decide_core(const struct sus_path_view *v)
 {
-	if (!v || v->is_resolver)
+	if (!v)
 		return SUS_PATH_PASS;
 	if (!v->rule_matched)
 		return SUS_PATH_PASS;
@@ -72,6 +75,18 @@ sus_path_decide_core(const struct sus_path_view *v)
 	if (!v->hide_from_apps)
 		return SUS_PATH_HIDE;
 
+	/* Upstream 95cfbcb replaced the owner rule with an allow list: a sus path is hidden
+	 * from every app uid that is not named in it, owner or not, and the list itself is
+	 * asked in the fill step because it is an RCU lookup.  An empty list hides the path
+	 * from every app - that is upstream's answer, not a missing rule.
+	 */
+	if (v->caller_filter_enabled) {
+		if (v->caller_uid % 100000 < 10000)
+			return SUS_PATH_PASS;
+		return v->caller_allowed ? SUS_PATH_PASS : SUS_PATH_HIDE;
+	}
+
+	/* The layer is not armed, so the old answer stands rather than hiding from everyone. */
 	if (v->face == SUS_PATH_FACE_INODE)
 		return (v->caller_is_app && v->caller_uid != v->i_uid)
 			? SUS_PATH_HIDE : SUS_PATH_PASS;

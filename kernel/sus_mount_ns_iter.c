@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * sus_mount_ns_iter.c - P-owned namespace mount iterator
  *
@@ -45,16 +45,18 @@ struct sus_mount_ns_iter *sus_mount_ns_iter_begin(struct mnt_namespace *ns)
 	if (!iter)
 		return NULL;
 	iter->ns = ns;
-	rcu_read_lock();
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+	/* The rbtree is protected by namespace_sem, not RCU; taking a sleeping lock inside an RCU
+	 * read-side section is a bug on PREEMPT_RCU.
+	 */
 	if (!sus_mount_ns_sem) {
-		rcu_read_unlock();
 		kfree(iter);
 		return NULL;
 	}
 	down_read(sus_mount_ns_sem);
 	iter->pos = rb_first(&ns->mounts);
 #else
+	rcu_read_lock();
 	spin_lock(&ns->ns_lock);
 	iter->pos = ns->list.next;
 #endif
@@ -81,6 +83,7 @@ struct mount *sus_mount_ns_iter_next(struct sus_mount_ns_iter *iter)
 		return NULL;
 	for (;;) {
 		struct mount *r;
+		bool self_loop = false;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 		struct rb_node *node = iter->pos;
 
@@ -94,12 +97,17 @@ struct mount *sus_mount_ns_iter_next(struct sus_mount_ns_iter *iter)
 			return NULL;
 		}
 		iter->pos = pos->next;
+		/* An unmounted node is list_del_init()'d, so its next points at itself. */
+		self_loop = iter->pos == pos;
 		r = list_entry(pos, struct mount, mnt_list);
 #endif
 		if (sus_mount_ns_iter_usable(iter, r))
 			return r;
-		if (!iter->pos)
+		/* Stop instead of spinning here while ns_lock is held. */
+		if (!iter->pos || self_loop) {
+			iter->pos = NULL;
 			return NULL;
+		}
 	}
 }
 

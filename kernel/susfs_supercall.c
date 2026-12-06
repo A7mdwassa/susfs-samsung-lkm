@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * susfs_supercall.c - SUSFS supercall dispatcher (reboot(2) ABI).
  *
@@ -23,6 +23,7 @@
 #include <linux/syscalls.h>
 #include <linux/string.h>
 #include <linux/bitmap.h>
+#include <linux/mm.h>
 #include "susfs_abi.h"
 #include "susfs_log.h"
 #include "susfs.h"
@@ -72,7 +73,8 @@ out:
  * armed it (susfs_supercall_arm_feature(), called by susfs_main.c after that layer's init returned
  * 0): advertising a feature whose registration failed is the exact inconsistency a detector probes
  * for, and the same bit is what lets the reboot(2) command through - one registry, so the list and
- * the command table cannot disagree. */
+ * the command table cannot disagree.
+ */
 struct feature_entry {
 	const char *name;
 	int feature;		/* enum susfs_feature, or -1 = always present */
@@ -95,7 +97,8 @@ bool susfs_supercall_feature_armed(enum susfs_feature feature)
 static const struct feature_entry enabled_features[] = {
 	/* First line, and deliberately not a CONFIG_* name: the caller has to be able to tell this
 	 * list apart from a built-in SUSFS's, whose features live in the kernel image and have a
-	 * different lifecycle (no load/unload, no /sys/module entry, no module parameters). */
+	 * different lifecycle (no load/unload, no /sys/module entry, no module parameters).
+	 */
 	{ "SUSFS_LKM_MODULES\n",		-1 },
 	{ "CONFIG_KSU_SUSFS_SUS_PATH\n",	SUSFS_FEAT_SUS_PATH },
 	{ "CONFIG_KSU_SUSFS_SUS_MOUNT\n",	SUSFS_FEAT_SUS_MOUNT },
@@ -106,14 +109,20 @@ static const struct feature_entry enabled_features[] = {
 	{ "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n",	SUSFS_FEAT_SPOOF_CMDLINE },
 	{ "CONFIG_KSU_SUSFS_OPEN_REDIRECT\n",	SUSFS_FEAT_OPEN_REDIRECT },
 	{ "CONFIG_KSU_SUSFS_SUS_MAP\n",		SUSFS_FEAT_SUS_MAP },
+	{ "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n",	SUSFS_FEAT_PRIORITY_UID_FILTER },
+	{ "CONFIG_KSU_SUSFS_SUS_PATH_UID_FILTER\n",	SUSFS_FEAT_SUS_PATH_UID_FILTER },
 	/* hide_modules is not upstream's, so it is not listed here - the feature itself is unchanged. */
 };
 
 /* The -ENOMEM answer for CMD_SUSFS_SHOW_ENABLED_FEATURES is the whole ABI struct (8192-byte
- * string + err), copied in one piece.  As a local it broke the 6.1/6.6 builds: "stack frame
- * size (8320) exceeds limit (2048) in 'susfs_tw_func' [-Wframe-larger-than]", an error
- * there.  As a static it is harmless - BSS-zeroed, err = -ENOMEM, same for every caller. */
-static struct st_susfs_enabled_features susfs_enabled_features_nomem;
+ * string + err), copied in one piece.  A local broke the 6.1/6.6 builds: "stack frame size
+ * (8320) exceeds limit (2048) in 'susfs_tw_func' [-Wframe-larger-than]", which is an error in
+ * those builds.  It is a constant because the answer never changes: nothing can mutate it, it
+ * lands in .rodata instead of .bss, and the bytes a caller copies out cannot change under it.
+ */
+const struct st_susfs_enabled_features susfs_enabled_features_nomem = {
+	.err = -ENOMEM,
+};
 
 static void susfs_show_enabled_features(void __user **arg)
 {
@@ -124,8 +133,8 @@ static void susfs_show_enabled_features(void __user **arg)
 	info = kzalloc(sizeof(*info), GFP_KERNEL);
 	if (!info) {
 		/* Answering nothing would leave the caller unable to tell "no memory" from
-		 * "the kernel said nothing": report it in the ABI's err field. */
-		susfs_enabled_features_nomem.err = -ENOMEM;
+		 * "the kernel said nothing": the constant above carries err = -ENOMEM.
+		 */
 		if (copy_to_user((void __user *)*arg, &susfs_enabled_features_nomem,
 				 sizeof(susfs_enabled_features_nomem)))
 			pr_warn("susfs show_enabled_features copy_to_user failed\n");
@@ -198,9 +207,16 @@ static void susfs_tw_func(struct callback_head *cb)
 	case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS:
 		susfs_sus_mount_supercall(&arg);
 		break;
+	case CMD_SUSFS_SET_PRIORITY_UID_FILTER:
+		susfs_set_priority_uid_filter(&arg);
+		break;
+	case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:
+		susfs_set_sus_path_uid_filter(&arg);
+		break;
 	default:
 		/* Unreachable: reboot_pre() only defers a command susfs_cmd_handled()
-		 * accepted.  Kept as a net in case the two lists drift apart. */
+		 * accepted.  Kept as a net in case the two lists drift apart.
+		 */
 		pr_warn("susfs_samsung_lkm: supercall: unsupported cmd 0x%x reached the worker (susfs_cmd_handled() and the switch disagree)\n",
 			tw->cmd);
 		break;
@@ -208,7 +224,8 @@ static void susfs_tw_func(struct callback_head *cb)
 	kfree(tw);
 
 	/* Pairs with the try_module_get() in reboot_pre(): the callback runs from module .text,
-	 * after the syscall has already returned to userspace. */
+	 * after the syscall has already returned to userspace.
+	 */
 	module_put(THIS_MODULE);
 }
 
@@ -226,7 +243,8 @@ static void susfs_tw_func(struct callback_head *cb)
  *
  * A command is handled only while its feature is armed, so a command for a failed non-fatal
  * layer falls through exactly like an unknown one - the same registry SHOW_ENABLED_FEATURES
- * reads, so the advertised list and the accepted commands cannot disagree. */
+ * reads, so the advertised list and the accepted commands cannot disagree.
+ */
 static int susfs_cmd_feature(unsigned int cmd)
 {
 	switch (cmd) {
@@ -251,6 +269,10 @@ static int susfs_cmd_feature(unsigned int cmd)
 		return SUSFS_FEAT_OPEN_REDIRECT;
 	case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS:
 		return SUSFS_FEAT_SUS_MOUNT;
+	case CMD_SUSFS_SET_PRIORITY_UID_FILTER:
+		return SUSFS_FEAT_PRIORITY_UID_FILTER;
+	case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:
+		return SUSFS_FEAT_SUS_PATH_UID_FILTER;
 	default:
 		return -1;
 	}
@@ -300,7 +322,8 @@ static long __nocfi reboot_wrapper(const struct pt_regs *regs)
 	}
 
 	/* The callback runs from module .text when this task next returns to userspace.  Pin the
-	 * module until it has run: the syscall table entry is restored before that on rmmod. */
+	 * module until it has run: the syscall table entry is restored before that on rmmod.
+	 */
 	if (!try_module_get(THIS_MODULE))
 		goto orig;
 
@@ -344,9 +367,11 @@ static struct susfs_fp_hook reboot_hook = {
  * This path probes a function the sys_call_table reaches INDIRECTLY, which is the one shape a kprobe
  * cannot take at offset 0 on a BTI kernel - see susfs_kp_set_indirect_addr().  An earlier version of this
  * comment claimed such kernels "take neither and the layer fails"; they did not, and the breakpoint
- * that was armed instead killed the device on its first reboot(2).  The refusal is real now. */
+ * that was armed instead killed the device on its first reboot(2).  The refusal is real now.
+ */
 /* Tier 2 is a load-time fact, so say it once: a line per command would push the 256-line
- * module ring over itself and bury the load-time diagnostics that matter. */
+ * module ring over itself and bury the load-time diagnostics that matter.
+ */
 static bool sc_no_resume_logged;
 
 static int reboot_pre(struct kprobe *kp, struct pt_regs *regs)
@@ -358,8 +383,10 @@ static int reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 	struct susfs_tw *tw;
 
 	/* A prober runs before the callee, so an argument the callee would have checked is
-	 * still raw here (see the filename_lookup lesson in sus_path.c). */
-	if (!real_regs)
+	 * still raw here (see the filename_lookup lesson in sus_path.c).  The register is a
+	 * user-supplied pointer: validate it before dereferencing.
+	 */
+	if (!real_regs || !virt_addr_valid(real_regs))
 		return 0;
 
 	magic1 = (int)real_regs->regs[0];
@@ -375,7 +402,8 @@ static int reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 
 	/* Not ours to answer: leave the syscall alone so reboot(2) reports the -EINVAL
-	 * upstream reports and payload.err keeps the caller's value. */
+	 * upstream reports and payload.err keeps the caller's value.
+	 */
 	if (!susfs_cmd_handled(cmd)) {
 		SUSFS_LOGI("susfs supercall: unsupported cmd 0x%x\n", cmd);
 		return 0;
@@ -385,7 +413,8 @@ static int reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 	 * be after `rmmod` has already freed the module: the kprobe is on a vmlinux symbol, so
 	 * its registration does not hold a reference for us, and unregister_kprobe() cannot
 	 * cancel a task_work that is already queued.  Pin the module until the callback has
-	 * run.  GFP_ATOMIC context, so no sleeping here. */
+	 * run.  GFP_ATOMIC context, so no sleeping here.
+	 */
 	if (!try_module_get(THIS_MODULE))
 		return 0;
 
@@ -417,7 +446,8 @@ static int reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 	 *    into payload.err.  A client that reads the payload (ksud: abi::call() at every site
 	 *    except the kstat add) sees success; one that reads the syscall return sees -EINVAL.
 	 *    This is how a handler that is only an observer behaves, and it keeps the module
-	 *    usable by any manager: no kernel patch line, no ksud change. */
+	 *    usable by any manager: no kernel patch line, no ksud change.
+	 */
 	if (susfs_kp_skip_syscall(regs)) {
 		regs->regs[0] = 0;
 		return 1;
@@ -432,14 +462,16 @@ static int reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 }
 
 /* No .symbol_name: susfs_kp_set_indirect_addr() resolves and adjusts the address, and
- * register_kprobe() BUGs on a probe that carries both an address and a name. */
+ * register_kprobe() BUGs on a probe that carries both an address and a name.
+ */
 static struct kprobe reboot_kp = {
 	.pre_handler = reboot_pre,
 };
 
 /* The fallback probe sits on a function the sys_call_table reaches indirectly, so it goes
  * behind the landing pad.  susfs_kp_set_indirect_addr() in susfs_kprobe.h owns that rule, for
- * this probe and for every other probe in the module aimed at an indirect-call target. */
+ * this probe and for every other probe in the module aimed at an indirect-call target.
+ */
 
 static bool sc_registered;	/* sys_call_table path armed */
 static bool sc_kp_registered;	/* kprobe fallback armed */
@@ -450,7 +482,8 @@ static bool sc_kp_registered;	/* kprobe fallback armed */
  * 0 and userspace printed garbage", not as a build error, and the repository's own
  * abi_layout_check/ harness is not wired into any build step - hence the trip wire here.
  * Values are aarch64 LP64, the only ABI shipped clients use, and match upstream's structs
- * (kernel_patches/include/linux/susfs.h). */
+ * (kernel_patches/include/linux/susfs.h).
+ */
 static void __init susfs_abi_layout_check(void)
 {
 	BUILD_BUG_ON(sizeof(struct st_susfs_sus_path) != 260);
@@ -496,7 +529,12 @@ int susfs_supercall_init(void)
 
 	susfs_abi_layout_check();
 
-	rc = susfs_fp_install(&reboot_hook);
+	/* Quiet: this tier is expected to refuse on an RKP kernel (the table page is EL2-protected,
+	 * or the entry already carries another prober's breakpoint).  The denied= line in
+	 * /proc/susfs_status is what tells "refused, nothing took over" apart from "refused, the
+	 * fallback armed", so this call must not pre-empt that answer.
+	 */
+	rc = susfs_fp_install_quiet(&reboot_hook);
 	if (!rc) {
 		sc_registered = true;
 		SUSFS_LOGI("susfs supercall: armed via sys_call_table (reboot ABI, version " SUSFS_VERSION_STR ")\n");
@@ -506,25 +544,36 @@ int susfs_supercall_init(void)
 	/* The table could not be hooked (pKVM EL2-protected sys_call_table: no landing pad).  Fall
 	 * back to the kprobe, which does not touch the table - but the entry it would probe is an
 	 * indirect-call target, so susfs_kp_set_indirect_addr() picks the word, and a failure there means
-	 * no probe at all rather than one on the landing pad.  See its comment. */
-	pr_warn("susfs supercall: sys_call_table reboot hook failed %d, trying kprobe fallback\n", rc);
+	 * no probe at all rather than one on the landing pad.  See its comment.
+	 */
+	SUSFS_LOGI("susfs supercall: sys_call_table tier refused (%d), using the kprobe tier\n", rc);
 
 	/* Armed either way.  With a resume point the handler reports 0 exactly like the upstream
 	 * reboot.c patch; without one it stays an observer, reboot(2) answers -EINVAL and
 	 * payload.err carries the real result (see the two-tier comment in reboot_pre()).  Neither
-	 * arm is fatal any more, because neither path derives a return address from x30. */
+	 * arm is fatal any more, because neither path derives a return address from x30.
+	 */
 	if (!susfs_skip_resume_pc)
 		SUSFS_LOGW("susfs supercall: no resume point inside invoke_syscall - reboot(2) "
 			   "will answer -EINVAL and the payload will carry the result\n");
 	rc = susfs_kp_set_indirect_addr(&reboot_kp, "__arm64_sys_reboot");
-	if (rc)
+	if (rc) {
+		SUSFS_LOGW("susfs supercall: no indirect target for __arm64_sys_reboot (%d), "
+			   "the reboot ABI is not hooked\n", rc);
+		susfs_note_denied(reboot_hook.name, rc);
 		return rc;
+	}
 	rc = register_kprobe(&reboot_kp);
 	if (rc) {
-		pr_warn("susfs supercall: register_kprobe(reboot) failed %d\n", rc);
+		SUSFS_LOGW("susfs supercall: register_kprobe(reboot) failed %d\n", rc);
+		susfs_note_denied(reboot_hook.name, rc);
 		return rc;
 	}
 	sc_kp_registered = true;
+	/* Armed through the second tier: whatever the first tier's refusal left behind is not a
+	 * degraded device any more, so drop the entry instead of leaving denied= stuck at 1.
+	 */
+	susfs_clear_denied(reboot_hook.name);
 	SUSFS_LOGI("susfs supercall: armed via kprobe (reboot ABI, version " SUSFS_VERSION_STR ")\n");
 	return 0;
 }

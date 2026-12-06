@@ -1,28 +1,12 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
- * sus_path.c - SUSFS SUS_PATH for the LKM, in two independent layers.
+ * sus_path.c - hide registered inodes from path lookup and getdents64.
  *
- * Upstream sets AS_FLAGS_SUS_PATH on inode->i_mapping, skips the entry inside
- * filldir64() (fs/readdir.c) and hides it from path-based access by patching
- * fs/namei.c (link_path_walk returns -ENOENT; __lookup_slow/lookup_open redo the
- * lookup with the fake qstr "..5.u.S").  This LKM can touch neither - filldir64 is
- * static and LTO-inlined, namei.c is compiled into the kernel - so it reproduces
- * both effects: the getdents64 buffer is rewritten on return (layer 1, by (ino,
- * name) - a dirent record carries no dev, see sus_path_is_hidden()), and two LSM
- * hooks answer registered inodes with -ENOENT (layer 2:
- * inode_getattr for stat/fstatat/statx, inode_permission for
- * open/exec/chmod/truncate/...).
- *
- * Matching mirrors upstream: exact inode identity (not name substrings), any number
- * of registered paths, hidden wherever that inode is reached ('..', '//', relative
- * paths, symlinks, hard links, /proc/self/root/...), and the upstream gate - app
- * processes only and never a file owned by the caller (sus_path_entry_gate(),
- * hide_from_apps=0 disables the gate for a root shell).  A path registered before it
- * exists is kept and hidden once it appears, upstream's CMD_SUSFS_ADD_SUS_PATH_LOOP /
- * LH_SUS_PATH_LOOP behaviour (sus_path_resolve_pending()).
- *
- * Upstream's FUSE_SUPER_MAGIC branch (susfs.c:71-84, :151-166, :195-212) has no
- * equivalent here on purpose - see the note above sus_path_inode_hidden().
+ * The in-tree patch does this inside fs/namei.c and filldir64(), neither of which
+ * an LKM can reach; the getdents64 buffer is rewritten on return instead (matched
+ * by ino+name, a dirent has no dev), and two LSM hooks answer ENOENT.  Matching is
+ * exact inode identity; the upstream app-only gate is kept (hide_from_apps=0 turns
+ * it off for a root shell).
  */
 #include <linux/module.h>
 #include <linux/delay.h>	/* ndelay, for the timing cover */
@@ -55,6 +39,7 @@
 #include "sus_path_match.h"
 #include "sus_path_data.h"
 #include "sus_path_view.h"
+#include "susfs_spuid.h"	/* waive: the sus_path uid filter's allow list */
 #include "susfs_create_view.h"
 #include "susfs.h"	/* susfs_abi_path_ok */
 #include "symbol_resolver.h"	/* find_kernel_symbol_exact, for optional compat probes */
@@ -67,13 +52,15 @@
 
 /* Bounce buffer for the dirent rewrite: one record at a time, so only a single
  * record - not a whole listing - has to fit; one that does not fit is left
- * unfiltered and the rewrite stops there (counted and logged). */
-#define DIRENT_BUF_SIZE 65536
+ * unfiltered and the rewrite stops there (counted and logged).
+ */
+#define DIRENT_BUF_SIZE 65536  /* larger than any u16 d_reclen, so one record always fits */
 #define SUS_PATH_MAX_ENTRIES 8192
 /* Deferred resolution of rules whose path does not exist yet - upstream's
  * CMD_SUSFS_ADD_SUS_PATH_LOOP semantics (sus_path_resolve_pending()): retry every
  * SUS_PATH_PENDING_RETRY_S seconds, stop after SUS_PATH_PENDING_TRIES timer attempts
- * (the rule itself stays registered), at most SUS_PATH_PENDING_BUDGET lookups per pass. */
+ * (the rule itself stays registered), at most SUS_PATH_PENDING_BUDGET lookups per pass.
+ */
 #define SUS_PATH_PENDING_RETRY_S 2
 #define SUS_PATH_PENDING_TRIES 60
 #define SUS_PATH_PENDING_BUDGET 128
@@ -94,56 +81,65 @@
  * 195/196/197 to stat64/lstat64/fstat64.  Every match is therefore gated on the caller's ABI -
  * which table entry the call came through now, and the same way in susfs_kstat.c for the stat
  * family.  The two listing numbers themselves live in susfs.h: the table entries that drive this
- * filter (susfs_kstat.c) have to name them too. */
+ * filter (susfs_kstat.c) have to name them too.
+ */
 
 struct linux_dirent64 {
-    u64 d_ino;
-    s64 d_off;
-    unsigned short d_reclen;
-    unsigned char d_type;
-    char d_name[];
+	u64 d_ino;
+	s64 d_off;
+	unsigned short d_reclen;
+	unsigned char d_type;
+	char d_name[];
 };
 
 /* One registered path, kept for two independent mechanisms: the dirent filter hides
  * the entry (dev+ino+name) on every listing ABI this kernel reaches, and the LSM
  * hooks reject path-based access by the ihold'ed inode pointer - what upstream's
  * AS_FLAGS_SUS_PATH inode flag achieves.  dev is diagnostics only: the dirent filter
- * never sees the listing's fd or superblock. */
+ * never sees the listing's fd or superblock.
+ */
 struct sus_path_entry {
-    struct list_head list;
-    struct list_head retiring_list;
-    struct super_block *sb;
-    /* ihold'ed once resolved, NULL while PENDING (registered for a path that does
-     * not exist yet, upstream's _LOOP variant); a pending rule pins nothing. */
-    struct inode *inode;
-    /* The i_op this inode had before sus_path_iop_arm() pointed it at our copy (NULL
-     * when nothing was swapped).  Restored before the ihold() is dropped, so the inode
-     * is still alive and the store is safe. */
-    const struct inode_operations *orig_iop;
-    u64 dev;
-    u64 ino;
-    char name[NAME_MAX + 1];
-    /* The path as registered, stored without a trailing slash
-     * (path_len == strlen(path)). */
-    char path[SUS_PATH_LEN];
-    unsigned int path_len;
-    /* Resolution pass that last tried this entry (0 = never): stops one pass from
-     * retrying the same rule, without holding a pointer across kern_path(). */
-    unsigned int pass;
-    /* One of the module's own control nodes (/proc/susfs_*): hidden from every
-     * non-root caller, not only apps - see sus_path_entry_gate(e, NULL). */
-    bool self_protect;
-    /* Pre-relax mode, 0 = this rule did not touch it (sus_path_relax_mode()). */
-    umode_t orig_mode;
+	struct list_head list;
+	struct list_head retiring_list;
+	struct super_block *sb;
+	/* ihold'ed once resolved, NULL while PENDING (registered for a path that does
+	 * not exist yet, upstream's _LOOP variant); a pending rule pins nothing.
+	 */
+	struct inode *inode;
+	/* The i_op this inode had before sus_path_iop_arm() pointed it at our copy (NULL
+	 * when nothing was swapped).  Restored before the ihold() is dropped, so the inode
+	 * is still alive and the store is safe.
+	 */
+	const struct inode_operations *orig_iop;
+	u64 dev;
+	u64 ino;
+	char name[NAME_MAX + 1];
+	/* The path as registered, stored without a trailing slash
+	 * (path_len == strlen(path)).
+	 */
+	char path[SUS_PATH_LEN];
+	unsigned int path_len;
+	/* Resolution pass that last tried this entry (0 = never): stops one pass from
+	 * retrying the same rule, without holding a pointer across kern_path().
+	 */
+	unsigned int pass;
+	/* One of the module's own control nodes (/proc/susfs_*): hidden from every
+	 * non-root caller, not only apps - see sus_path_entry_gate(e, NULL).
+	 */
+	bool self_protect;
+	/* Pre-relax mode, 0 = this rule did not touch it (sus_path_relax_mode()). */
+	umode_t orig_mode;
 };
 
 /* Defined next to the readlink stub further down, but called from the pending resolver
- * (which runs inside sus_path_lock) and from both add paths, so declare them first. */
+ * (which runs inside sus_path_lock) and from both add paths, so declare them first.
+ */
 static int sus_path_iop_arm(struct sus_path_entry *e);
 static void sus_path_iop_restore(struct sus_path_entry *e);
 /* Counted when the i_op copy could not be allocated: the readlink face then stays as it
  * was (a registered plain file answers EINVAL where stat answers ENOENT) instead of
- * failing the registration - the rule still hides everything the other faces cover. */
+ * failing the registration - the rule still hides everything the other faces cover.
+ */
 static atomic_t n_iop_arm_fail = ATOMIC_INIT(0);
 
 /* Let DAC through, so that the LSM layer is the only thing that can refuse: DAC runs before the
@@ -151,29 +147,21 @@ static atomic_t n_iop_arm_fail = ATOMIC_INIT(0);
  * Relaxing once at registration - the one moment the inode is in hand - costs nothing afterwards,
  * unlike the old per-check DAC probes.  It is not disguised back on the way out: only non-root
  * callers are hidden at all, and root can see the file anyway.  The inode is ihold'ed for the
- * rule's lifetime, so it cannot be evicted and re-read with the original mode. */
+ * rule's lifetime, so it cannot be evicted and re-read with the original mode.
+ */
 static void sus_path_relax_mode(struct sus_path_entry *e)
 {
-    umode_t mode;
+	umode_t mode;
 
-    if (!e->inode)
-        return;
+	if (!e->inode)
+		return;
 
-    mode = READ_ONCE(e->inode->i_mode);
-    if ((mode & (S_IRWXU | S_IRWXG | S_IRWXO)) == 0777)
-        return;                 /* already open, or another rule did it */
+	mode = READ_ONCE(e->inode->i_mode);
+	if ((mode & (S_IRWXU | S_IRWXG | S_IRWXO)) == 0777)
+		return;                 /* already open, or another rule did it */
 
-    e->orig_mode = mode;
-    WRITE_ONCE(e->inode->i_mode, (mode & ~(umode_t)(S_IRWXU | S_IRWXG | S_IRWXO)) | 0777);
-}
-
-static void sus_path_restore_mode(struct sus_path_entry *e)
-{
-    if (!e->inode || !e->orig_mode)
-        return;
-
-    WRITE_ONCE(e->inode->i_mode, e->orig_mode);
-    e->orig_mode = 0;
+	e->orig_mode = mode;
+	WRITE_ONCE(e->inode->i_mode, (mode & ~(umode_t)(S_IRWXU | S_IRWXG | S_IRWXO)) | 0777);
 }
 
 static void sus_path_entry_set_path(struct sus_path_entry *e, const char *path);
@@ -183,21 +171,66 @@ static LIST_HEAD(sus_path_retiring);
 static DEFINE_SPINLOCK(sus_path_lock);
 static DEFINE_MUTEX(sus_path_lifecycle_lock);
 static DECLARE_WAIT_QUEUE_HEAD(sus_path_release_wait);
+
+/* Relaxing is per inode, not per rule: two rules on one inode both need 0777, so the snapshot is
+ * handed to the next holder instead of being restored under it.  An administrator's chmod while
+ * the rule was live also wins over the snapshot.
+ */
+static void sus_path_restore_mode(struct sus_path_entry *e)
+{
+	struct sus_path_entry *o;
+	bool handoff = false;
+
+	if (!e->inode || !e->orig_mode)
+		return;
+
+	spin_lock(&sus_path_lock);
+	list_for_each_entry(o, &sus_path_list, list) {
+		if (o == e || o->inode != e->inode)
+			continue;
+		if (!o->orig_mode)
+			o->orig_mode = e->orig_mode;
+		handoff = true;
+		break;
+	}
+	spin_unlock(&sus_path_lock);
+
+	/* Only write when the mode is still the one this rule relaxed.  A plain store would
+	 * overwrite an administrator's chmod that landed while the rule was live; the cmpxchg
+	 * leaves that change in place and gives up on the restore instead.
+	 */
+	if (!handoff) {
+		umode_t cur = READ_ONCE(e->inode->i_mode);
+
+		while ((cur & (S_IRWXU | S_IRWXG | S_IRWXO)) == 0777 && cur != e->orig_mode) {
+			umode_t want = (cur & (umode_t)~(S_IRWXU | S_IRWXG | S_IRWXO)) |
+				       (e->orig_mode & (S_IRWXU | S_IRWXG | S_IRWXO));
+
+			if (cmpxchg(&e->inode->i_mode, cur, want) == cur)
+				break;
+			cur = READ_ONCE(e->inode->i_mode);
+		}
+	}
+	e->orig_mode = 0;
+}
 static unsigned int sus_path_count;
 /* Ordinary rules only (self_protect == false).  The create-family fast path must not treat the
- * module's own hidden /proc nodes as operator policy. */
+ * module's own hidden /proc nodes as operator policy.
+ */
 static unsigned int sus_path_user_count;
 static bool sus_path_stopping;
 /* BTF-backed filesystem lifetime cleanup is optional on older GKI kernels. */
 static bool sus_path_lifetime_watch;
 
 /* Rules waiting for their path to appear, counted so every fast path can bail out at
- * once; guarded by sus_path_lock. */
+ * once; guarded by sus_path_lock.
+ */
 static atomic_t sus_path_n_pending = ATOMIC_INIT(0);
 static unsigned int sus_path_pass_gen;      /* guarded by sus_path_lock */
 static atomic_t sus_path_pending_tries = ATOMIC_INIT(0);
 /* One resolution pass at a time: the supercall and the retry timer would race on the
- * same entries and on the per-entry pass marker. */
+ * same entries and on the per-entry pass marker.
+ */
 static DEFINE_MUTEX(sus_path_pending_lock);
 
 static void sus_path_pending_work(struct work_struct *w);
@@ -205,77 +238,78 @@ static DECLARE_DELAYED_WORK(sus_path_pending_wq, sus_path_pending_work);
 
 static void sus_path_retire_entry(struct sus_path_entry *e, struct list_head *doomed)
 {
-    list_move_tail(&e->list, doomed);
-    sus_path_count--;
-    if (!e->self_protect && sus_path_user_count)
-        sus_path_user_count--;
-    if (e->inode)
-        list_add_tail(&e->retiring_list, &sus_path_retiring);
-    else
-        atomic_dec(&sus_path_n_pending);
+	list_move_tail(&e->list, doomed);
+	sus_path_count--;
+	if (!e->self_protect && sus_path_user_count)
+		sus_path_user_count--;
+	if (e->inode)
+		list_add_tail(&e->retiring_list, &sus_path_retiring);
+	else
+		atomic_dec(&sus_path_n_pending);
 }
 
 static bool sus_path_release_one(struct super_block *sb, const char *path,
                                  bool ordinary)
 {
-    struct sus_path_entry *e, *found = NULL;
-    LIST_HEAD(doomed);
+	struct sus_path_entry *e, *found = NULL;
+	LIST_HEAD(doomed);
 
-    mutex_lock(&sus_path_lifecycle_lock);
-    spin_lock(&sus_path_lock);
-    list_for_each_entry(e, &sus_path_list, list) {
-        if ((sb && e->sb != sb) || (path && strcmp(e->path, path)) ||
-            (ordinary && e->self_protect))
-            continue;
-        found = e;
-        sus_path_retire_entry(e, &doomed);
-        break;
-    }
-    spin_unlock(&sus_path_lock);
-    if (found)
-        sus_path_restore_mode(found);
-    mutex_unlock(&sus_path_lifecycle_lock);
-    if (!found)
-        return false;
-    if (found->inode) {
-        /* Before the reference is dropped: after iput() the inode may be evicted, and
-         * the store would be into freed memory.  See sus_path_iop_restore(). */
-        sus_path_iop_restore(found);
-        iput(found->inode);
-        spin_lock(&sus_path_lock);
-        list_del(&found->retiring_list);
-        spin_unlock(&sus_path_lock);
-        wake_up_all(&sus_path_release_wait);
-    }
-    kfree(found);
-    return true;
+	mutex_lock(&sus_path_lifecycle_lock);
+	spin_lock(&sus_path_lock);
+	list_for_each_entry(e, &sus_path_list, list) {
+		if ((sb && e->sb != sb) || (path && strcmp(e->path, path)) ||
+			(ordinary && e->self_protect))
+			continue;
+		found = e;
+		sus_path_retire_entry(e, &doomed);
+		break;
+	}
+	spin_unlock(&sus_path_lock);
+	if (found)
+		sus_path_restore_mode(found);
+	mutex_unlock(&sus_path_lifecycle_lock);
+	if (!found)
+		return false;
+	if (found->inode) {
+		/* Before the reference is dropped: after iput() the inode may be evicted, and
+		 * the store would be into freed memory.  See sus_path_iop_restore().
+		 */
+		sus_path_iop_restore(found);
+		iput(found->inode);
+		spin_lock(&sus_path_lock);
+		list_del(&found->retiring_list);
+		spin_unlock(&sus_path_lock);
+		wake_up_all(&sus_path_release_wait);
+	}
+	kfree(found);
+	return true;
 }
 
 static bool sus_path_releases_pending(struct super_block *sb)
 {
-    struct sus_path_entry *e;
-    bool pending = false;
+	struct sus_path_entry *e;
+	bool pending = false;
 
-    spin_lock(&sus_path_lock);
-    list_for_each_entry(e, &sus_path_retiring, retiring_list) {
-        if (!sb || e->sb == sb) {
-            pending = true;
-            break;
-        }
-    }
-    spin_unlock(&sus_path_lock);
-    return pending;
+	spin_lock(&sus_path_lock);
+	list_for_each_entry(e, &sus_path_retiring, retiring_list) {
+		if (!sb || e->sb == sb) {
+			pending = true;
+			break;
+		}
+	}
+	spin_unlock(&sus_path_lock);
+	return pending;
 }
 
 static void sus_path_sb_release(struct super_block *sb)
 {
-    unsigned int removed = 0;
+	unsigned int removed = 0;
 
-    while (sus_path_release_one(sb, NULL, false))
-        removed++;
-    wait_event(sus_path_release_wait, !sus_path_releases_pending(sb));
-    if (removed)
-        SUSFS_LOGI("sus_path: filesystem cleanup released %u rule(s)\n", removed);
+	while (sus_path_release_one(sb, NULL, false))
+		removed++;
+	wait_event(sus_path_release_wait, !sus_path_releases_pending(sb));
+	if (removed)
+		SUSFS_LOGI("sus_path: filesystem cleanup released %u rule(s)\n", removed);
 }
 
 /* legacy/debug: hide a single exact filename everywhere (empty = disabled) */
@@ -285,20 +319,24 @@ module_param_string(hide_name, hide_name, sizeof(hide_name), 0644);
 static char *dirent_tmp;
 /* no_extra=1 only suppresses the /proc/susfs_path control node.  The LSM
  * replacement and the dirent filter stay active: this is the "no proc, but
- * the layer still works" switch. */
+ * the layer still works" switch.
+ */
 static int no_extra;
 module_param(no_extra, int, 0644);
 
 /* Guards dirent_tmp, one global scratch buffer: the probes can fire concurrently, and without this
  * two listings compact into the same buffer and one process can get another directory's entries.
- * sus_path_lock cannot be reused - sus_path_is_hidden() takes it inside the traversal. */
+ * sus_path_lock cannot be reused - sus_path_is_hidden() takes it inside the traversal.
+ */
 static DEFINE_SPINLOCK(sus_path_buf_lock);
 
 /* Dirent rewrites that stopped early (record too large for the bounce buffer, or a uaccess fault):
- * the counter and the ratelimited log make "the listing was not filtered" visible. */
+ * the counter and the ratelimited log make "the listing was not filtered" visible.
+ */
 static atomic_t n_dirent_rewrite_fail = ATOMIC_INIT(0);
 /* Chunks that were entirely hidden and needed a placeholder record instead of EOF -
- * see sus_path_filter(). */
+ * see sus_path_filter().
+ */
 static atomic_t n_dirent_all_hidden = ATOMIC_INIT(0);
 
 /* ---- the resolver's own exemption ----
@@ -309,12 +347,13 @@ static atomic_t n_dirent_all_hidden = ATOMIC_INIT(0);
  * answer) and walks under override_creds(ksu_cred) from the workqueue (susfs.c:139, reverted at
  * susfs.c:171) - see sus_path_override_creds().  Exactly one task is exempt, the one inside the
  * resolve call, so every other process keeps being hidden for the whole window; it is cleared right
- * after kern_path() returns, on every path. */
+ * after kern_path() returns, on every path.
+ */
 static struct task_struct *sus_path_resolver;
 
 static inline bool sus_path_is_resolver(void)
 {
-    return READ_ONCE(sus_path_resolver) == current;
+	return READ_ONCE(sus_path_resolver) == current;
 }
 
 /* Upstream resolves its _LOOP list from a workqueue worker under
@@ -326,7 +365,8 @@ static inline bool sus_path_is_resolver(void)
  * find_kernel_symbol_exact() deliberately refuses module symbols ("ignore symbol ... of module
  * ..."), so the creds of whoever registered the rule are saved instead - one reference, released
  * as soon as the last pending rule is gone (sus_path_maybe_drop_caller_cred()) or on unload - and
- * that process can by definition reach the path. */
+ * that process can by definition reach the path.
+ */
 static const struct cred *sus_path_pending_cred;
 static DEFINE_MUTEX(sus_path_cred_lock);
 static atomic_t sus_path_used_caller_cred = ATOMIC_INIT(0);
@@ -334,94 +374,98 @@ static atomic_t sus_path_used_caller_cred = ATOMIC_INIT(0);
 /* Called from the supercall (process context) when a rule is registered pending. */
 static void sus_path_save_caller_cred(void)
 {
-    const struct cred *new = susfs_samsung_get_cred(current_cred());
-    const struct cred *old;
+	const struct cred *new = susfs_samsung_get_cred(current_cred());
+	const struct cred *old;
 
-    mutex_lock(&sus_path_cred_lock);
-    old = sus_path_pending_cred;
-    sus_path_pending_cred = new;
-    mutex_unlock(&sus_path_cred_lock);
-    if (old)
-        susfs_samsung_put_cred(old);
+	mutex_lock(&sus_path_cred_lock);
+	old = sus_path_pending_cred;
+	sus_path_pending_cred = new;
+	mutex_unlock(&sus_path_cred_lock);
+	if (old)
+		susfs_samsung_put_cred(old);
 }
 
 /* Returns the cred revert_creds() wants, and stores in @borrowed the reference THIS call took.
  * get_cred() is what keeps the cred alive for the walk (the table's entry can be replaced
  * meanwhile), and revert_creds() only puts the reference override_creds() itself took - so
  * @borrowed has to be put here too, or every pass leaks one cred and pins the registering
- * process' user_ns/ucounts until the module is unloaded. */
+ * process' user_ns/ucounts until the module is unloaded.
+ */
 static const struct cred *sus_path_override_creds(const struct cred **borrowed)
 {
-    const struct cred *cred;
+	const struct cred *cred;
 
     *borrowed = NULL;
-    mutex_lock(&sus_path_cred_lock);
-    cred = sus_path_pending_cred;
-    if (cred)
-        susfs_samsung_get_cred(cred);
-    mutex_unlock(&sus_path_cred_lock);
-    if (!cred)
-        return NULL;
+	mutex_lock(&sus_path_cred_lock);
+	cred = sus_path_pending_cred;
+	if (cred)
+		susfs_samsung_get_cred(cred);
+	mutex_unlock(&sus_path_cred_lock);
+	if (!cred)
+		return NULL;
 
     *borrowed = cred;
-    atomic_inc(&sus_path_used_caller_cred);
-    return override_creds(cred);
+	atomic_inc(&sus_path_used_caller_cred);
+	return override_creds(cred);
 }
 
 static void sus_path_revert_creds(const struct cred *saved, const struct cred *borrowed)
 {
-    if (saved)
-        revert_creds(saved);
-    if (borrowed)
-        susfs_samsung_put_cred(borrowed);
+	if (saved)
+		revert_creds(saved);
+	if (borrowed)
+		susfs_samsung_put_cred(borrowed);
 }
 
 static void sus_path_drop_caller_cred(void)
 {
-    const struct cred *old;
+	const struct cred *old;
 
-    mutex_lock(&sus_path_cred_lock);
-    old = sus_path_pending_cred;
-    sus_path_pending_cred = NULL;
-    mutex_unlock(&sus_path_cred_lock);
-    if (old)
-        susfs_samsung_put_cred(old);
+	mutex_lock(&sus_path_cred_lock);
+	old = sus_path_pending_cred;
+	sus_path_pending_cred = NULL;
+	mutex_unlock(&sus_path_cred_lock);
+	if (old)
+		susfs_samsung_put_cred(old);
 }
 
 /* The saved creds are only needed while a rule is still waiting for its walk.  Release them as
  * soon as the last pending rule is gone - resolved, deleted or cleared - instead of holding one
  * reference (and with it the registering task's user_ns/ucounts) until the module is unloaded.
  * A rule that is STILL pending keeps them, because the next retry (or the next add that re-arms
- * the timer) needs them. */
+ * the timer) needs them.
+ */
 static void sus_path_maybe_drop_caller_cred(void)
 {
-    const struct cred *old = NULL;
+	const struct cred *old = NULL;
 
-    if (atomic_read(&sus_path_n_pending))
-        return;
+	if (atomic_read(&sus_path_n_pending))
+		return;
 
-    /* Re-checked under the lock: sus_path_save_caller_cred() takes this same lock, so an add that
-     * registered a pending rule in between has stored its own cred by the time this section runs.
-     * Dropping it there would send the resolver back to walking with the worker's creds - measured
-     * to come back -EACCES under /data, which is why the caller's creds are saved at all.
-     *
-     * One window stays open and heals itself: the list_add and the pending increment happen under
-     * sus_path_lock, while sus_path_save_caller_cred() runs after it, so for a few instructions a
-     * pending rule can exist without creds.  A retry pass that lands exactly there walks once with
-     * the worker's creds (-EACCES, recorded in pend_last_rc), and the next pass one
-     * SUS_PATH_PENDING_RETRY_S later has them; the rule stays pending throughout. */
-    mutex_lock(&sus_path_cred_lock);
-    if (!atomic_read(&sus_path_n_pending)) {
-        old = sus_path_pending_cred;
-        sus_path_pending_cred = NULL;
-    }
-    mutex_unlock(&sus_path_cred_lock);
-    if (old)
-        susfs_samsung_put_cred(old);
+	/* Re-checked under the lock: sus_path_save_caller_cred() takes this same lock, so an add that
+	 * registered a pending rule in between has stored its own cred by the time this section runs.
+	 * Dropping it there would send the resolver back to walking with the worker's creds - measured
+	 * to come back -EACCES under /data, which is why the caller's creds are saved at all.
+	 *
+	 * One window stays open and heals itself: the list_add and the pending increment happen under
+	 * sus_path_lock, while sus_path_save_caller_cred() runs after it, so for a few instructions a
+	 * pending rule can exist without creds.  A retry pass that lands exactly there walks once with
+	 * the worker's creds (-EACCES, recorded in pend_last_rc), and the next pass one
+	 * SUS_PATH_PENDING_RETRY_S later has them; the rule stays pending throughout.
+	 */
+	mutex_lock(&sus_path_cred_lock);
+	if (!atomic_read(&sus_path_n_pending)) {
+		old = sus_path_pending_cred;
+		sus_path_pending_cred = NULL;
+	}
+	mutex_unlock(&sus_path_cred_lock);
+	if (old)
+		susfs_samsung_put_cred(old);
 }
 
 /* What the pending machinery did, for hide_list: "still pending" has to be
- * distinguishable from "the timer never ran" and from "the walk keeps failing". */
+ * distinguishable from "the timer never ran" and from "the walk keeps failing".
+ */
 static atomic_t sus_path_pend_passes = ATOMIC_INIT(0);      /* resolve passes run */
 static atomic_t sus_path_pend_ticks = ATOMIC_INIT(0);       /* timer ticks run */
 static atomic_t sus_path_pend_walks = ATOMIC_INIT(0);       /* walks that succeeded */
@@ -430,7 +474,8 @@ static atomic_t sus_path_pend_last_rc = ATOMIC_INIT(0);     /* last walk result 
 static atomic_t sus_path_pend_logged_rc = ATOMIC_INIT(1);   /* rc already reported */
 
 /* ---- gates ----
- * Defined up here because every decision layer below asks the same question. */
+ * Defined up here because every decision layer below asks the same question.
+ */
 
 /* Upstream gates on susfs_is_current_proc_umounted_app() && is_i_uid_not_allowed(): only app
  * processes KernelSU would umount modules for, and never a file owned by the caller.  TIF_PROC_
@@ -438,20 +483,22 @@ static atomic_t sus_path_pend_logged_rc = ATOMIC_INIT(1);   /* rc already report
  * own answer asked directly (susfs_is_current_proc_umounted_app(), ksu_umount_gate.h).  Hiding from
  * every `uid >= 10000` - manager and su-granted apps included - was issue #34.
  * hide_from_apps=0 applies the hidden set to every process including root - handy when testing from
- * an adb shell. */
+ * an adb shell.
+ */
 static int hide_from_apps = 1;
 module_param(hide_from_apps, int, 0644);
 
 /* One identity gate for every layer.  `inode` is the object whose ownership the
  * rule is asking about; NULL means a pending rule has no inode yet and only the
- * app half can be answered. */
+ * app half can be answered.
+ */
 static inline bool sus_path_gate(struct inode *inode)
 {
-    if (!hide_from_apps)
-        return true;
-    if (!susfs_is_current_proc_umounted_app())
-        return false;
-    return !inode || current_uid().val != inode->i_uid.val;
+	if (!hide_from_apps)
+		return true;
+	if (!susfs_is_current_proc_umounted_app())
+		return false;
+	return !inode || current_uid().val != inode->i_uid.val;
 }
 
 /* The only per-rule gate.  A self_protect rule is one of the module's own control
@@ -459,15 +506,16 @@ static inline bool sus_path_gate(struct inode *inode)
  * an app uid, so a probe running as system (1000) or shell (2000) would read
  * /proc/susfs_kstat straight out of the listing - exactly the trace this module
  * exists to avoid.  Root keeps access to manage the module; ordinary rules keep
- * the upstream semantics untouched. */
+ * the upstream semantics untouched.
+ */
 static inline bool sus_path_entry_gate(const struct sus_path_entry *e,
                                        struct inode *inode)
 {
-    if (e->self_protect)
-        return !susfs_control_visible();
-    if (!inode)
-        inode = e->inode;
-    return sus_path_gate(inode);
+	if (e->self_protect)
+		return !susfs_control_visible();
+	if (!inode)
+		inode = e->inode;
+	return sus_path_gate(inode);
 }
 
 static void sus_path_view_fill(struct sus_path_view *v, enum sus_path_face face,
@@ -479,43 +527,46 @@ int sus_path_rule_facts_dirent(u64 ino, const char *name,
 
 static bool sus_path_is_hidden(u64 ino, const char *name)
 {
-    struct sus_path_rule_facts f;
-    struct sus_path_view v;
-    bool hidden = false;
+	struct sus_path_rule_facts f;
+	struct sus_path_view v;
+	bool hidden = false;
 
-    /* The one resolving task is never answered "hidden": its own walk would be
-     * refused by this very table (see the block above sus_path_resolver). */
-    if (sus_path_is_resolver() || !name)
-        return false;
+	/* The one resolving task is never answered "hidden": its own walk would be
+	 * refused by this very table (see the block above sus_path_resolver).
+	 */
+	if (sus_path_is_resolver() || !name)
+		return false;
 
-    if (ino) {
-        sus_path_rule_facts_dirent(ino, name, &f);
-        if (f.matched) {
-            sus_path_view_fill(&v, SUS_PATH_FACE_DIRENT, ino, 0, 0, 0,
+	if (ino) {
+		sus_path_rule_facts_dirent(ino, name, &f);
+		if (f.matched) {
+			sus_path_view_fill(&v, SUS_PATH_FACE_DIRENT, ino, 0, 0, 0,
                                name, &f);
-            hidden = sus_path_decide_core(&v) == SUS_PATH_HIDE;
-        }
-    }
+			hidden = sus_path_decide_core(&v) == SUS_PATH_HIDE;
+		}
+	}
 
-    if (!hidden && hide_name[0])
-        hidden = !strcmp(name, hide_name);
+	if (!hidden && hide_name[0])
+		hidden = !strcmp(name, hide_name);
 
-    return hidden;
+	return hidden;
 }
 
 /* The same predicate as sus_path_is_hidden(), for the pre-emission layer in
- * sus_dirent.c.  no_extra does not gate it: it only suppresses the control node. */
+ * sus_dirent.c.  no_extra does not gate it: it only suppresses the control node.
+ */
 bool sus_path_dirent_hidden(u64 ino, const char *name)
 {
 
-    /* The "no rule, no work" short circuit sus_path_dirent_filter() opens with, for the same
-     * reason: without it every record of every listing takes this file's spinlock, even on a
-     * device that has no rules at all - and the pre-emission layer calls this once per record,
-     * where the post-hoc filter called it once per syscall. */
-    if (!READ_ONCE(sus_path_count) && !hide_name[0])
-        return false;
+	/* The "no rule, no work" short circuit sus_path_dirent_filter() opens with, for the same
+	 * reason: without it every record of every listing takes this file's spinlock, even on a
+	 * device that has no rules at all - and the pre-emission layer calls this once per record,
+	 * where the post-hoc filter called it once per syscall.
+	 */
+	if (!READ_ONCE(sus_path_count) && !hide_name[0])
+		return false;
 
-    return sus_path_is_hidden(ino, name);
+	return sus_path_is_hidden(ino, name);
 }
 
 /* ---- deferred resolution: upstream's CMD_SUSFS_ADD_SUS_PATH_LOOP ----
@@ -537,179 +588,187 @@ bool sus_path_dirent_hidden(u64 ino, const char *name)
 
 /* Basename of a registered path: what the getdents64 filter compares d_name against,
  * and what the table shows while the inode is unknown.  Stored paths never have a
- * trailing slash, so the text after the last '/' is the whole name. */
+ * trailing slash, so the text after the last '/' is the whole name.
+ */
 static void sus_path_basename(const char *path, char *dst, size_t size)
 {
-    const char *slash = strrchr(path, '/');
+	const char *slash = strrchr(path, '/');
 
-    if (slash && slash[1])
-        path = slash + 1;
-    strscpy(dst, path, size);
+	if (slash && slash[1])
+		path = slash + 1;
+	strscpy(dst, path, size);
 }
 
 static int sus_path_resolve_pending(void)
 {
-    char path[SUS_PATH_LEN];
-    unsigned int gen;
-    int budget = SUS_PATH_PENDING_BUDGET;
-    int resolved = 0;
+	char path[SUS_PATH_LEN];
+	unsigned int gen;
+	int budget = SUS_PATH_PENDING_BUDGET;
+	int resolved = 0;
 
-    if (READ_ONCE(sus_path_stopping) || !atomic_read(&sus_path_n_pending))
-        return 0;
-    /* trylock: the supercall must never block behind a pass sleeping in kern_path(). */
-    if (!mutex_trylock(&sus_path_pending_lock))
-        return 0;
-    if (READ_ONCE(sus_path_stopping)) {
-        mutex_unlock(&sus_path_pending_lock);
-        return 0;
-    }
-    atomic_inc(&sus_path_pend_passes);
+	if (READ_ONCE(sus_path_stopping) || !atomic_read(&sus_path_n_pending))
+		return 0;
+	/* trylock: the supercall must never block behind a pass sleeping in kern_path(). */
+	if (!mutex_trylock(&sus_path_pending_lock))
+		return 0;
+	if (READ_ONCE(sus_path_stopping)) {
+		mutex_unlock(&sus_path_pending_lock);
+		return 0;
+	}
+	atomic_inc(&sus_path_pend_passes);
 
-    /* Pass marker.  0 means "never attempted", so generation 0 is skipped. */
-    spin_lock(&sus_path_lock);
-    gen = ++sus_path_pass_gen;
-    if (!gen)
-        gen = ++sus_path_pass_gen;
-    spin_unlock(&sus_path_lock);
+	/* Pass marker.  0 means "never attempted", so generation 0 is skipped. */
+	spin_lock(&sus_path_lock);
+	gen = ++sus_path_pass_gen;
+	if (!gen)
+		gen = ++sus_path_pass_gen;
+	spin_unlock(&sus_path_lock);
 
-    while (budget-- > 0) {
-        struct sus_path_entry *e, *slot;
-        struct inode *inode = NULL;
-        const struct cred *saved;
-        const struct cred *borrowed = NULL;
-        struct path p;
-        char name[NAME_MAX + 1];
-        bool published = false;
-        bool have_path = false;
-        int rc;
+	while (budget-- > 0) {
+		struct sus_path_entry *e, *slot;
+		struct inode *inode = NULL;
+		const struct cred *saved;
+		const struct cred *borrowed = NULL;
+		struct path p;
+		char name[NAME_MAX + 1];
+		bool published = false;
+		bool have_path = false;
+		int rc;
 
-        path[0] = '\0';
-        spin_lock(&sus_path_lock);
-        slot = NULL;
-        list_for_each_entry(e, &sus_path_list, list) {
-            if (!e->inode && e->pass != gen) {
-                memcpy(path, e->path, e->path_len + 1);
-                e->pass = gen;
-                slot = e;
-                break;
-            }
-        }
-        spin_unlock(&sus_path_lock);
-        if (!slot)
-            break;              /* every pending rule was attempted */
+		path[0] = '\0';
+		spin_lock(&sus_path_lock);
+		slot = NULL;
+		list_for_each_entry(e, &sus_path_list, list) {
+			if (!e->inode && e->pass != gen) {
+				memcpy(path, e->path, e->path_len + 1);
+				e->pass = gen;
+				slot = e;
+				break;
+			}
+		}
+		spin_unlock(&sus_path_lock);
+		if (!slot)
+			break;              /* every pending rule was attempted */
 
-        name[0] = '\0';
+		name[0] = '\0';
 
-        /* Exempt THIS task only, for the walk's duration, and undo it immediately
-         * whatever the walk answers - every other process stays hidden throughout. */
-        WRITE_ONCE(sus_path_resolver, current);
-        saved = sus_path_override_creds(&borrowed);
-        rc = kern_path(path, LOOKUP_FOLLOW, &p);
-        have_path = !rc;
-        sus_path_revert_creds(saved, borrowed);
-        WRITE_ONCE(sus_path_resolver, NULL);
+		/* Exempt THIS task only, for the walk's duration, and undo it immediately
+		 * whatever the walk answers - every other process stays hidden throughout.
+		 */
+		WRITE_ONCE(sus_path_resolver, current);
+		saved = sus_path_override_creds(&borrowed);
+		rc = kern_path(path, LOOKUP_FOLLOW, &p);
+		have_path = !rc;
+		sus_path_revert_creds(saved, borrowed);
+		WRITE_ONCE(sus_path_resolver, NULL);
 
-        atomic_set(&sus_path_pend_last_rc, rc);
-        if (!rc) {
-            atomic_inc(&sus_path_pend_walks);
-            inode = d_inode(p.dentry);
-            if (inode) {
-                strscpy(name, p.dentry->d_name.name, sizeof(name));
-                ihold(inode);
-            }
-        } else if (rc != atomic_read(&sus_path_pend_logged_rc)) {
-            /* Report each distinct answer once: a rule that never resolves has to be
-             * distinguishable from a timer that never ran, and the rc (-ENOENT,
-             * -EACCES, -ENOTDIR) says which it is without logging the hidden path. */
-            atomic_set(&sus_path_pend_logged_rc, rc);
-            SUSFS_LOGI("sus_path: pending walk rc=%d (%d pending, pass %u)\n",
-                    rc, atomic_read(&sus_path_n_pending), gen);
-        }
+		atomic_set(&sus_path_pend_last_rc, rc);
+		if (!rc) {
+			atomic_inc(&sus_path_pend_walks);
+			inode = d_inode(p.dentry);
+			if (inode) {
+				strscpy(name, p.dentry->d_name.name, sizeof(name));
+				ihold(inode);
+			}
+		} else if (rc != atomic_read(&sus_path_pend_logged_rc)) {
+			/* Report each distinct answer once: a rule that never resolves has to be
+			 * distinguishable from a timer that never ran, and the rc (-ENOENT,
+			 * -EACCES, -ENOTDIR) says which it is without logging the hidden path.
+			 */
+			atomic_set(&sus_path_pend_logged_rc, rc);
+			SUSFS_LOGI("sus_path: pending walk rc=%d (%d pending, pass %u)\n",
+					rc, atomic_read(&sus_path_n_pending), gen);
+		}
 
-        /* The entry is re-found rather than used across the sleep: the table can be
-         * changed while we are away (another add, or module exit tearing it down), so
-         * only the path string is carried over - plus a pass marker no other pass can
-         * have set on a fresh entry. */
-        mutex_lock(&sus_path_lifecycle_lock);
-        spin_lock(&sus_path_lock);
-        slot = NULL;
-        list_for_each_entry(e, &sus_path_list, list) {
-            if (!sus_path_stopping && e->pass == gen && !e->inode &&
-                !strcmp(e->path, path)) {
-                slot = e;
-                break;
-            }
-        }
-        if (slot && inode && READ_ONCE(sus_path_lifetime_watch)) {
-            spin_unlock(&sus_path_lock);
-            rc = susfs_sb_watch_add(inode->i_sb);
-            if (rc)
-                atomic_set(&sus_path_pend_last_rc, rc);
-            spin_lock(&sus_path_lock);
-        }
-        if (slot && inode && !rc) {
-            slot->sb = inode->i_sb;
-            slot->dev = (u64)inode->i_sb->s_dev;
-            slot->ino = (u64)inode->i_ino;
-            strscpy(slot->name, name, sizeof(slot->name));
-            slot->inode = inode;
-            inode = NULL;               /* the table holds the reference now */
-            atomic_dec(&sus_path_n_pending);
-            resolved++;
-            published = true;
-            /* Relax INSIDE the section that owns `slot`.  `slot` is a raw pointer into the
-             * table, and sus_path_command()'s del/clear list_del() an entry under this lock
-             * but iput()+kfree() it OUTSIDE it and without sus_path_pending_lock, so
-             * touching `slot` after the unlock is a use-after-free write into freed memory
-             * (and into the freed entry's inode pointer with it).  The inode is ihold'ed
-             * here, so relaxing it needs no further lifetime argument. */
-            sus_path_relax_mode(slot);
-            /* Make do_readlinkat()'s gate true for this inode as well; see
-             * sus_path_inode_readlink().  Safe here: slot->inode is ihold'ed, and the
-             * copy table is an atomic-allocation spinlock, so nothing sleeps. */
-            if (sus_path_iop_arm(slot))
-                atomic_inc(&n_iop_arm_fail);
-        }
-        spin_unlock(&sus_path_lock);
-        mutex_unlock(&sus_path_lifecycle_lock);
+		/* The entry is re-found rather than used across the sleep: the table can be
+		 * changed while we are away (another add, or module exit tearing it down), so
+		 * only the path string is carried over - plus a pass marker no other pass can
+		 * have set on a fresh entry.
+		 */
+		mutex_lock(&sus_path_lifecycle_lock);
+		spin_lock(&sus_path_lock);
+		slot = NULL;
+		list_for_each_entry(e, &sus_path_list, list) {
+			if (!sus_path_stopping && e->pass == gen && !e->inode &&
+				!strcmp(e->path, path)) {
+				slot = e;
+				break;
+			}
+		}
+		if (slot && inode && READ_ONCE(sus_path_lifetime_watch)) {
+			spin_unlock(&sus_path_lock);
+			rc = susfs_sb_watch_add(inode->i_sb);
+			if (rc)
+				atomic_set(&sus_path_pend_last_rc, rc);
+			spin_lock(&sus_path_lock);
+		}
+		if (slot && inode && !rc) {
+			slot->sb = inode->i_sb;
+			slot->dev = (u64)inode->i_sb->s_dev;
+			slot->ino = (u64)inode->i_ino;
+			strscpy(slot->name, name, sizeof(slot->name));
+			slot->inode = inode;
+			inode = NULL;               /* the table holds the reference now */
+			atomic_dec(&sus_path_n_pending);
+			resolved++;
+			published = true;
+			/* Relax INSIDE the section that owns `slot`.  `slot` is a raw pointer into the
+			 * table, and sus_path_command()'s del/clear list_del() an entry under this lock
+			 * but iput()+kfree() it OUTSIDE it and without sus_path_pending_lock, so
+			 * touching `slot` after the unlock is a use-after-free write into freed memory
+			 * (and into the freed entry's inode pointer with it).  The inode is ihold'ed
+			 * here, so relaxing it needs no further lifetime argument.
+			 */
+			sus_path_relax_mode(slot);
+			/* Make do_readlinkat()'s gate true for this inode as well; see
+			 * sus_path_inode_readlink().  Safe here: slot->inode is ihold'ed, and the
+			 * copy table is an atomic-allocation spinlock, so nothing sleeps.
+			 */
+			if (sus_path_iop_arm(slot))
+				atomic_inc(&n_iop_arm_fail);
+		}
+		spin_unlock(&sus_path_lock);
+		mutex_unlock(&sus_path_lifecycle_lock);
 
-        if (inode) {
-            iput(inode);                /* the rule is gone, or already resolved */
-        } else if (!published && !rc) {
-            atomic_inc(&sus_path_pend_lost);    /* walk ok, nothing to publish */
-        }
-        if (have_path)
-            path_put(&p);
-    }
+		if (inode) {
+			iput(inode);                /* the rule is gone, or already resolved */
+		} else if (!published && !rc) {
+			atomic_inc(&sus_path_pend_lost);    /* walk ok, nothing to publish */
+		}
+		if (have_path)
+			path_put(&p);
+	}
 
-    if (resolved)
-        SUSFS_LOGI("sus_path: resolved %d pending rule(s), %d still unresolved\n",
-                resolved, atomic_read(&sus_path_n_pending));
+	if (resolved)
+		SUSFS_LOGI("sus_path: resolved %d pending rule(s), %d still unresolved\n",
+				resolved, atomic_read(&sus_path_n_pending));
 
-    mutex_unlock(&sus_path_pending_lock);
+	mutex_unlock(&sus_path_pending_lock);
 
-    /* This pass may have resolved the last pending rule, and nothing else will need the
-     * registering process' creds once none is left. */
-    sus_path_maybe_drop_caller_cred();
-    return resolved;
+	/* This pass may have resolved the last pending rule, and nothing else will need the
+	 * registering process' creds once none is left.
+	 */
+	sus_path_maybe_drop_caller_cred();
+	return resolved;
 }
 
 /* A rule was registered for a path that is not there yet: try once right away (an
  * earlier add in the same batch may be what made this rule necessary), then let the
  * timer keep trying.  Called from sus_path_supercall()'s task_work, i.e. process
- * context. */
+ * context.
+ */
 static void sus_path_pending_arm(void)
 {
-    if (READ_ONCE(sus_path_stopping) || !atomic_read(&sus_path_n_pending))
-        return;
+	if (READ_ONCE(sus_path_stopping) || !atomic_read(&sus_path_n_pending))
+		return;
 
-    sus_path_resolve_pending();
-    spin_lock(&sus_path_lock);
-    if (!sus_path_stopping && atomic_read(&sus_path_n_pending)) {
-        atomic_set(&sus_path_pending_tries, 0);
-        schedule_delayed_work(&sus_path_pending_wq, SUS_PATH_PENDING_RETRY_S * HZ);
-    }
-    spin_unlock(&sus_path_lock);
+	sus_path_resolve_pending();
+	spin_lock(&sus_path_lock);
+	if (!sus_path_stopping && atomic_read(&sus_path_n_pending)) {
+		atomic_set(&sus_path_pending_tries, 0);
+		schedule_delayed_work(&sus_path_pending_wq, SUS_PATH_PENDING_RETRY_S * HZ);
+	}
+	spin_unlock(&sus_path_lock);
 }
 
 /* Retry timer, bounded on purpose: upstream's equivalent runs once per app spawn (a
@@ -717,32 +776,33 @@ static void sus_path_pending_arm(void)
  * appears must not keep it alive forever.  A tick that cannot resolve anything is not
  * silent: the walk's own rc is logged once per distinct value by
  * sus_path_resolve_pending(), and hide_list carries the pass/tick/walk counters, so
- * "the timer never ran" and "the walk keeps failing" are told apart without guessing. */
+ * "the timer never ran" and "the walk keeps failing" are told apart without guessing.
+ */
 static void sus_path_pending_work(struct work_struct *w)
 {
-    int resolved;
+	int resolved;
 
-    if (READ_ONCE(sus_path_stopping))
-        return;
-    atomic_inc(&sus_path_pend_ticks);
-    resolved = sus_path_resolve_pending();
+	if (READ_ONCE(sus_path_stopping))
+		return;
+	atomic_inc(&sus_path_pend_ticks);
+	resolved = sus_path_resolve_pending();
 
-    if (!atomic_read(&sus_path_n_pending))
-        return;                 /* every rule has its inode now */
+	if (!atomic_read(&sus_path_n_pending))
+		return;                 /* every rule has its inode now */
 
-    if (resolved > 0)
-        atomic_set(&sus_path_pending_tries, 0);     /* progress: keep trying */
+	if (resolved > 0)
+		atomic_set(&sus_path_pending_tries, 0);     /* progress: keep trying */
 
-    if (atomic_inc_return(&sus_path_pending_tries) > SUS_PATH_PENDING_TRIES) {
-        SUSFS_LOGI("sus_path: %d rule(s) still pending after %d retries (last walk rc=%d) - retry timer stops; they hide nothing until they resolve, the next add tries again\n",
-                atomic_read(&sus_path_n_pending), SUS_PATH_PENDING_TRIES,
-                atomic_read(&sus_path_pend_last_rc));
-        return;
-    }
-    spin_lock(&sus_path_lock);
-    if (!sus_path_stopping && atomic_read(&sus_path_n_pending))
-        schedule_delayed_work(&sus_path_pending_wq, SUS_PATH_PENDING_RETRY_S * HZ);
-    spin_unlock(&sus_path_lock);
+	if ((unsigned int)atomic_inc_return(&sus_path_pending_tries) > SUS_PATH_PENDING_TRIES) {
+		SUSFS_LOGI("sus_path: %d rule(s) still pending after %d retries (last walk rc=%d) - retry timer stops; they hide nothing until they resolve, the next add tries again\n",
+				atomic_read(&sus_path_n_pending), SUS_PATH_PENDING_TRIES,
+				atomic_read(&sus_path_pend_last_rc));
+		return;
+	}
+	spin_lock(&sus_path_lock);
+	if (!sus_path_stopping && atomic_read(&sus_path_n_pending))
+		schedule_delayed_work(&sus_path_pending_wq, SUS_PATH_PENDING_RETRY_S * HZ);
+	spin_unlock(&sus_path_lock);
 }
 
 /* ---------------------------------------------------------------------------
@@ -755,7 +815,8 @@ static void sus_path_pending_work(struct work_struct *w)
  * inode_permission (open/exec/chmod/truncate/chdir/readdir/...).  Matching on the inode pointer
  * covers '//', './', relative paths, symlinks (followed), hard links, bind mounts and
  * /proc/self/root/...; unlink/rename operate on the PARENT's inode, hence the name-based hooks.
- * ------------------------------------------------------------------------- */
+ * -------------------------------------------------------------------------
+ */
 
 /* Every replacement in this file is registered with KSU_LSM_HOOK_INSERT and can only
  * ADD a denial - it can never suppress another LSM.
@@ -775,7 +836,8 @@ static void sus_path_pending_work(struct work_struct *w)
  * "nothing was displaced" from jumping to NULL rather than answering "no opinion".  The failure
  * the old shape of this file had to avoid stays the one to avoid here too: losing the original is
  * FAIL OPEN in the worst place - an operation SELinux denies allowed while every rule still
- * looked installed. */
+ * looked installed.
+ */
 static int sus_path_inode_getattr(const struct path *path);
 static int sus_path_inode_permission(struct inode *inode, int mask);
 static int sus_path_lsm_readlink(struct dentry *dentry);
@@ -785,7 +847,8 @@ static int sus_path_lsm_readlink(struct dentry *dentry);
  * hashes.  A mismatched signature panics, and __nocfi panics just as hard because
  * the function then emits no hash at all.  These assertions turn any mistake into
  * a build failure instead of a reboot.  NOTE: the address-of is required -
- * typeof(fn) is the function type while the hook field is a function pointer. */
+ * typeof(fn) is the function type while the hook field is a function pointer.
+ */
 #define LSM_HOOK_FN_TYPE(member) typeof(((union security_list_options *)0)->member)
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -816,31 +879,34 @@ static int sus_path_lsm_readlink(struct dentry *dentry);
  * (see lsm_hook.c), so each replacement needs a decision function for the probe to call.
  * The call names the replacement directly - not through a cast - so kCFI sees exactly the
  * type the static_asserts below proved correct, and the argument registers are handed over
- * unchanged.  `name` only exists to keep the generated symbol short. */
+ * unchanged.  `name` only exists to keep the generated symbol short.
+ */
 #define SUS_PATH_KPROBE(name, fn, ...)                                                  \
-    static int sus_path_kp_##name(struct ksu_lsm_hook *hook, struct pt_regs *regs)      \
-    {                                                                                   \
-        (void)hook;                                                                     \
-        return fn(__VA_ARGS__);                                                         \
-    }
+	static int sus_path_kp_##name(struct ksu_lsm_hook *hook, struct pt_regs *regs)      \
+	{                                                                                   \
+		(void)hook;                                                                     \
+		return fn(__VA_ARGS__);                                                         \
+	}
 /* Probe the LSM implementation, not the dispatcher.  With FULL LTO the small security_*
  * dispatchers are inlined into every caller, so the out-of-line copy survives only because it
  * has external linkage and a probe on it arms and then never fires (measured: 11 of 14 on a
  * 5.15 Samsung image).  The dispatch loop that gets inlined ends in an indirect call to the
  * LSM implementation, and LTO cannot inline that away - selinux_<member> is always reached.
  * The decision function is unchanged; only the registers it reads are, and those are written
- * at the SUS_PATH_KPROBE site. */
+ * at the SUS_PATH_KPROBE site.
+ */
 #define SUS_PATH_LSM_INSERT_AT(member, probe, replacement_fn, name)                      \
-    KSU_LSM_HOOK_INSERT_KPROBE_AT(member, probe, replacement_fn, sus_path_kp_##name)
+	KSU_LSM_HOOK_INSERT_KPROBE_AT(member, probe, replacement_fn, sus_path_kp_##name)
 #define SUS_PATH_LSM_INSERT(member, replacement_fn, name)                               \
-    KSU_LSM_HOOK_INSERT_KPROBE(member, replacement_fn, sus_path_kp_##name)
+	KSU_LSM_HOOK_INSERT_KPROBE(member, replacement_fn, sus_path_kp_##name)
 #else
 #define SUS_PATH_LSM_INSERT(member, replacement_fn, name)                               \
-    KSU_LSM_HOOK_INSERT(member, replacement_fn)
+	KSU_LSM_HOOK_INSERT(member, replacement_fn)
 /* Nothing is probed on this build - the hook list itself is patched - so the caller is
- * irrelevant and the extra argument is ignored. */
+ * irrelevant and the extra argument is ignored.
+ */
 #define SUS_PATH_LSM_INSERT_AT(member, probe, replacement_fn, name)                     \
-    KSU_LSM_HOOK_INSERT(member, replacement_fn)
+	KSU_LSM_HOOK_INSERT(member, replacement_fn)
 #endif
 
 static_assert(__builtin_types_compatible_p(LSM_HOOK_FN_TYPE(inode_getattr),
@@ -863,7 +929,8 @@ static_assert(__builtin_types_compatible_p(LSM_HOOK_FN_TYPE(inode_readlink),
  * security_inode_link(old_dentry, dir, new_dentry).  Upstream does this earlier, inside namei, which
  * also covers a parent directory that itself denies the caller; being after DAC is enough for the case
  * that matters here (a writable parent).  The create family (inode_create/mkdir/mknod/symlink) is
- * deliberately not here: the target does not exist yet, so there is no inode to match against. */
+ * deliberately not here: the target does not exist yet, so there is no inode to match against.
+ */
 static int sus_path_inode_unlink(struct inode *dir, struct dentry *dentry);
 static int sus_path_inode_rmdir(struct inode *dir, struct dentry *dentry);
 static int sus_path_inode_rename(struct inode *old_dir, struct dentry *old_dentry,
@@ -916,7 +983,8 @@ static struct ksu_lsm_hook sus_path_link_hook =
  * chmod/chown/truncate/utimes; inode_getxattr/_listxattr and inode_setxattr/_removexattr for the xattr
  * calls; path_notify for inotify_add_watch and fanotify_mark.  inode_setattr is the one that also
  * closes the error-code leak: without it an app got EPERM or EACCES from the owner check, which says
- * the file exists. */
+ * the file exists.
+ */
 /* ---- the setxattr/removexattr FIRST argument, per kernel version ----
  *
  * These two are the only hooks here whose first parameter is not a dentry/inode/path: it is the
@@ -936,7 +1004,8 @@ static struct ksu_lsm_hook sus_path_link_hook =
  * LTS-frozen and keeps the dentry/iattr pair) - which is why the setattr replacement has its own
  * gate below (SUS_SETATTR_MNT_ID_DECL/ARG, >= 6.12) rather than sharing this one: the version
  * boundary is not the same, and a hook declared with the wrong shape is a kCFI panic at load
- * time, not a warning. */
+ * time, not a warning.
+ */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
 #define SUS_XATTR_MNT_ID_DECL	struct mnt_idmap *idmap,
 #define SUS_XATTR_MNT_ID_TYPE	struct mnt_idmap *,
@@ -1007,7 +1076,8 @@ static struct ksu_lsm_hook sus_path_link_hook =
  * One trampoline per hook member, because each has to be called through its own prototype
  * (and the two idmap arguments are version-dependent, hence the DECL/ARG macros); the macro
  * only saves repeating the cast and the two attributes.  tools/cfi_sites.py asserts on the
- * built .ko that no other function in this module carries a checked call. */
+ * built .ko that no other function in this module carries a checked call.
+ */
 #define SUS_LSM_ORIG_CALL(member, ...)						\
 	static __nocfi noinline int sus_path_orig_##member(			\
 		LSM_HOOK_FN_TYPE(member) fn, __VA_ARGS__)
@@ -1182,17 +1252,30 @@ static struct ksu_lsm_hook sus_path_readlink_hook =
 static atomic_t n_enoent_getattr = ATOMIC_INIT(0);
 static atomic_t n_enoent_perm = ATOMIC_INIT(0);
 
-/* Store the registered path without a trailing slash, so "path/" and "path" both match
- * "path" and "path/child". */
+/* Normalise a registered path into @dst: trailing slashes dropped so "path/" and "path" both
+ * match "path" and "path/child".  Returns the length, or -1 when the path does not fit
+ * @dst_size bytes including the NUL.  Truncating instead would make two different long paths
+ * share one key and silently replace each other.
+ */
+static int sus_path_norm_path(const char *path, char *dst, size_t dst_size)
+{
+	size_t n;
+
+	if (!path || !*path)
+		return -1;
+	n = strnlen(path, dst_size);
+	while (n > 1 && path[n - 1] == '/')
+		n--;
+	if (n >= dst_size)
+		return -1;
+	memcpy(dst, path, n);
+	dst[n] = '\0';
+	return (int)n;
+}
+
 static void sus_path_entry_set_path(struct sus_path_entry *e, const char *path)
 {
-    size_t n = strnlen(path, SUS_PATH_LEN - 1);
-
-    while (n > 1 && path[n - 1] == '/')
-        n--;
-    memcpy(e->path, path, n);
-    e->path[n] = '\0';
-    e->path_len = (unsigned int)n;
+	e->path_len = (unsigned int)sus_path_norm_path(path, e->path, sizeof(e->path));
 }
 
 /*
@@ -1227,128 +1310,194 @@ static void sus_path_entry_set_path(struct sus_path_entry *e, const char *path)
  * with dev 1048754 against the main /proc's 20), so their identity is (filesystem type, i_ino) -
  * procfs numbers come from a global allocator (proc_alloc_inum), so that pair can only be this
  * module's node while it is loaded.  Ordinary rules do not get that tier: across two mounts of one
- * type the same number can stand for two different files. */
+ * type the same number can stand for two different files.
+ */
 static atomic_t n_identity_hits = ATOMIC_INIT(0);
+
+/* The last few app opens that reached the filter and matched no rule.
+ *
+ * This exists for /sdcard.  An app's open there crosses a FUSE mount, and the question that
+ * decides whether a rule can work at all is whether the inode the app sees carries the same
+ * (dev, ino) as the inode the rule was registered from - the rules print their own dev/ino,
+ * so comparing the two answers it.  It is a ring rather than a log: the open that matters is
+ * the one taken right before the node is read, so the newest entries are the ones worth
+ * keeping, and a fixed ring stays off the open path in cost.
+ *
+ * Gated on "a plain app uid" rather than susfs_is_current_proc_umounted_app(): the question
+ * is what an app's own open looks like, and an image without KernelSU profiles answers the
+ * umount question with no for every uid, which would silence this exactly when a rule looks
+ * broken.
+ */
+#define SUS_PATH_MISS_SAMPLES 4
+
+struct sus_path_miss_sample {
+	u64 dev;
+	u64 ino;
+	uid_t uid;
+	const char *type;
+};
+
+static struct sus_path_miss_sample sus_path_miss[SUS_PATH_MISS_SAMPLES];
+/* FUSE keeps a slot of its own: a per-app FUSE mount is the one case where the rule's object and
+ * the object the app opened belong to different filesystems, and mixed into the ring that sample
+ * is the first one overwritten.
+ */
+static struct sus_path_miss_sample sus_path_miss_fuse;
+static atomic_t n_app_miss_ring = ATOMIC_INIT(0);
+static atomic_t n_app_miss_fuse = ATOMIC_INIT(0);
+
+/* s_type->name is a literal owned by the filesystem, so holding the pointer is safe. */
+static void sus_path_note_app_miss(struct inode *inode)
+{
+	struct sus_path_miss_sample *rec;
+	int slot;
+
+	if (!READ_ONCE(sus_path_user_count) || current_uid().val < 10000)
+		return;
+	if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+		atomic_inc(&n_app_miss_fuse);
+		rec = &sus_path_miss_fuse;
+	} else {
+		slot = (int)(((unsigned int)atomic_inc_return(&n_app_miss_ring) - 1) %
+                     SUS_PATH_MISS_SAMPLES);
+		rec = &sus_path_miss[slot];
+	}
+	rec->dev = (u64)inode->i_sb->s_dev;
+	rec->ino = (u64)inode->i_ino;
+	WRITE_ONCE(rec->uid, current_uid().val);
+	/* Published last: a reader that finds a type sees a complete record, and one that finds
+	 * none skips the slot instead of printing half of one open next to half of another.
+	 */
+	smp_store_release(&rec->type, inode->i_sb->s_type->name);
+}
 
 static void sus_path_view_fill(struct sus_path_view *v, enum sus_path_face face,
                                u64 ino, u64 dev, uid_t uid, u32 magic,
                                const char *name,
                                const struct sus_path_rule_facts *f)
 {
-    memset(v, 0, sizeof(*v));
-    v->face = face;
-    v->ino = ino;
-    v->s_dev = dev;
-    v->i_uid = uid;
-    v->sb_magic = magic;
-    if (name)
-        strscpy(v->name, name, sizeof(v->name));
-    v->pending = f->pending;
-    v->user_rules_present = READ_ONCE(sus_path_user_count) > 0;
-    v->rule_matched = f->matched;
-    v->self_protect = f->self_protect;
-    v->user_rule = f->user_rule;
-    v->caller_uid = current_uid().val;
-    v->caller_is_app = susfs_is_current_proc_umounted_app();
-    v->caller_is_su = susfs_control_visible();
-    v->hide_from_apps = sus_path_hide_from_apps();
-    v->control_visible = susfs_control_visible();
+	memset(v, 0, sizeof(*v));
+	v->face = face;
+	v->ino = ino;
+	v->s_dev = dev;
+	v->i_uid = uid;
+	v->sb_magic = magic;
+	if (name)
+		strscpy(v->name, name, sizeof(v->name));
+	v->pending = f->pending;
+	v->user_rules_present = READ_ONCE(sus_path_user_count) > 0;
+	v->rule_matched = f->matched;
+	v->self_protect = f->self_protect;
+	v->user_rule = f->user_rule;
+	v->caller_uid = current_uid().val;
+	v->caller_is_app = susfs_is_current_proc_umounted_app();
+	v->caller_filter_enabled = susfs_spuid_ready();
+	if (v->caller_filter_enabled) {
+		rcu_read_lock();
+		v->caller_allowed = susfs_is_uid_allowed_for_sus_path(v->caller_uid);
+		rcu_read_unlock();
+	}
+	v->hide_from_apps = sus_path_hide_from_apps();
+	v->control_visible = susfs_control_visible();
 }
 
 int sus_path_rule_facts_inode(struct inode *inode,
                               struct sus_path_rule_facts *facts)
 {
-    struct sus_path_entry *e;
-    u64 dev;
+	struct sus_path_entry *e;
+	u64 dev;
 
-    if (!facts)
-        return -EINVAL;
-    memset(facts, 0, sizeof(*facts));
-    if (!inode || !READ_ONCE(sus_path_count))
-        return 0;
-    dev = (u64)inode->i_sb->s_dev;
+	if (!facts)
+		return -EINVAL;
+	memset(facts, 0, sizeof(*facts));
+	if (!inode || !READ_ONCE(sus_path_count))
+		return 0;
+	dev = (u64)inode->i_sb->s_dev;
 
-    spin_lock(&sus_path_lock);
-    list_for_each_entry(e, &sus_path_list, list) {
-        bool hit = false, identity = false;
+	spin_lock(&sus_path_lock);
+	list_for_each_entry(e, &sus_path_list, list) {
+		bool hit = false, identity = false;
 
-        if (e->inode == inode) {
-            hit = true;
-        } else if (e->ino && e->ino == (u64)inode->i_ino) {
-            if (e->dev == dev) {
-                hit = true;
-                identity = true;
-            } else if (e->self_protect && e->inode &&
+		if (e->inode == inode) {
+			hit = true;
+		} else if (e->ino && e->ino == (u64)inode->i_ino) {
+			if (e->dev == dev) {
+				hit = true;
+				identity = true;
+			} else if (e->self_protect && e->inode &&
                        e->inode->i_sb->s_type == inode->i_sb->s_type) {
-                hit = true;
-                identity = true;
-            }
-        }
-        if (!hit)
-            continue;
-        facts->matched = true;
-        facts->by_identity |= identity;
-        if (e->self_protect)
-            facts->self_protect = true;
-        else
-            facts->user_rule = true;
-        if (!e->inode)
-            facts->pending = true;
-    }
-    spin_unlock(&sus_path_lock);
-    return 0;
+				hit = true;
+				identity = true;
+			}
+		}
+		if (!hit)
+			continue;
+		facts->matched = true;
+		facts->by_identity |= identity;
+		if (e->self_protect)
+			facts->self_protect = true;
+		else
+			facts->user_rule = true;
+		if (!e->inode)
+			facts->pending = true;
+	}
+	spin_unlock(&sus_path_lock);
+	return 0;
 }
 
 int sus_path_rule_facts_dirent(u64 ino, const char *name,
                                struct sus_path_rule_facts *facts)
 {
-    struct sus_path_entry *e;
+	struct sus_path_entry *e;
 
-    if (!facts)
-        return -EINVAL;
-    memset(facts, 0, sizeof(*facts));
-    if (!ino || !name || !READ_ONCE(sus_path_count))
-        return 0;
+	if (!facts)
+		return -EINVAL;
+	memset(facts, 0, sizeof(*facts));
+	if (!ino || !name || !READ_ONCE(sus_path_count))
+		return 0;
 
-    spin_lock(&sus_path_lock);
-    list_for_each_entry(e, &sus_path_list, list) {
-        if (!e->ino || e->ino != ino || strcmp(e->name, name))
-            continue;
-        facts->matched = true;
-        if (e->self_protect)
-            facts->self_protect = true;
-        else
-            facts->user_rule = true;
-        if (!e->inode)
-            facts->pending = true;
-    }
-    spin_unlock(&sus_path_lock);
-    return 0;
+	spin_lock(&sus_path_lock);
+	list_for_each_entry(e, &sus_path_list, list) {
+		if (!e->ino || e->ino != ino || strcmp(e->name, name))
+			continue;
+		facts->matched = true;
+		if (e->self_protect)
+			facts->self_protect = true;
+		else
+			facts->user_rule = true;
+		if (!e->inode)
+			facts->pending = true;
+	}
+	spin_unlock(&sus_path_lock);
+	return 0;
 }
 
 static bool sus_path_inode_hidden(struct inode *inode)
 {
-    struct sus_path_rule_facts f;
-    struct sus_path_view v;
+	struct sus_path_rule_facts f;
+	struct sus_path_view v;
 
-    if (!inode || !READ_ONCE(sus_path_count))
-        return false;
+	if (!inode || !READ_ONCE(sus_path_count))
+		return false;
 
-    /* See sus_path_resolver: the resolving task must not be answered by its own table,
-     * or its walk of that very path is refused. */
-    if (sus_path_is_resolver())
-        return false;
+	/* See sus_path_resolver: the resolving task must not be answered by its own table,
+	 * or its walk of that very path is refused.
+	 */
+	if (sus_path_is_resolver())
+		return false;
 
-    sus_path_rule_facts_inode(inode, &f);
-    if (!f.matched)
-        return false;
-    if (f.by_identity)
-        atomic_inc(&n_identity_hits);
+	sus_path_rule_facts_inode(inode, &f);
+	if (!f.matched) {
+		sus_path_note_app_miss(inode);
+		return false;
+	}
+	if (f.by_identity)
+		atomic_inc(&n_identity_hits);
 
-    sus_path_view_fill(&v, SUS_PATH_FACE_INODE, (u64)inode->i_ino,
+	sus_path_view_fill(&v, SUS_PATH_FACE_INODE, (u64)inode->i_ino,
                        (u64)inode->i_sb->s_dev, inode->i_uid.val,
                        inode->i_sb->s_magic, NULL, &f);
-    return sus_path_decide_core(&v) == SUS_PATH_HIDE;
+	return sus_path_decide_core(&v) == SUS_PATH_HIDE;
 }
 
 /* The same decision, published for the layers that hold the inode the kernel resolved instead
@@ -1359,146 +1508,154 @@ static bool sus_path_inode_hidden(struct inode *inode)
  * or mount in between points it somewhere else, which is the TOCTOU this whole layer exists to
  * avoid - and the string is not even available without reading the caller's registers.
  * One implementation, so the O_PATH answer cannot drift from what
- * inode_getattr/inode_permission answer. */
+ * inode_getattr/inode_permission answer.
+ */
 bool sus_path_inode_hidden_public(struct inode *inode)
 {
-    return sus_path_inode_hidden(inode);
+	return sus_path_inode_hidden(inode);
 }
 
 bool sus_path_hide_from_apps(void)
 {
-    return hide_from_apps != 0;
+	return hide_from_apps != 0;
 }
 
 /* D-side facts for the create gate.  The view has already resolved the target, so
  * the identity is (dev, ino) - the same key sus_path_inode_hidden() uses.  The
  * caller/self-protect gate is deliberately not applied here: that is the L layer's
- * job, and D must not read creds. */
+ * job, and D must not read creds.
+ */
 int sus_path_rule_match(const struct susfs_create_view *v,
-                        struct sus_path_match *out)
+						struct sus_path_match *out)
 {
-    struct sus_path_entry *e;
+	struct sus_path_entry *e;
 
-    if (!v || !out)
-        return -EINVAL;
-    memset(out, 0, sizeof(*out));
-    if (!READ_ONCE(sus_path_count))
-        return 0;
+	if (!v || !out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (!READ_ONCE(sus_path_count))
+		return 0;
 
-    spin_lock(&sus_path_lock);
-    if (!v->ino || !v->s_dev) {
-        /* An absent target has no inode; only pending path rules can answer.
-         * Match the full path so a same-named file in another directory cannot
-         * inherit the rule. */
-        if (!v->path[0]) {
-            spin_unlock(&sus_path_lock);
-            return 0;
-        }
-        list_for_each_entry(e, &sus_path_list, list) {
-            if (e->inode || !e->path[0] || strcmp(e->path, v->path))
-                continue;
-            out->rule_matched = true;
-            out->pending = true;
-            if (e->self_protect)
-                out->self_protect = true;
-            else
-                out->ordinary_rule = true;
-        }
-        spin_unlock(&sus_path_lock);
-        return 0;
-    }
-    list_for_each_entry(e, &sus_path_list, list) {
-        if (!e->inode || !e->ino)
-            continue;
-        if (e->dev != v->s_dev || e->ino != v->ino)
-            continue;
-        out->rule_matched = true;
-        if (e->self_protect)
-            out->self_protect = true;
-        else
-            out->ordinary_rule = true;
-    }
-    spin_unlock(&sus_path_lock);
-    return 0;
+	spin_lock(&sus_path_lock);
+	if (!v->ino || !v->s_dev) {
+		/* An absent target has no inode; only pending path rules can answer.
+		 * Match the full path so a same-named file in another directory cannot
+		 * inherit the rule.
+		 */
+		if (!v->path[0]) {
+			spin_unlock(&sus_path_lock);
+			return 0;
+		}
+		list_for_each_entry(e, &sus_path_list, list) {
+			if (e->inode || !e->path[0] || strcmp(e->path, v->path))
+				continue;
+			out->rule_matched = true;
+			out->pending = true;
+			if (e->self_protect)
+				out->self_protect = true;
+			else
+				out->ordinary_rule = true;
+		}
+		spin_unlock(&sus_path_lock);
+		return 0;
+	}
+	list_for_each_entry(e, &sus_path_list, list) {
+		if (!e->inode || !e->ino)
+			continue;
+		if (e->dev != v->s_dev || e->ino != v->ino)
+			continue;
+		out->rule_matched = true;
+		if (e->self_protect)
+			out->self_protect = true;
+		else
+			out->ordinary_rule = true;
+	}
+	spin_unlock(&sus_path_lock);
+	return 0;
 }
 
 /* Whether any rule is live right now.  The create-family entries run for every
  * mkdirat/symlinkat/mknodat/linkat on the system, so they test this before they resolve a
  * path: an empty table costs one load instead of a lookup, and deleting the last rule takes
- * that cost away again. */
+ * that cost away again.
+ */
 bool sus_path_rules_present(void)
 {
-    return READ_ONCE(sus_path_count) > 0;
+	return READ_ONCE(sus_path_count) > 0;
 }
 
 /* The create-family fast path only cares about operator rules.  Self-protect entries keep the
  * module's own /proc nodes invisible, but they must not turn every create syscall into a path
- * lookup. */
+ * lookup.
+ */
 bool sus_path_user_rules_present(void)
 {
-    return READ_ONCE(sus_path_user_count) > 0 ||
+	return READ_ONCE(sus_path_user_count) > 0 ||
            atomic_read(&sus_path_n_pending) > 0;
 }
 
 static int sus_path_inode_getattr(const struct path *path)
 {
-    struct inode *inode;
+	struct inode *inode;
 
-    if (path && path->dentry) {
-        inode = d_inode(path->dentry);
-        if (sus_path_inode_hidden(inode)) {
-            atomic_inc(&n_enoent_getattr);
-            return -ENOENT;
-        }
-    }
-    /* Not hidden: no opinion.  Below 6.12 the chain continues into SELinux, whose answer (and its
-     * AVC record) is what the caller gets; from 6.12 on SELinux's own slot for this member is the
-     * one this hook took over, so its decision is run here instead (SUS_LSM_PASS_ORIG) - same
-     * answer, same AVC record, just no longer by returning 0. */
-    SUS_LSM_PASS_ORIG(sus_path_getattr_hook, inode_getattr, path);
-    return 0;
+	if (path && path->dentry) {
+		inode = d_inode(path->dentry);
+		if (sus_path_inode_hidden(inode)) {
+			atomic_inc(&n_enoent_getattr);
+			return -ENOENT;
+		}
+	}
+	/* Not hidden: no opinion.  Below 6.12 the chain continues into SELinux, whose answer (and its
+	 * AVC record) is what the caller gets; from 6.12 on SELinux's own slot for this member is the
+	 * one this hook took over, so its decision is run here instead (SUS_LSM_PASS_ORIG) - same
+	 * answer, same AVC record, just no longer by returning 0.
+	 */
+	SUS_LSM_PASS_ORIG(sus_path_getattr_hook, inode_getattr, path);
+	return 0;
 }
 
 static int sus_path_inode_permission(struct inode *inode, int mask)
 {
-    if (sus_path_inode_hidden(inode)) {
-        atomic_inc(&n_enoent_perm);
-        return -ENOENT;
-    }
-    /* Not hidden: 0, so SELinux still decides.  This matters most here: for an RCU walk
-     * SELinux answers -ECHILD and the ref-walk retry in inode_permission() depends on
-     * that answer reaching the caller unchanged - which from 6.12 makes the pass-through
-     * below mandatory rather than optional, because that answer is no longer produced by
-     * somebody else down the chain. */
-    SUS_LSM_PASS_ORIG(sus_path_perm_hook, inode_permission, inode, mask);
-    return 0;
+	if (sus_path_inode_hidden(inode)) {
+		atomic_inc(&n_enoent_perm);
+		return -ENOENT;
+	}
+	/* Not hidden: 0, so SELinux still decides.  This matters most here: for an RCU walk
+	 * SELinux answers -ECHILD and the ref-walk retry in inode_permission() depends on
+	 * that answer reaching the caller unchanged - which from 6.12 makes the pass-through
+	 * below mandatory rather than optional, because that answer is no longer produced by
+	 * somebody else down the chain.
+	 */
+	SUS_LSM_PASS_ORIG(sus_path_perm_hook, inode_permission, inode, mask);
+	return 0;
 }
 
 /* Shared counter: the name-based ops answer one question, and the interesting fact is
- * that they fire at all. */
+ * that they fire at all.
+ */
 static atomic_t n_enoent_nameop = ATOMIC_INIT(0);
 
 /* A negative dentry has no inode, which is exactly the "not hidden" answer. */
 static bool sus_path_dentry_hidden(const struct dentry *dentry)
 {
-    struct inode *inode;
+	struct inode *inode;
 
-    if (!dentry)
-        return false;
-    inode = d_inode(dentry);
-    return inode && sus_path_inode_hidden(inode);
+	if (!dentry)
+		return false;
+	inode = d_inode(dentry);
+	return inode && sus_path_inode_hidden(inode);
 }
 
 /* Answer readlinkat here, before vfs_readlink() and SELinux's EACCES. */
 static atomic_t n_enoent_readlink_lsm = ATOMIC_INIT(0);
 static int sus_path_lsm_readlink(struct dentry *dentry)
 {
-    if (sus_path_dentry_hidden(dentry)) {
-        atomic_inc(&n_enoent_readlink_lsm);
-        return -ENOENT;
-    }
-    SUS_LSM_PASS_ORIG(sus_path_readlink_hook, inode_readlink, dentry);
-    return 0;
+	if (sus_path_dentry_hidden(dentry)) {
+		atomic_inc(&n_enoent_readlink_lsm);
+		return -ENOENT;
+	}
+	SUS_LSM_PASS_ORIG(sus_path_readlink_hook, inode_readlink, dentry);
+	return 0;
 }
 
 /* ---- readlink: the one face gated on i_op ----
@@ -1520,258 +1677,269 @@ static int sus_path_lsm_readlink(struct dentry *dentry)
  *
  * The copy is shared per original i_op and lives as long as the module, so there is no
  * per-inode lifetime to manage: the inode's field simply reverts to the original (or is
- * freed with the inode) and nothing dangles. */
+ * freed with the inode) and nothing dangles.
+ */
 
 static atomic_t n_enoent_readlink = ATOMIC_INIT(0);
 
 struct sus_path_iops {
-    struct list_head list;
-    const struct inode_operations *orig;
-    struct inode_operations copy;
+	struct list_head list;
+	const struct inode_operations *orig;
+	struct inode_operations copy;
 };
 
 static LIST_HEAD(sus_path_iops_list);
 /* A spinlock, not a mutex: the lookup below runs from readlink(2), which may not sleep,
  * and the arm path below runs from inside sus_path_lock's section during a pending
  * resolution.  Allocation is GFP_ATOMIC for the same reason - it happens once per file
- * system that carries a registered path. */
+ * system that carries a registered path.
+ */
 static DEFINE_SPINLOCK(sus_path_iops_lock);
 
 /* An indirect call into the kernel panics on a CFI mismatch instead of failing, so it
- * carries the same __nocfi noinline treatment as SUS_LSM_ORIG_CALL. */
+ * carries the same __nocfi noinline treatment as SUS_LSM_ORIG_CALL.
+ */
 static __nocfi noinline int sus_path_call_orig_readlink(const struct inode_operations *orig,
 							struct dentry *dentry,
 							char __user *buf, int buflen)
 {
-    return orig->readlink(dentry, buf, buflen);
+	return orig->readlink(dentry, buf, buflen);
 }
 
 /* Find the original i_op behind one of our copies (NULL if it is not ours).  The list
- * is as long as the number of distinct file systems that carry a registered path. */
+ * is as long as the number of distinct file systems that carry a registered path.
+ */
 static const struct inode_operations *sus_path_iops_orig_of(const struct inode_operations *copy)
 {
-    struct sus_path_iops *fi;
-    const struct inode_operations *orig = NULL;
-    unsigned long flags;
+	struct sus_path_iops *fi;
+	const struct inode_operations *orig = NULL;
+	unsigned long flags;
 
-    if (!copy)
-        return NULL;
-    spin_lock_irqsave(&sus_path_iops_lock, flags);
-    list_for_each_entry(fi, &sus_path_iops_list, list) {
-        if (&fi->copy == copy) {
-            orig = fi->orig;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&sus_path_iops_lock, flags);
-    return orig;
+	if (!copy)
+		return NULL;
+	spin_lock_irqsave(&sus_path_iops_lock, flags);
+	list_for_each_entry(fi, &sus_path_iops_list, list) {
+		if (&fi->copy == copy) {
+			orig = fi->orig;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&sus_path_iops_lock, flags);
+	return orig;
 }
 
 static int sus_path_inode_readlink(struct dentry *dentry, char __user *buf, int buflen)
 {
-    struct inode *inode = d_inode(dentry);
-    const struct inode_operations *orig;
+	struct inode *inode = d_inode(dentry);
+	const struct inode_operations *orig;
 
-    if (sus_path_inode_hidden(inode)) {
-        atomic_inc(&n_enoent_readlink);
-        return -ENOENT;
-    }
+	if (sus_path_inode_hidden(inode)) {
+		atomic_inc(&n_enoent_readlink);
+		return -ENOENT;
+	}
 
-    /* Not hidden for this caller: answer the way the file system would.  Reached when a
-     * rule was deleted (or its gate closed) while the inode still carries our copy. */
-    orig = sus_path_iops_orig_of(inode ? inode->i_op : NULL);
-    if (orig && orig->readlink)
-        return sus_path_call_orig_readlink(orig, dentry, buf, buflen);
-    return -EINVAL;			/* what a plain file gets from the kernel */
+	/* Not hidden for this caller: answer the way the file system would.  Reached when a
+	 * rule was deleted (or its gate closed) while the inode still carries our copy.
+	 */
+	orig = sus_path_iops_orig_of(inode ? inode->i_op : NULL);
+	if (orig && orig->readlink)
+		return sus_path_call_orig_readlink(orig, dentry, buf, buflen);
+	return -EINVAL;			/* what a plain file gets from the kernel */
 }
 
 /* Get the shared copy for an original i_op, creating it once. */
 static const struct inode_operations *sus_path_iops_for(const struct inode_operations *orig)
 {
-    struct sus_path_iops *fi;
-    unsigned long flags;
+	struct sus_path_iops *fi;
+	unsigned long flags;
 
-    spin_lock_irqsave(&sus_path_iops_lock, flags);
-    list_for_each_entry(fi, &sus_path_iops_list, list) {
-        if (fi->orig == orig) {
-            spin_unlock_irqrestore(&sus_path_iops_lock, flags);
-            return &fi->copy;
-        }
-    }
-    fi = kzalloc(sizeof(*fi), GFP_ATOMIC);
-    if (!fi) {
-        spin_unlock_irqrestore(&sus_path_iops_lock, flags);
-        return NULL;
-    }
-    fi->orig = orig;
-    memcpy(&fi->copy, orig, sizeof(fi->copy));
-    fi->copy.readlink = sus_path_inode_readlink;
-    list_add(&fi->list, &sus_path_iops_list);
-    spin_unlock_irqrestore(&sus_path_iops_lock, flags);
-    return &fi->copy;
+	spin_lock_irqsave(&sus_path_iops_lock, flags);
+	list_for_each_entry(fi, &sus_path_iops_list, list) {
+		if (fi->orig == orig) {
+			spin_unlock_irqrestore(&sus_path_iops_lock, flags);
+			return &fi->copy;
+		}
+	}
+	fi = kzalloc(sizeof(*fi), GFP_ATOMIC);
+	if (!fi) {
+		spin_unlock_irqrestore(&sus_path_iops_lock, flags);
+		return NULL;
+	}
+	fi->orig = orig;
+	memcpy(&fi->copy, orig, sizeof(fi->copy));
+	fi->copy.readlink = sus_path_inode_readlink;
+	list_add(&fi->list, &sus_path_iops_list);
+	spin_unlock_irqrestore(&sus_path_iops_lock, flags);
+	return &fi->copy;
 }
 
 /* Point a resolved entry's inode at our copy.  Caller holds a reference to the inode
- * (e->inode is ihold'ed), so it cannot go away under this store. */
+ * (e->inode is ihold'ed), so it cannot go away under this store.
+ */
 static int sus_path_iop_arm(struct sus_path_entry *e)
 {
-    const struct inode_operations *copy;
+	const struct inode_operations *copy;
 
-    if (!e->inode || !e->inode->i_op || e->orig_iop)
-        return 0;
-    if (sus_path_iops_orig_of(e->inode->i_op))		/* already ours */
-        return 0;
-    copy = sus_path_iops_for(e->inode->i_op);
-    if (!copy)
-        return -ENOMEM;
-    e->orig_iop = e->inode->i_op;
-    WRITE_ONCE(e->inode->i_op, copy);
-    return 0;
+	if (!e->inode || !e->inode->i_op || e->orig_iop)
+		return 0;
+	if (sus_path_iops_orig_of(e->inode->i_op))		/* already ours */
+		return 0;
+	copy = sus_path_iops_for(e->inode->i_op);
+	if (!copy)
+		return -ENOMEM;
+	e->orig_iop = e->inode->i_op;
+	WRITE_ONCE(e->inode->i_op, copy);
+	return 0;
 }
 
 /* Put it back.  Must run while the ihold() is still held - see the four iput() sites. */
 static void sus_path_iop_restore(struct sus_path_entry *e)
 {
-    if (!e || !e->inode || !e->orig_iop)
-        return;
-    WRITE_ONCE(e->inode->i_op, e->orig_iop);
-    e->orig_iop = NULL;
+	if (!e || !e->inode || !e->orig_iop)
+		return;
+	WRITE_ONCE(e->inode->i_op, e->orig_iop);
+	e->orig_iop = NULL;
 }
 
 /* Called from sus_path_exit(): the copies are ours, so they go with the module.  Every
  * inode that pointed at one has already been restored by then (each entry restores
- * before its iput()). */
+ * before its iput()).
+ */
 static void sus_path_iops_free(void)
 {
-    struct sus_path_iops *fi, *tmp;
-    unsigned long flags;
+	struct sus_path_iops *fi, *tmp;
+	unsigned long flags;
 
-    spin_lock_irqsave(&sus_path_iops_lock, flags);
-    list_for_each_entry_safe(fi, tmp, &sus_path_iops_list, list) {
-        list_del(&fi->list);
-        kfree(fi);
-    }
-    spin_unlock_irqrestore(&sus_path_iops_lock, flags);
+	spin_lock_irqsave(&sus_path_iops_lock, flags);
+	list_for_each_entry_safe(fi, tmp, &sus_path_iops_list, list) {
+		list_del(&fi->list);
+		kfree(fi);
+	}
+	spin_unlock_irqrestore(&sus_path_iops_lock, flags);
 }
 
 static int sus_path_nameop_hit(void)
 {
-    atomic_inc(&n_enoent_nameop);
-    return -ENOENT;
+	atomic_inc(&n_enoent_nameop);
+	return -ENOENT;
 }
 
 static int sus_path_inode_unlink(struct inode *dir, struct dentry *dentry)
 {
-    if (sus_path_dentry_hidden(dentry))
-        return sus_path_nameop_hit();
-    SUS_LSM_PASS_ORIG(sus_path_unlink_hook, inode_unlink, dir, dentry);
-    return 0;
+	if (sus_path_dentry_hidden(dentry))
+		return sus_path_nameop_hit();
+	SUS_LSM_PASS_ORIG(sus_path_unlink_hook, inode_unlink, dir, dentry);
+	return 0;
 }
 
 static int sus_path_inode_rmdir(struct inode *dir, struct dentry *dentry)
 {
-    if (sus_path_dentry_hidden(dentry))
-        return sus_path_nameop_hit();
-    SUS_LSM_PASS_ORIG(sus_path_rmdir_hook, inode_rmdir, dir, dentry);
-    return 0;
+	if (sus_path_dentry_hidden(dentry))
+		return sus_path_nameop_hit();
+	SUS_LSM_PASS_ORIG(sus_path_rmdir_hook, inode_rmdir, dir, dentry);
+	return 0;
 }
 
 static int sus_path_inode_rename(struct inode *old_dir, struct dentry *old_dentry,
 				 struct inode *new_dir, struct dentry *new_dentry)
 {
-    /* Both ends matter: moving a hidden file out of hiding, and overwriting a hidden
-     * file through its target name. */
-    if (sus_path_dentry_hidden(old_dentry) || sus_path_dentry_hidden(new_dentry))
-        return sus_path_nameop_hit();
-    SUS_LSM_PASS_ORIG(sus_path_rename_hook, inode_rename, old_dir, old_dentry,
+	/* Both ends matter: moving a hidden file out of hiding, and overwriting a hidden
+	 * file through its target name.
+	 */
+	if (sus_path_dentry_hidden(old_dentry) || sus_path_dentry_hidden(new_dentry))
+		return sus_path_nameop_hit();
+	SUS_LSM_PASS_ORIG(sus_path_rename_hook, inode_rename, old_dir, old_dentry,
                       new_dir, new_dentry);
-    return 0;
+	return 0;
 }
 
 static int sus_path_inode_link(struct dentry *old_dentry, struct inode *dir,
 			       struct dentry *new_dentry)
 {
-    /* A hard link is a second name for the same inode: creating one while the file is
-     * hidden leaves the new name unhidden, so it is refused too. */
-    if (sus_path_dentry_hidden(old_dentry))
-        return sus_path_nameop_hit();
-    SUS_LSM_PASS_ORIG(sus_path_link_hook, inode_link, old_dentry, dir, new_dentry);
-    return 0;
+	/* A hard link is a second name for the same inode: creating one while the file is
+	 * hidden leaves the new name unhidden, so it is refused too.
+	 */
+	if (sus_path_dentry_hidden(old_dentry))
+		return sus_path_nameop_hit();
+	SUS_LSM_PASS_ORIG(sus_path_link_hook, inode_link, old_dentry, dir, new_dentry);
+	return 0;
 }
 
 /* Counted apart from the name operations: "the object cannot be probed or changed" and
- * "the name is not usable" fail for different reasons (see the block above). */
+ * "the name is not usable" fail for different reasons (see the block above).
+ */
 static atomic_t n_enoent_meta = ATOMIC_INIT(0);
 
 static int sus_path_meta_hit(void)
 {
-    atomic_inc(&n_enoent_meta);
-    return -ENOENT;
+	atomic_inc(&n_enoent_meta);
+	return -ENOENT;
 }
 
 static int sus_path_sb_statfs(struct dentry *dentry)
 {
-    if (sus_path_dentry_hidden(dentry))
-        return sus_path_meta_hit();
-    SUS_LSM_PASS_ORIG(sus_path_statfs_hook, sb_statfs, dentry);
-    return 0;
+	if (sus_path_dentry_hidden(dentry))
+		return sus_path_meta_hit();
+	SUS_LSM_PASS_ORIG(sus_path_statfs_hook, sb_statfs, dentry);
+	return 0;
 }
 
 static int sus_path_inode_setattr(SUS_SETATTR_MNT_ID_DECL
 				  struct dentry *dentry, struct iattr *attr)
 {
-    if (sus_path_dentry_hidden(dentry))
-        return sus_path_meta_hit();
-    SUS_LSM_PASS_ORIG(sus_path_setattr_hook, inode_setattr,
+	if (sus_path_dentry_hidden(dentry))
+		return sus_path_meta_hit();
+	SUS_LSM_PASS_ORIG(sus_path_setattr_hook, inode_setattr,
                       SUS_SETATTR_MNT_ID_ARG dentry, attr);
-    return 0;
+	return 0;
 }
 
 static int sus_path_inode_getxattr(struct dentry *dentry, const char *name)
 {
-    if (sus_path_dentry_hidden(dentry))
-        return sus_path_meta_hit();
-    SUS_LSM_PASS_ORIG(sus_path_getxattr_hook, inode_getxattr, dentry, name);
-    return 0;
+	if (sus_path_dentry_hidden(dentry))
+		return sus_path_meta_hit();
+	SUS_LSM_PASS_ORIG(sus_path_getxattr_hook, inode_getxattr, dentry, name);
+	return 0;
 }
 
 static int sus_path_inode_listxattr(struct dentry *dentry)
 {
-    if (sus_path_dentry_hidden(dentry))
-        return sus_path_meta_hit();
-    SUS_LSM_PASS_ORIG(sus_path_listxattr_hook, inode_listxattr, dentry);
-    return 0;
+	if (sus_path_dentry_hidden(dentry))
+		return sus_path_meta_hit();
+	SUS_LSM_PASS_ORIG(sus_path_listxattr_hook, inode_listxattr, dentry);
+	return 0;
 }
 
 static int sus_path_inode_setxattr(SUS_XATTR_MNT_ID_DECL
 				   struct dentry *dentry, const char *name,
 				   const void *value, size_t size, int flags)
 {
-    if (sus_path_dentry_hidden(dentry))
-        return sus_path_meta_hit();
-    SUS_LSM_PASS_ORIG(sus_path_setxattr_hook, inode_setxattr,
+	if (sus_path_dentry_hidden(dentry))
+		return sus_path_meta_hit();
+	SUS_LSM_PASS_ORIG(sus_path_setxattr_hook, inode_setxattr,
                       SUS_XATTR_MNT_ID_ARG dentry, name, value, size, flags);
-    return 0;
+	return 0;
 }
 
 static int sus_path_inode_removexattr(SUS_XATTR_MNT_ID_DECL
 				      struct dentry *dentry, const char *name)
 {
-    if (sus_path_dentry_hidden(dentry))
-        return sus_path_meta_hit();
-    SUS_LSM_PASS_ORIG(sus_path_removexattr_hook, inode_removexattr,
+	if (sus_path_dentry_hidden(dentry))
+		return sus_path_meta_hit();
+	SUS_LSM_PASS_ORIG(sus_path_removexattr_hook, inode_removexattr,
                       SUS_XATTR_MNT_ID_ARG dentry, name);
-    return 0;
+	return 0;
 }
 
 static int sus_path_path_notify(const struct path *path, u64 mask, unsigned int obj_type)
 {
-    /* inotify_add_watch and fanotify_mark arrive here; their callers do not run an
-     * inode permission check on the target. */
-    if (path && sus_path_dentry_hidden(path->dentry))
-        return sus_path_meta_hit();
-    SUS_LSM_PASS_ORIG(sus_path_notify_hook, path_notify, path, mask, obj_type);
-    return 0;
+	/* inotify_add_watch and fanotify_mark arrive here; their callers do not run an
+	 * inode permission check on the target.
+	 */
+	if (path && sus_path_dentry_hidden(path->dentry))
+		return sus_path_meta_hit();
+	SUS_LSM_PASS_ORIG(sus_path_notify_hook, path_notify, path, mask, obj_type);
+	return 0;
 }
 
 /* Every hook below the LSM layer is only worth its cost once something is registered: kprobe
@@ -1781,15 +1949,18 @@ static int sus_path_path_notify(const struct path *path, u64 mask, unsigned int 
  * text patching.  The LSM hooks are exempt: pointer swaps, already cost-free.
  * Nothing is left to arm that way: the listing filter rides the stat family's tracepoint, and its
  * callback bails out on an empty rule table by itself, so this flag now only makes
- * the "hooks armed" line - one-shot (sus_path_hooks_arm()). */
+ * the "hooks armed" line - one-shot (sus_path_hooks_arm()).
+ */
 static bool hooks_armed;
 /* Secondary LSM hooks that could not be registered: the core two are fatal, these only mean one
- * class of operation is uncovered - reported through hide_list as well as the log. */
+ * class of operation is uncovered - reported through hide_list as well as the log.
+ */
 static int n_lsm_ext_fail;
 static const char *first_lsm_ext_fail;
 /* Serialises the first rule's arming: two rules arriving at once (a supercall task_work and a
  * module_init caller) would both pass the hooks_armed check, and the second arm would stack a
- * second layer on top of the first one's. */
+ * second layer on top of the first one's.
+ */
 static DEFINE_MUTEX(sus_path_arm_lock);
 
 /* ---- the listing filter ----
@@ -1817,10 +1988,12 @@ static DEFINE_MUTEX(sus_path_arm_lock);
  * so it had to guess which of __arm64_sys_getdents64 / __do_sys_getdents64 / __se_sys_getdents64
  * (and the three compat spellings) survives as a symbol - LTO inlines the single-caller ones
  * away - and whether the one that armed takes its arguments through a pt_regs pointer or as
- * ordinary C arguments.  A syscall number and the caller's ABI are both knowable at exit. */
+ * ordinary C arguments.  A syscall number and the caller's ABI are both knowable at exit.
+ */
 
 /* Record layouts: both reachable ABIs are NUL-terminated with an explicit d_reclen, so nothing
- * needs the d_namlen/computed-length variant old_readdir would have needed. */
+ * needs the d_namlen/computed-length variant old_readdir would have needed.
+ */
 /* The AArch32 pair, from the 32-bit ARM table (arch/arm/tools/syscall.tbl) - an arm64 tree has
  * no macro for them.  Which body each one reaches was read off this kernel's own tables
  * (arch/arm64/include/asm/unistd32.h + kernel/sys32.c, which builds the compat table as
@@ -1828,50 +2001,52 @@ static DEFINE_MUTEX(sus_path_arm_lock);
  * are `struct linux_dirent64`; AArch32 141 is the separate compat body, so its records are
  * `struct compat_linux_dirent`.  The native number comes from this build tree's own UAPI
  * (<asm/unistd.h> via syscalls.h): getdents64 is 61 on every arm64 kernel, because userspace
- * has the number baked into its SVC sequence. */
+ * has the number baked into its SVC sequence.
+ */
 struct sus_dirent64_compat {
-    u32 d_ino;
-    u32 d_off;
-    unsigned short d_reclen;
-    char d_name[];
+	u32 d_ino;
+	u32 d_off;
+	unsigned short d_reclen;
+	char d_name[];
 };
 
 enum {
-    SUS_DIRENT_L64 = 0,     /* struct linux_dirent64      (native and AArch32 61/217) */
-    SUS_DIRENT_COMPAT,      /* struct compat_linux_dirent (AArch32 141)              */
-    SUS_DIRENT_N,
+	SUS_DIRENT_L64 = 0,     /* struct linux_dirent64      (native and AArch32 61/217) */
+	SUS_DIRENT_COMPAT,      /* struct compat_linux_dirent (AArch32 141)              */
+	SUS_DIRENT_N,
 };
 
 struct sus_dirent_layout {
-    unsigned char id;
-    unsigned char ino_size;     /* 8 native, 4 compat */
-    unsigned char name_off;     /* offset of d_name */
-    unsigned char reclen_off;   /* offset of d_reclen */
-    unsigned char align;        /* what d_reclen is rounded up to: 8 native, 4 compat */
-    bool type_at_tail;          /* compat has no d_type field: it is the record's last byte */
+	unsigned char id;
+	unsigned char ino_size;     /* 8 native, 4 compat */
+	unsigned char name_off;     /* offset of d_name */
+	unsigned char reclen_off;   /* offset of d_reclen */
+	unsigned char align;        /* what d_reclen is rounded up to: 8 native, 4 compat */
+	bool type_at_tail;          /* compat has no d_type field: it is the record's last byte */
 };
 
 static const struct sus_dirent_layout sus_dirent_l64 = {
-    .id = SUS_DIRENT_L64,
-    .ino_size = 8,
-    .name_off = offsetof(struct linux_dirent64, d_name),
-    .reclen_off = offsetof(struct linux_dirent64, d_reclen),
-    .align = sizeof(u64),
-    .type_at_tail = false,
+	.id = SUS_DIRENT_L64,
+	.ino_size = 8,
+	.name_off = offsetof(struct linux_dirent64, d_name),
+	.reclen_off = offsetof(struct linux_dirent64, d_reclen),
+	.align = sizeof(u64),
+	.type_at_tail = false,
 };
 
 static const struct sus_dirent_layout sus_dirent_compat = {
-    .id = SUS_DIRENT_COMPAT,
-    .ino_size = 4,
-    .name_off = offsetof(struct sus_dirent64_compat, d_name),
-    .reclen_off = offsetof(struct sus_dirent64_compat, d_reclen),
-    .align = sizeof(u32),
-    .type_at_tail = true,
+	.id = SUS_DIRENT_COMPAT,
+	.ino_size = 4,
+	.name_off = offsetof(struct sus_dirent64_compat, d_name),
+	.reclen_off = offsetof(struct sus_dirent64_compat, d_reclen),
+	.align = sizeof(u32),
+	.type_at_tail = true,
 };
 
 /* "Did this ABI reach us at all" is a different claim from "did we hide something": only the pair
  * can tell a dead probe from a working one, and the AArch32 layout is the one a 64-bit test tool
- * cannot exercise. */
+ * cannot exercise.
+ */
 static atomic_t n_dirent_calls[SUS_DIRENT_N];
 
 /* Nothing is armed any more, and the first rule no longer has a flag to set: the tracepoint is
@@ -1879,97 +2054,110 @@ static atomic_t n_dirent_calls[SUS_DIRENT_N];
  * callback's own first checks - ret <= 0, and "no rule and no hide_name" - which all run before
  * the first uaccess.  The per-ABI split of
  * the counters below is what then tells a listing call that never arrived from one that was
- * answered "nothing to filter" and from one that really was filtered. */
+ * answered "nothing to filter" and from one that really was filtered.
+ */
 static atomic_t n_dirent_no_filter[SUS_DIRENT_N];   /* sus_path_filter() found no buffer/knows the layout not */
 static atomic_t n_dirent_syscall_bad[SUS_DIRENT_N]; /* return <= 0: error, or an empty listing  */
 static atomic_t n_dirent_buf_null[SUS_DIRENT_N];    /* NULL user buffer: nothing to rewrite      */
 static atomic_t n_dirent_no_rule[SUS_DIRENT_N];     /* count==0 and hide_name unset: nothing to hide */
 
 static long sus_path_filter(unsigned long buf, long count,
-                            const struct sus_dirent_layout *lay);
+							const struct sus_dirent_layout *lay);
 
 /* Which layout this syscall denotes for a task running the given ABI, or -1 for "not a listing
- * call" - the gate the note above is about. */
+ * call" - the gate the note above is about.
+ */
 int sus_path_dirent_layout_id(long syscall_nr, bool compat)
 {
-    if (compat) {
-        if (syscall_nr == SUS_NR_GETDENTS_COMPAT)
-            return SUS_DIRENT_COMPAT;
-        if (syscall_nr == SUS_NR_GETDENTS64_COMPAT)
-            return SUS_DIRENT_L64;
-        return -1;
-    }
-    return syscall_nr == __NR_getdents64 ? SUS_DIRENT_L64 : -1;
+	if (compat) {
+		if (syscall_nr == SUS_NR_GETDENTS_COMPAT)
+			return SUS_DIRENT_COMPAT;
+		if (syscall_nr == SUS_NR_GETDENTS64_COMPAT)
+			return SUS_DIRENT_L64;
+		return -1;
+	}
+	return syscall_nr == __NR_getdents64 ? SUS_DIRENT_L64 : -1;
 }
 
 /* Called from the stat layer's entry tail in susfs_kstat.c with the caller's own arguments;
  * lay_id comes from sus_path_dirent_layout_id().  Returns the byte count the caller may parse.
  * A counted call is one that really is a listing that produced bytes: the per-ABI counter is
- * what tells a working path from one that never fires. */
+ * what tells a working path from one that never fires.
+ */
 long sus_path_dirent_filter(int lay_id, unsigned long buf, long ret)
 {
 
-    /* The counters are indexed by this id, so an id that did not come from the classifier is
-     * answered with "nothing filtered" instead of being used as an index. */
-    if (lay_id < 0 || lay_id >= SUS_DIRENT_N)
-        return ret;
+	/* The counters are indexed by this id, so an id that did not come from the classifier is
+	 * answered with "nothing filtered" instead of being used as an index.
+	 */
+	if (lay_id < 0 || lay_id >= SUS_DIRENT_N)
+		return ret;
 
-    if (ret <= 0) {
-        atomic_inc(&n_dirent_syscall_bad[lay_id]);
-        return ret;
-    }
-    return sus_path_filter(buf, ret, lay_id == SUS_DIRENT_COMPAT ? &sus_dirent_compat
+	if (ret <= 0) {
+		atomic_inc(&n_dirent_syscall_bad[lay_id]);
+		return ret;
+	}
+	return sus_path_filter(buf, ret, lay_id == SUS_DIRENT_COMPAT ? &sus_dirent_compat
                                                                  : &sus_dirent_l64);
 }
 
 int sus_path_dirent_stat_line(char *buf, size_t size)
 {
-    return scnprintf(buf, size,
-        "  dirent (via the stat layer's entries): l64=%d compat=%d | no-filter(l64=%d compat=%d) "
-        "| bad-ret(l64=%d compat=%d) null-buf(l64=%d compat=%d) "
-        "no-rule(l64=%d compat=%d) rewrite-fail=%d all-hidden=%d pending=%d\n",
-        atomic_read(&n_dirent_calls[SUS_DIRENT_L64]),
-        atomic_read(&n_dirent_calls[SUS_DIRENT_COMPAT]),
-        atomic_read(&n_dirent_no_filter[SUS_DIRENT_L64]),
-        atomic_read(&n_dirent_no_filter[SUS_DIRENT_COMPAT]),
-        atomic_read(&n_dirent_syscall_bad[SUS_DIRENT_L64]),
-        atomic_read(&n_dirent_syscall_bad[SUS_DIRENT_COMPAT]),
-        atomic_read(&n_dirent_buf_null[SUS_DIRENT_L64]),
-        atomic_read(&n_dirent_buf_null[SUS_DIRENT_COMPAT]),
-        atomic_read(&n_dirent_no_rule[SUS_DIRENT_L64]),
-        atomic_read(&n_dirent_no_rule[SUS_DIRENT_COMPAT]),
-        atomic_read(&n_dirent_rewrite_fail),
-        atomic_read(&n_dirent_all_hidden),
-        atomic_read(&sus_path_n_pending));
+	int sd_calls, sd_hidden;
+
+	susfs_sus_dirent_stats(&sd_calls, &sd_hidden);
+
+	/* The prefilter answers getdents64 itself; the counters below only move when it declines. */
+	return scnprintf(buf, size,
+		"  dirent prefilter (answers the call itself): calls=%d hidden=%d\n"
+		"  dirent post-hoc fallback (only when the prefilter declines): "
+		"l64=%d compat=%d | no-filter(l64=%d compat=%d) "
+		"| bad-ret(l64=%d compat=%d) null-buf(l64=%d compat=%d) "
+		"no-rule(l64=%d compat=%d) rewrite-fail=%d all-hidden=%d pending=%d\n",
+		sd_calls, sd_hidden,
+		atomic_read(&n_dirent_calls[SUS_DIRENT_L64]),
+		atomic_read(&n_dirent_calls[SUS_DIRENT_COMPAT]),
+		atomic_read(&n_dirent_no_filter[SUS_DIRENT_L64]),
+		atomic_read(&n_dirent_no_filter[SUS_DIRENT_COMPAT]),
+		atomic_read(&n_dirent_syscall_bad[SUS_DIRENT_L64]),
+		atomic_read(&n_dirent_syscall_bad[SUS_DIRENT_COMPAT]),
+		atomic_read(&n_dirent_buf_null[SUS_DIRENT_L64]),
+		atomic_read(&n_dirent_buf_null[SUS_DIRENT_COMPAT]),
+		atomic_read(&n_dirent_no_rule[SUS_DIRENT_L64]),
+		atomic_read(&n_dirent_no_rule[SUS_DIRENT_COMPAT]),
+		atomic_read(&n_dirent_rewrite_fail),
+		atomic_read(&n_dirent_all_hidden),
+		atomic_read(&sus_path_n_pending));
 }
 
 static void sus_path_hooks_arm(void)
 {
-    mutex_lock(&sus_path_arm_lock);
-    if (hooks_armed || !READ_ONCE(sus_path_count)) {
-        mutex_unlock(&sus_path_arm_lock);
-        return;
-    }
+	mutex_lock(&sus_path_arm_lock);
+	if (hooks_armed || !READ_ONCE(sus_path_count)) {
+		mutex_unlock(&sus_path_arm_lock);
+		return;
+	}
 
-    hooks_armed = true;
+	hooks_armed = true;
 
-    /* Two layers, and neither of them is a syscall entry: the LSM slots (registered with the
-     * module above) decide every path-based access by inode - ABI-independent, so 32-bit callers
-     * are covered too, and undodgeable through a different spelling, a symlink, a hard link or a
-     * bind mount; the stat layer's table entries does the listing filter, which no LSM hook can
-     * do (sus_path_dirent_filter()).
-     * Nothing else is needed: entry-layer hooks matched the caller's path STRING, which the LSM
-     * match already covers more thoroughly, and a hook that cannot fire reads as coverage - so
-     * those layers are DELETED, not disabled (see the note above sus_path_init()).
-     * no_extra only suppresses the /proc/susfs_path node; it does not gate these layers.
-     *
-     * The listing filter rides a tracepoint it does not own (the stat family registers it), so a
-     * failed registration there would leave this layer silently dead: that is not checked from here
-     * any more, and the per-ABI call counters in /proc/susfs_kstat are what answers the same
-     * question from the other side - a listing call that never arrives keeps them at zero. */
+	/* Two layers, and neither of them is a syscall entry: the LSM slots (registered with the
+	 * module above) decide every path-based access by inode - ABI-independent, so 32-bit callers
+	 * are covered too, and undodgeable through a different spelling, a symlink, a hard link or a
+	 * bind mount; the stat layer's table entries does the listing filter, which no LSM hook can
+	 * do (sus_path_dirent_filter()).
+	 * Nothing else is needed: entry-layer hooks matched the caller's path STRING, which the LSM
+	 * match already covers more thoroughly, and a hook that cannot fire reads as coverage - so
+	 * those layers are DELETED, not disabled (see the note above sus_path_init()).
+	 * no_extra only suppresses the /proc/susfs_path node; it does not gate these layers.
+	 *
+	 * The listing filter rides a tracepoint it does not own (the stat family registers it), so a
+	 * failed registration there would leave this layer silently dead: that is not checked from here
+	 * any more, and the per-ABI call counters in /proc/susfs_kstat are what answers the same
+	 * question from the other side - a listing call that never arrives keeps them at zero.
+	 */
 
-    SUSFS_LOGI("sus_path: hooks armed (LSM + dirent rewrite on the stat layer's table entries)\n");
-    mutex_unlock(&sus_path_arm_lock);
+	SUSFS_LOGI("sus_path: hooks armed (LSM + dirent rewrite on the stat layer's table entries)\n");
+	mutex_unlock(&sus_path_arm_lock);
 }
 
 /* Rewrite the dirent chain the kernel just produced, dropping the entries whose
@@ -1993,216 +2181,227 @@ static void sus_path_hooks_arm(void)
  * record's name - is therefore zeroed before returning.  The one path left unscubbed is a
  * scrub that itself fails (uaccess); it is counted and logged, and the chunk is still handed
  * back as the compacted chain, so a caller that honours the returned length never parses the
- * bytes that stayed behind. */
+ * bytes that stayed behind.
+ */
 static long sus_path_filter(unsigned long buf, long count,
-                            const struct sus_dirent_layout *lay)
+							const struct sus_dirent_layout *lay)
 {
-    long offset = 0;        /* read position in the caller's chain */
-    long written = 0;       /* bytes of the compacted chain already handed back */
-    unsigned short head_reclen = 0;     /* first record's length, for the placeholder */
-    bool failed = false;
-    bool counted = false;   /* this chunk was already counted as a rewrite failure */
-    char *tmp;
-    int id = sus_dirent_l64.id;         /* which ABI's counters to move */
+	long offset = 0;        /* read position in the caller's chain */
+	long written = 0;       /* bytes of the compacted chain already handed back */
+	unsigned short head_reclen = 0;     /* first record's length, for the placeholder */
+	bool failed = false;
+	bool counted = false;   /* this chunk was already counted as a rewrite failure */
+	char *tmp;
+	int id = sus_dirent_l64.id;         /* which ABI's counters to move */
 
-    if (lay == &sus_dirent_compat)
-        id = sus_dirent_compat.id;
+	if (lay == &sus_dirent_compat)
+		id = sus_dirent_compat.id;
 
-    atomic_inc(&n_dirent_calls[id]);
+	atomic_inc(&n_dirent_calls[id]);
 
-    if (!buf) {
-        atomic_inc(&n_dirent_buf_null[id]);
-        return count;
-    }
+	if (!buf) {
+		atomic_inc(&n_dirent_buf_null[id]);
+		return count;
+	}
 
-    if (!READ_ONCE(sus_path_count) && !hide_name[0]) {
-        atomic_inc(&n_dirent_no_rule[id]);
-        return count;
-    }
+	if (!READ_ONCE(sus_path_count) && !hide_name[0]) {
+		atomic_inc(&n_dirent_no_rule[id]);
+		return count;
+	}
 
-    spin_lock(&sus_path_buf_lock);
+	spin_lock(&sus_path_buf_lock);
 
-    /* uaccess under a spinlock may not fault: if the page is not resident the copy would
-     * sleep here.  Disabled, a faulting copy fails, and every failure path answers "no
-     * filtering" rather than guessing. */
-    pagefault_disable();
+	/* uaccess under a spinlock may not fault: if the page is not resident the copy would
+	 * sleep here.  Disabled, a faulting copy fails, and every failure path answers "no
+	 * filtering" rather than guessing.
+	 */
+	pagefault_disable();
 
-    tmp = dirent_tmp;
-    if (!tmp) {
-        pagefault_enable();
-        spin_unlock(&sus_path_buf_lock);
-        atomic_inc(&n_dirent_no_filter[id]);
-        return count;
-    }
+	tmp = dirent_tmp;
+	if (!tmp) {
+		pagefault_enable();
+		spin_unlock(&sus_path_buf_lock);
+		atomic_inc(&n_dirent_no_filter[id]);
+		return count;
+	}
 
-    while (offset < count) {
-        unsigned long long ino = 0;
-        unsigned short reclen;
-        char name[NAME_MAX + 1];
-        long nlen;
-        bool hide;
+	while (offset < count) {
+		unsigned long long ino = 0;
+		unsigned short reclen;
+		char name[NAME_MAX + 1];
+		long nlen;
+		bool hide;
 
-        if (copy_from_user(&reclen, (void __user *)(buf + offset + lay->reclen_off),
+		if (copy_from_user(&reclen, (void __user *)(buf + offset + lay->reclen_off),
                            sizeof(reclen))) {
-            failed = true;
-            break;
-        }
-        /* d_reclen is filesystem-supplied: bound it before it is used as a copy length, as
-         * a step and before the bounce buffer is indexed. */
-        if (reclen < lay->name_off + 1 ||
-            offset + reclen > count ||
-            reclen > DIRENT_BUF_SIZE) {
-            failed = true;
-            break;
-        }
+			failed = true;
+			break;
+		}
+		/* d_reclen is filesystem-supplied: bound it before it is used as a copy length and
+		 * as a step.  It cannot overrun the bounce buffer - the buffer is larger than any
+		 * u16, see DIRENT_BUF_SIZE - so the chain is what still needs the bound.
+		 */
+		if (reclen < lay->name_off + 1 ||
+			offset + reclen > count) {
+			failed = true;
+			break;
+		}
 
-        /* The ino is the only fixed-width, ABI-dependent field: 8 bytes in linux_dirent64, 4 in the
-         * AArch32 compat record.  A 32-bit record exists only when the number fit
-         * (compat_filldir answers -EOVERFLOW otherwise), so the low 4 bytes are the whole value. */
-        if (lay->ino_size == 8) {
-            if (copy_from_user(&ino, (void __user *)(buf + offset), sizeof(u64))) {
-                failed = true;
-                break;
-            }
-        } else {
-            u32 ino32;
+		/* The ino is the only fixed-width, ABI-dependent field: 8 bytes in linux_dirent64, 4 in the
+		 * AArch32 compat record.  A 32-bit record exists only when the number fit
+		 * (compat_filldir answers -EOVERFLOW otherwise), so the low 4 bytes are the whole value.
+		 */
+		if (lay->ino_size == 8) {
+			if (copy_from_user(&ino, (void __user *)(buf + offset), sizeof(u64))) {
+				failed = true;
+				break;
+			}
+		} else {
+			u32 ino32;
 
-            if (copy_from_user(&ino32, (void __user *)(buf + offset), sizeof(ino32))) {
-                failed = true;
-                break;
-            }
-            ino = ino32;
-        }
+			if (copy_from_user(&ino32, (void __user *)(buf + offset), sizeof(ino32))) {
+				failed = true;
+				break;
+			}
+			ino = ino32;
+		}
 
-        nlen = strnlen_user((void __user *)(buf + offset + lay->name_off),
-                            sizeof(name) - 1);
-        if (nlen == 0) {            /* no readable NUL in the name field */
-            failed = true;
-            break;
-        }
-        if (nlen >= sizeof(name))   /* longer than NAME_MAX: cannot match */
-            nlen = sizeof(name) - 1;
-        if (nlen > reclen - lay->name_off) {
-            failed = true;
-            break;
-        }
-        if (copy_from_user(name, (void __user *)(buf + offset + lay->name_off), nlen)) {
-            failed = true;
-            break;
-        }
-        name[nlen] = 0;
-        if (!head_reclen)
-            head_reclen = reclen;
+		nlen = strnlen_user((void __user *)(buf + offset + lay->name_off),
+							sizeof(name) - 1);
+		if (nlen == 0) {            /* no readable NUL in the name field */
+			failed = true;
+			break;
+		}
+		if (nlen >= sizeof(name))   /* longer than NAME_MAX: cannot match */
+			nlen = sizeof(name) - 1;
+		if (nlen > reclen - lay->name_off) {
+			failed = true;
+			break;
+		}
+		if (copy_from_user(name, (void __user *)(buf + offset + lay->name_off), nlen)) {
+			failed = true;
+			break;
+		}
+		name[nlen] = 0;
+		if (!head_reclen)
+			head_reclen = reclen;
 
-        hide = sus_path_is_hidden((u64)ino, name);
+		hide = sus_path_is_hidden((u64)ino, name);
 
-        if (hide) {
-            /* Dropped.  Every record after it moves down by its length, so the
-             * remaining records can no longer stay where they are. */
-            offset += reclen;
-            continue;
-        }
+		if (hide) {
+			/* Dropped.  Every record after it moves down by its length, so the
+			 * remaining records can no longer stay where they are.
+			 */
+			offset += reclen;
+			continue;
+		}
 
-        /* A record only needs the bounce buffer once something ahead of it was
-         * dropped; until then written == offset and it is already in place. */
-        if (written != offset) {
-            if (copy_from_user(tmp, (void __user *)(buf + offset), reclen)) {
-                failed = true;
-                break;
-            }
-            if (copy_to_user((void __user *)(buf + written), tmp, reclen)) {
-                failed = true;
-                break;
-            }
-        }
-        written += reclen;
-        offset += reclen;
-    }
+		/* A record only needs the bounce buffer once something ahead of it was
+		 * dropped; until then written == offset and it is already in place.
+		 */
+		if (written != offset) {
+			if (copy_from_user(tmp, (void __user *)(buf + offset), reclen)) {
+				failed = true;
+				break;
+			}
+			if (copy_to_user((void __user *)(buf + written), tmp, reclen)) {
+				failed = true;
+				break;
+			}
+		}
+		written += reclen;
+		offset += reclen;
+	}
 
-    pagefault_enable();
-    spin_unlock(&sus_path_buf_lock);
+	pagefault_enable();
+	spin_unlock(&sus_path_buf_lock);
 
-    if (failed) {
-        atomic_inc(&n_dirent_rewrite_fail);
-        counted = true;
-        pr_warn_ratelimited("sus_path: dirent rewrite stopped at %ld/%ld bytes (returned %ld)\n",
-                            offset, count, written ? written : count);
-        if (!written)
-            return count;       /* nothing was written back: claim no filtering */
-    }
+	if (failed) {
+		atomic_inc(&n_dirent_rewrite_fail);
+		counted = true;
+		pr_warn_ratelimited("sus_path: dirent rewrite stopped at %ld/%ld bytes (returned %ld)\n",
+							offset, count, written ? written : count);
+		if (!written)
+			return count;       /* nothing was written back: claim no filtering */
+	}
 
-        /* Everything in this chunk was hidden, and returning 0 here would be read as
-         * end-of-directory: the caller stops and never sees the visible entries of the next
-         * chunk.  So one record is left behind as a placeholder - d_ino = 0 with an empty
-         * name.  readdir() returns it like any other record (bionic and glibc both step by
-         * d_reclen and never look at d_ino), so the caller sees one entry without a name and
-         * the next readdir() continues after it - still better than a directory that ends
-         * early, and nothing is hidden by relying on a skip neither libc performs. */
-    if (!failed && count > 0 && written == 0) {
-        char zero_ino[8] = {0};
-        char zbyte = 0;         /* the native layout's d_type field */
-        /* The smallest record this ABI can express: header, one byte of name, and for the
-         * compat layout the type byte that lives in the last one. */
-        unsigned short min_reclen = ALIGN(lay->name_off + (lay->type_at_tail ? 2 : 1),
+		/* Everything in this chunk was hidden, and returning 0 here would be read as
+		 * end-of-directory: the caller stops and never sees the visible entries of the next
+		 * chunk.  So one record is left behind as a placeholder - d_ino = 0 with an empty
+		 * name.  readdir() returns it like any other record (bionic and glibc both step by
+		 * d_reclen and never look at d_ino), so the caller sees one entry without a name and
+		 * the next readdir() continues after it - still better than a directory that ends
+		 * early, and nothing is hidden by relying on a skip neither libc performs.
+		 */
+	if (!failed && count > 0 && written == 0) {
+		char zero_ino[8] = {0};
+		char zbyte = 0;         /* the native layout's d_type field */
+		/* The smallest record this ABI can express: header, one byte of name, and for the
+		 * compat layout the type byte that lives in the last one.
+		 */
+		unsigned short min_reclen = ALIGN(lay->name_off + (lay->type_at_tail ? 2 : 1),
                                           lay->align);
 
-        /* head_reclen is the first record's own length, read above with this ABI's layout; the
-         * buffer still holds it untouched because written == 0 means nothing was moved.  The
-         * placeholder is only d_ino = 0 plus the empty name: everything else the record held
-         * (d_off, d_reclen, d_type and the name's tail - zeroing name[0] alone leaves the rest
-         * of "susfs_kstat" sitting there as "usfs_kstat"), and every record behind it, is
-         * cleared.  The hidden name has to be gone from the buffer, not merely invisible to a
-         * caller that honours the returned length.
-         *
-         * The scrub runs BEFORE d_ino, d_type and d_reclen are overwritten, so a fault leaves
-         * the first record's own header intact - the placeholder is never written onto a chain
-         * that failed.  A stopped scrub has zeroed a prefix of [name_off, count), so records
-         * behind the fault point can lose their headers too; the `return count` below then
-         * claims "nothing was filtered", which such a chain no longer is.  That is a
-         * copy_from_user fault inside the caller's own buffer, and it fails towards the
-         * kernel's own bytes (the whole chunk is the kernel's output, not ours to leak).
-         *
-         * d_reclen is rewritten rather than left alone: the hidden entry's own length is its
-         * name's length rounded up, and d_type is the hidden file's type, so a parser that
-         * ignores d_ino == 0 still read both out of the record this leaves behind.  Shrinking it
-         * to min_reclen and clearing the type byte says one entry and nothing about it.  d_off
-         * stays as the hidden entry had it, deliberately: that is the cookie telldir() hands
-         * back and seekdir() resumes from, and it is the one field the next call needs to be
-         * right. */
-        if (head_reclen >= min_reclen && head_reclen <= count &&
-            !clear_user((void __user *)(buf + lay->name_off), count - lay->name_off) &&
-            (lay->type_at_tail ||
+		/* head_reclen is the first record's own length, read above with this ABI's layout; the
+		 * buffer still holds it untouched because written == 0 means nothing was moved.  The
+		 * placeholder is only d_ino = 0 plus the empty name: everything else the record held
+		 * (d_off, d_reclen, d_type and the name's tail - zeroing name[0] alone leaves the rest
+		 * of "susfs_kstat" sitting there as "usfs_kstat"), and every record behind it, is
+		 * cleared.  The hidden name has to be gone from the buffer, not merely invisible to a
+		 * caller that honours the returned length.
+		 *
+		 * The scrub runs BEFORE d_ino, d_type and d_reclen are overwritten, so a fault leaves
+		 * the first record's own header intact - the placeholder is never written onto a chain
+		 * that failed.  A stopped scrub has zeroed a prefix of [name_off, count), so records
+		 * behind the fault point can lose their headers too; the `return count` below then
+		 * claims "nothing was filtered", which such a chain no longer is.  That is a
+		 * copy_from_user fault inside the caller's own buffer, and it fails towards the
+		 * kernel's own bytes (the whole chunk is the kernel's output, not ours to leak).
+		 *
+		 * d_reclen is rewritten rather than left alone: the hidden entry's own length is its
+		 * name's length rounded up, and d_type is the hidden file's type, so a parser that
+		 * ignores d_ino == 0 still read both out of the record this leaves behind.  Shrinking it
+		 * to min_reclen and clearing the type byte says one entry and nothing about it.  d_off
+		 * stays as the hidden entry had it, deliberately: that is the cookie telldir() hands
+		 * back and seekdir() resumes from, and it is the one field the next call needs to be
+		 * right.
+		 */
+		if (head_reclen >= min_reclen && head_reclen <= count &&
+			!clear_user((void __user *)(buf + lay->name_off), count - lay->name_off) &&
+			(lay->type_at_tail ||
              !copy_to_user((void __user *)(buf + lay->name_off - 1), &zbyte, 1)) &&
-            !copy_to_user((void __user *)buf, zero_ino, lay->ino_size) &&
-            !copy_to_user((void __user *)(buf + lay->reclen_off), &min_reclen,
+			!copy_to_user((void __user *)buf, zero_ino, lay->ino_size) &&
+			!copy_to_user((void __user *)(buf + lay->reclen_off), &min_reclen,
                           sizeof(min_reclen))) {
-            atomic_inc(&n_dirent_all_hidden);
-            return min_reclen;
-        }
-        /* Could not build the placeholder: filtering would be worse than not filtering, because the
-         * caller would lose the chunk entirely. */
-        atomic_inc(&n_dirent_rewrite_fail);
-        return count;
-    }
+			atomic_inc(&n_dirent_all_hidden);
+			return min_reclen;
+		}
+		/* Could not build the placeholder: filtering would be worse than not filtering, because the
+		 * caller would lose the chunk entirely.
+		 */
+		atomic_inc(&n_dirent_rewrite_fail);
+		return count;
+	}
 
-    /* The dropped records are gone from the chain, but their bytes are still where they used to
-     * be - past `written` - together with the original copy of the records that were moved down.
-     * Whoever ignores the return value, or scans the buffer for names instead of walking it,
-     * reads a hidden name (and its d_ino/d_off) straight out of that tail.  Zero it.  This runs
-     * with the spinlock released and faults enabled, so a tail whose pages are not resident is
-     * still scrubbed rather than left behind.
-     *
-     * A chain that stopped early (failed) leaves just as much of a dropped record behind as a
-     * complete one, so this runs on that path too; the return value stays `written` either way,
-     * because that is what still describes the bytes the caller may parse. */
-    if (written < count && clear_user((void __user *)(buf + written), count - written)) {
-        if (!counted)       /* one failure event, one count */
-            atomic_inc(&n_dirent_rewrite_fail);
-        pr_warn_ratelimited("sus_path: dirent tail scrub stopped at %ld/%ld bytes (%ld bytes of stale records stay in the buffer)\n",
-                            written, count, count - written);
-    }
+	/* The dropped records are gone from the chain, but their bytes are still where they used to
+	 * be - past `written` - together with the original copy of the records that were moved down.
+	 * Whoever ignores the return value, or scans the buffer for names instead of walking it,
+	 * reads a hidden name (and its d_ino/d_off) straight out of that tail.  Zero it.  This runs
+	 * with the spinlock released and faults enabled, so a tail whose pages are not resident is
+	 * still scrubbed rather than left behind.
+	 *
+	 * A chain that stopped early (failed) leaves just as much of a dropped record behind as a
+	 * complete one, so this runs on that path too; the return value stays `written` either way,
+	 * because that is what still describes the bytes the caller may parse.
+	 */
+	if (written < count && clear_user((void __user *)(buf + written), count - written)) {
+		if (!counted)       /* one failure event, one count */
+			atomic_inc(&n_dirent_rewrite_fail);
+		pr_warn_ratelimited("sus_path: dirent tail scrub stopped at %ld/%ld bytes (%ld bytes of stale records stay in the buffer)\n",
+							written, count, count - written);
+	}
 
-    return written;
+	return written;
 }
 
 /* Appending to a sysfs .get buffer is bounded HERE, not at each call site: the kernel hands
@@ -2211,49 +2410,48 @@ static long sus_path_filter(unsigned long buf, long count,
  * "n += scnprintf(buf + n, PAGE_SIZE - n, ...)" is a heap overflow waiting for the first
  * listing that fills the page: once n passes PAGE_SIZE the expression PAGE_SIZE - n is a
  * size_t underflow (about 2^64), scnprintf believes it has unlimited room, and read(2) hands
- * the caller whatever followed the page in the heap.  About 50 ordinary rules are enough. */
+ * the caller whatever followed the page in the heap.  About 50 ordinary rules are enough.
+ */
 #define SUS_PATH_LIST_SLACK 400		/* longest line below (two names, 2x20 digits) */
 static int sus_path_list_puts(char *buf, int n, bool *trunc, const char *fmt, ...)
 {
-    va_list args;
-    int room, written;
+	va_list args;
+	int room, written;
 
-    if (n < 0 || n >= (int)PAGE_SIZE - 1) {
+	if (n < 0 || n >= (int)PAGE_SIZE - 1) {
         *trunc = true;
-        return n;
-    }
-    room = (int)PAGE_SIZE - n;
-    va_start(args, fmt);
-    written = vsnprintf(buf + n, room, fmt, args);
-    va_end(args);
-    if (written >= room) {
-        /* vsnprintf reports what it WOULD have written; room-1 + terminator fit. */
+		return n;
+	}
+	room = (int)PAGE_SIZE - n;
+	va_start(args, fmt);
+	written = vsnprintf(buf + n, room, fmt, args);
+	va_end(args);
+	if (written >= room) {
+		/* vsnprintf reports what it WOULD have written; room-1 + terminator fit. */
         *trunc = true;
-        return (int)PAGE_SIZE - 1;
-    }
-    return n + written;
+		return (int)PAGE_SIZE - 1;
+	}
+	return n + written;
 }
 
 /* Remove every rule whose registered path is @path (normalised as sus_path_entry_set_path()
  * stores it), undoing what those rules changed; returns how many were removed, so 0 is
  * "nothing was registered under that path".  Process context: sus_path_restore_mode() writes
  * inode->i_mode and iput() can sleep and evict - both outside the spinlock, and no matcher can
- * still be holding an entry (matchers walk the list only while holding the lock). */
+ * still be holding an entry (matchers walk the list only while holding the lock).
+ */
 int sus_path_del_path(const char *path)
 {
-    char want[SUS_PATH_LEN];
-    int removed = 0;
-    int i;
+	char want[SUS_PATH_LEN];
+	int removed = 0;
 
-    if (!path || !*path)
-        return 0;
-    strscpy(want, path, sizeof(want));
-    for (i = (int)strlen(want); i > 1 && want[i - 1] == '/'; i--)
-        want[i - 1] = '\0';
-    while (removed < SUS_PATH_MAX_ENTRIES && sus_path_release_one(NULL, want, false))
-        removed++;
-    sus_path_maybe_drop_caller_cred();
-    return removed;
+	/* A path that did not fit could never have been registered: nothing to remove. */
+	if (sus_path_norm_path(path, want, sizeof(want)) < 0)
+		return 0;
+	while (removed < SUS_PATH_MAX_ENTRIES && sus_path_release_one(NULL, want, false))
+		removed++;
+	sus_path_maybe_drop_caller_cred();
+	return removed;
 }
 
 /* View of the registered paths, for verification.  Writable so a rule can be taken back: before
@@ -2271,102 +2469,93 @@ int sus_path_del_path(const char *path)
  * touch this module's own control nodes (the self_protect rules): those are what makes a non-root
  * caller see ENOENT instead of the control surface at all, and the documented way to expose the
  * nodes is expose_proc=0.  Returns 0 or a negative errno; @removed_out (optional) gets the number of
- * rules dropped. */
+ * rules dropped.
+ */
 static bool sus_path_path_is_ours(const char *path)
 {
-    struct sus_path_entry *e;
-    bool ours = false;
+	struct sus_path_entry *e;
+	bool ours = false;
 
-    spin_lock(&sus_path_lock);
-    list_for_each_entry(e, &sus_path_list, list) {
-        if (e->self_protect && !strcmp(e->path, path)) {
-            ours = true;
-            break;
-        }
-    }
-    spin_unlock(&sus_path_lock);
-    return ours;
+	spin_lock(&sus_path_lock);
+	list_for_each_entry(e, &sus_path_list, list) {
+		if (e->self_protect && !strcmp(e->path, path)) {
+			ours = true;
+			break;
+		}
+	}
+	spin_unlock(&sus_path_lock);
+	return ours;
 }
 
 static int sus_path_command(const char *val, int *removed_out)
 {
-    char cmd[SUS_PATH_LEN + 16];
-    const char *arg;
-    int i, removed = 0;
+	char cmd[SUS_PATH_LEN + 16];
+	const char *arg;
+	int i, removed = 0;
 
-    strscpy(cmd, val, sizeof(cmd));
-    /* A shell `echo` leaves a newline behind; trim it (and trailing spaces). */
-    for (i = (int)strlen(cmd) - 1; i >= 0 && (cmd[i] == '\n' || cmd[i] == '\r' || cmd[i] == ' '); i--)
-        cmd[i] = '\0';
+	strscpy(cmd, val, sizeof(cmd));
+	/* A shell `echo` leaves a newline behind; trim it (and trailing spaces). */
+	for (i = (int)strlen(cmd) - 1; i >= 0 && (cmd[i] == '\n' || cmd[i] == '\r' || cmd[i] == ' '); i--)
+		cmd[i] = '\0';
 
-    if (!strcmp(cmd, "clear")) {
-        while (removed < SUS_PATH_MAX_ENTRIES && sus_path_release_one(NULL, NULL, true))
-            removed++;
-    } else if (!strncmp(cmd, "add ", 4) || !strncmp(cmd, "del ", 4)) {
-        bool adding = (cmd[0] == 'a');
+	if (!strcmp(cmd, "clear")) {
+		while (removed < SUS_PATH_MAX_ENTRIES && sus_path_release_one(NULL, NULL, true))
+			removed++;
+	} else if (!strncmp(cmd, "add ", 4) || !strncmp(cmd, "del ", 4)) {
+		bool adding = (cmd[0] == 'a');
 
-        arg = cmd + 4;
-        while (*arg == ' ')
-            arg++;
-        if (!*arg)
-            return -EINVAL;
-        /* Normalise exactly like sus_path_del_path() does, or `del /proc/susfs_kstat/`
-         * would slip past the guard below and remove the module's own protection. */
-        {
-            size_t alen = strlen(arg);
+		arg = cmd + 4;
+		while (*arg == ' ')
+			arg++;
+		if (!*arg)
+			return -EINVAL;
+		/* Normalise exactly like sus_path_del_path() does, or `del /proc/susfs_kstat/`
+		 * would slip past the guard below and remove the module's own protection.
+		 */
+		{
+			size_t alen = strlen(arg);
 
-            while (alen > 1 && arg[alen - 1] == '/')
-                ((char *)arg)[--alen] = '\0';
-        }
-        if (!adding && sus_path_path_is_ours(arg))
-            return -EPERM;
-        if (adding) {
-            int rc = sus_path_add_hidden(arg);
+			while (alen > 1 && arg[alen - 1] == '/')
+				((char *)arg)[--alen] = '\0';
+		}
+		if (!adding && sus_path_path_is_ours(arg))
+			return -EPERM;
+		if (adding) {
+			int rc = sus_path_add_hidden(arg);
 
-            if (rc)
-                return rc;
-        } else {
-            removed = sus_path_del_path(arg);
-        }
-        SUSFS_LOGI("sus_path: %s %s, %d rule(s) removed, %d left\n",
-                adding ? "add" : "del", arg, removed, sus_path_count);
-    } else {
-        return -EINVAL;
-    }
+			if (rc)
+				return rc;
+		} else {
+			removed = sus_path_del_path(arg);
+		}
+		SUSFS_LOGI("sus_path: %s %s, %d rule(s) removed, %d left\n",
+				adding ? "add" : "del", arg, removed, sus_path_count);
+	} else {
+		return -EINVAL;
+	}
 
-    /* Whatever was removed above is gone for good, `clear` included: if the last pending rule went
-     * with it, the registering process' creds are not needed any more either. */
-    sus_path_maybe_drop_caller_cred();
-    SUSFS_LOGI("sus_path: command written, %d rule(s) removed, %d left\n",
-            removed, sus_path_count);
-    if (removed_out)
+	/* Whatever was removed above is gone for good, `clear` included: if the last pending rule went
+	 * with it, the registering process' creds are not needed any more either.
+	 */
+	sus_path_maybe_drop_caller_cred();
+	SUSFS_LOGI("sus_path: command written, %d rule(s) removed, %d left\n",
+			removed, sus_path_count);
+	if (removed_out)
         *removed_out = removed;
-    return 0;
+	return 0;
 }
 
 /* ---- insmod parameters must not touch the guard-protected side --------------------------------
- * module_param_cb()'s setters run during load_module()'s parse_args(), i.e. BEFORE susfs_init() has
- * reached susfs_imports_guard() and before this layer is up.  Applying `hide_list=` or
- * `sus_path_probe=` there reached sus_path_add_hidden_ex() -> kern_path()/ihold() and
- * sus_path_hooks_arm() - imports the guard's table covers (imports_guard.c), so a loader that left one
- * of them at zero jumped to address 0 before anything could refuse the load.  (That table is not the
- * whole import set: ordinary exports such as strscpy are the loader's and the build-time System.map
- * gate's business, so the validation below may use them.)
+ * Applying `hide_list=` or `sus_path_probe=` in parse_args() reached sus_path_add_hidden_ex() ->
+ * kern_path()/ihold() and sus_path_hooks_arm(), imports the guard's table covers, before susfs_init()
+ * could refuse the load.  Both setters therefore validate the shape and cache the raw value
+ * (hide_list keeps its command form, which is part of its contract) and sus_path_init() applies them
+ * through the same entry point once the guard has passed.  sus_path_ready marks the point after which
+ * they apply live, and sus_path_param_lock orders "cache the value" against "apply the cached value".
  *
- * Both setters therefore validate the shape and cache the raw value - the command form is part of
- * hide_list's contract, so it is applied later through the same entry point - and sus_path_init()
- * applies them once the guard has passed.  sus_path_ready marks the point after which they apply live,
- * and sus_path_param_lock keeps the two orders from interleaving: without it a sysfs write landing
- * between "ready = true" and the cached apply would be applied first and then overwritten by the older
- * cached value.
- *
- * One entry of that table is still reached from here on purpose: sus_path_param_lock is taken in
- * parse_args(), and mutex_lock/mutex_unlock are in that table as well - so a loader that left those two
- * at zero would jump to address 0 before susfs_init() could refuse the load.  It is not removable by a
- * local change: the mutex is what orders "cache the value" against "apply the cached value", and the
- * other mutual-exclusion primitives available here (_raw_spin_lock*, __rcu_read_*) are in that table
- * too.  Closing it needs a lock-free publication of the cached value (store, then re-check the ready
- * flag and apply live), which is a change of its own. */
+ * The shared reason, and the one mutex exposure that is left open on purpose, are in
+ * susfs_imports.h.
+ */
 static char hide_list_pending[SUS_PATH_LEN + 16];
 static char sus_path_probe_pending[SUS_PATH_LEN];
 static bool hide_list_given;
@@ -2376,7 +2565,8 @@ static DEFINE_MUTEX(sus_path_param_lock);
 
 /* hide_list's grammar: `clear`, `add <path>`, `del <path>` (nothing else - a bare value is refused, so
  * a typo cannot silently replace the list).  Validation only: the command itself adds/removes rules
- * and arms the hooks, which is why it runs at init. */
+ * and arms the hooks, which is why it runs at init.
+ */
 static int sus_path_command_check(const char *val)
 {
 	char cmd[SUS_PATH_LEN + 16];
@@ -2406,7 +2596,8 @@ static int sus_path_store_list(const char *val, const struct kernel_param *kp)
 	mutex_lock(&sus_path_param_lock);
 	if (sus_path_ready) {
 		/* Same judgement as the pre-init path: a bad or over-long command is refused instead of being
-		 * silently truncated by sus_path_command(). */
+		 * silently truncated by sus_path_command().
+		 */
 		rc = sus_path_command_check(val);
 		mutex_unlock(&sus_path_param_lock);
 		return rc ? rc : sus_path_command(val, NULL);
@@ -2423,43 +2614,87 @@ static int sus_path_store_list(const char *val, const struct kernel_param *kp)
 }
 
 /* The listing, into a caller-supplied buffer; shared by /proc/susfs_path and hide_list so the
- * two views cannot say different things.  Returns the bytes written, clamped to the buffer. */
+ * two views cannot say different things.  Returns the bytes written, clamped to the buffer.
+ */
 static int sus_path_format_list(char *buf, size_t size)
 {
-    struct sus_path_entry *e;
-    bool trunc = false;
-    int n = 0;
+	struct sus_path_entry *e;
+	bool trunc = false;
+	int n = 0;
 
-    n = sus_path_list_puts(buf, n, &trunc,
+	n = sus_path_list_puts(buf, n, &trunc,
                    "hide_from_apps=%d  enoent: getattr=%d perm=%d nameop=%d meta=%d\n",
                    hide_from_apps, atomic_read(&n_enoent_getattr),
                    atomic_read(&n_enoent_perm), atomic_read(&n_enoent_nameop),
                    atomic_read(&n_enoent_meta));
-    /* The readlink face answers in the i_op slot or, before it, in the LSM hook; report
-     * both, plus whether every i_op copy could be allocated. */
-    n = sus_path_list_puts(buf, n, &trunc,
+	/* The readlink face answers in the i_op slot or, before it, in the LSM hook; report
+	 * both, plus whether every i_op copy could be allocated.
+	 */
+	n = sus_path_list_puts(buf, n, &trunc,
                    "readlink: enoent=%d lsm_enoent=%d armfail=%d\n",
                    atomic_read(&n_enoent_readlink),
                    atomic_read(&n_enoent_readlink_lsm),
                    atomic_read(&n_iop_arm_fail));
-    n = sus_path_list_puts(buf, n, &trunc,
+	n = sus_path_list_puts(buf, n, &trunc,
                    "dirent: pending=%d (counters: /proc/susfs_kstat)\n",
                    atomic_read(&sus_path_n_pending));
-    if (n_lsm_ext_fail)
-        n = sus_path_list_puts(buf, n, &trunc,
+	if (n_lsm_ext_fail)
+		n = sus_path_list_puts(buf, n, &trunc,
                        "lsm: %d secondary hook(s) FAILED (first: %s) - that operation is not covered\n",
                        n_lsm_ext_fail, first_lsm_ext_fail);
-    /* A normal, expected number rather than an alarm: how often a lookup had to fall through
-     * to (dev, ino) because the rule's object was not the one being accessed.  Printed only
-     * when non-zero; a steadily growing value is the interesting case. */
-    if (atomic_read(&n_identity_hits))
-        n = sus_path_list_puts(buf, n, &trunc,
+	/* A normal, expected number rather than an alarm: how often a lookup had to fall through
+	 * to (dev, ino) because the rule's object was not the one being accessed.  Printed only
+	 * when non-zero; a steadily growing value is the interesting case.
+	 */
+	if (atomic_read(&n_identity_hits))
+		n = sus_path_list_puts(buf, n, &trunc,
                        "identity: %d hit(s) where the inode pointer did not match and (dev,ino) or (fs type,ino) answered instead\n",
                        atomic_read(&n_identity_hits));
-    /* passes/ticks == 0 means the retry never ran; walks > 0 with pending > 0 means the walk
-     * kept failing (last-rc says how); lost > 0 means a walk succeeded with no rule to
-     * publish it. */
-    n = sus_path_list_puts(buf, n, &trunc,
+	/* App opens that saw user rules and matched none.  The sample is the caller's own inode,
+	 * so comparing it with the dev/ino of the rules says whether the rule names a different
+	 * object (a second mount of the same filesystem - a per-app FUSE mount) or whether the
+	 * open never reached the rule's filesystem at all.
+	 */
+	if (atomic_read(&n_app_miss_ring) || atomic_read(&n_app_miss_fuse)) {
+		unsigned int ring_total = (unsigned int)atomic_read(&n_app_miss_ring);
+		unsigned int fuse_total = (unsigned int)atomic_read(&n_app_miss_fuse);
+		unsigned int i;
+
+		n = sus_path_list_puts(buf, n, &trunc,
+                       "miss: %u app open(s) with user rules present, none matched (newest first)\n",
+                       ring_total + fuse_total);
+		for (i = 0; i < SUS_PATH_MISS_SAMPLES && i < ring_total; i++) {
+			unsigned int slot = (ring_total + SUS_PATH_MISS_SAMPLES * 2 - 1 - i) %
+								SUS_PATH_MISS_SAMPLES;
+			const char *type = smp_load_acquire(&sus_path_miss[slot].type);
+
+			if (!type)
+				continue;
+			n = sus_path_list_puts(buf, n, &trunc,
+                           "miss[%u]: dev=%llu ino=%llu type=%s uid=%u\n",
+                           i, READ_ONCE(sus_path_miss[slot].dev),
+                           READ_ONCE(sus_path_miss[slot].ino), type,
+                           (unsigned)READ_ONCE(sus_path_miss[slot].uid));
+		}
+		if (fuse_total) {
+			const char *type = smp_load_acquire(&sus_path_miss_fuse.type);
+
+			n = sus_path_list_puts(buf, n, &trunc,
+                           "miss_fuse: %u app open(s) on a fuse mount, none matched\n",
+                           fuse_total);
+			if (type)
+				n = sus_path_list_puts(buf, n, &trunc,
+                               "miss_fuse[0]: dev=%llu ino=%llu type=%s uid=%u\n",
+                               READ_ONCE(sus_path_miss_fuse.dev),
+                               READ_ONCE(sus_path_miss_fuse.ino), type,
+                               (unsigned)READ_ONCE(sus_path_miss_fuse.uid));
+		}
+	}
+	/* passes/ticks == 0 means the retry never ran; walks > 0 with pending > 0 means the walk
+	 * kept failing (last-rc says how); lost > 0 means a walk succeeded with no rule to
+	 * publish it.
+	 */
+	n = sus_path_list_puts(buf, n, &trunc,
                    "pend: passes=%d ticks=%d walks=%d lost=%d last-rc=%d caller-cred=%d\n",
                    atomic_read(&sus_path_pend_passes),
                    atomic_read(&sus_path_pend_ticks),
@@ -2468,306 +2703,355 @@ static int sus_path_format_list(char *buf, size_t size)
                    atomic_read(&sus_path_pend_last_rc),
                    (int)(sus_path_pending_cred != NULL));
 
-    spin_lock(&sus_path_lock);
-    list_for_each_entry(e, &sus_path_list, list) {
-        if (n > (int)PAGE_SIZE - SUS_PATH_LIST_SLACK) {
-            trunc = true;
-            break;
-        }
-        n = sus_path_list_puts(buf, n, &trunc,
+	spin_lock(&sus_path_lock);
+	list_for_each_entry(e, &sus_path_list, list) {
+		if (n > (int)PAGE_SIZE - SUS_PATH_LIST_SLACK) {
+			trunc = true;
+			break;
+		}
+		n = sus_path_list_puts(buf, n, &trunc,
                        "path=%s  dev=%llu ino=%llu name=%s%s%s\n",
                        e->path[0] ? e->path : "(?)", e->dev, e->ino, e->name,
                        e->self_protect ? "  [ours: clear/del refuse it]" : "",
                        e->inode ? "" : "  (pending: no inode yet)");
-    }
-    spin_unlock(&sus_path_lock);
+	}
+	spin_unlock(&sus_path_lock);
 
-    if (!sus_path_count)
-        n = sus_path_list_puts(buf, n, &trunc, "(no paths registered)\n");
-    if (trunc)
-        n = sus_path_list_puts(buf, n, &trunc,
+	if (!sus_path_count)
+		n = sus_path_list_puts(buf, n, &trunc, "(no paths registered)\n");
+	if (trunc)
+		n = sus_path_list_puts(buf, n, &trunc,
                        "(truncated: the table holds more rules than one page; the rules are intact)\n");
-    return n < (int)size ? n : (int)size - 1;
+	return n < (int)size ? n : (int)size - 1;
 }
 
 static int sus_path_show_list(char *buf, const struct kernel_param *kp)
 {
-    return sus_path_format_list(buf, PAGE_SIZE);
+	return sus_path_format_list(buf, PAGE_SIZE);
 }
 
 /* ---- /proc/susfs_path: the same table and the same command layer as hide_list ----
  * cat it for the listing; add <path> / del <path> / clear as above.  Same contract as the other
- * control nodes: mode 0777 so DAC does not answer EACCES first, root-only through the uid check
- * in open() AND write() (an fd opened before privileges were dropped is not a way in either),
- * and registered in the self-protected set so everyone else gets ENOENT. */
+ * control nodes: mode 0777 so DAC does not answer EACCES first, gated by susfs_control_visible()
+ * in open() AND write() (an fd opened before the writer dropped privileges is not a way in
+ * either), and registered in the self-protected set so a caller that is not allowed gets ENOENT.
+ */
 static struct proc_dir_entry *sus_path_node_entry;
 
 static int sus_path_proc_show(struct seq_file *m, void *v)
 {
-    char *buf = kvmalloc(PAGE_SIZE, GFP_KERNEL);
-    int n;
+	char *buf = kvmalloc(PAGE_SIZE, GFP_KERNEL);
+	int n;
 
-    if (!buf)
-        return -ENOMEM;
-    n = sus_path_format_list(buf, PAGE_SIZE);
-    if (n > 0)
-        seq_write(m, buf, (size_t)n);
-    kvfree(buf);
-    return 0;
+	if (!buf)
+		return -ENOMEM;
+	n = sus_path_format_list(buf, PAGE_SIZE);
+	if (n > 0)
+		seq_write(m, buf, (size_t)n);
+	kvfree(buf);
+	return 0;
 }
 
-static int sus_path_proc_open(struct inode *inode, struct file *file)
-{
-    /* 0777 node + this check: a restrictive mode would answer EACCES (advertising that the
-     * node exists) before sus_path could answer ENOENT. */
-    if (!susfs_control_visible())
-        return -ENOENT;
-    return single_open(file, sus_path_proc_show, NULL);
-}
+	/* 0777 node + this check: a restrictive mode would answer EACCES (advertising that the
+	 * node exists) before sus_path could answer ENOENT.
+	 */
+	SUSFS_PROC_ONE_OPEN(sus_path_proc, sus_path_proc_show)
 
 static ssize_t sus_path_proc_write(struct file *file, const char __user *buf,
                                    size_t len, loff_t *off)
 {
-    char cmd[SUS_PATH_LEN + 16];
-    int rc;
+	char cmd[SUS_PATH_LEN + 16];
+	int rc;
 
-    /* Same reason as the open check: an fd opened before the process dropped
-     * privileges must not become a way in. */
-    if (!susfs_control_visible())
-        return -ENOENT;
-    if (len == 0)
-        return 0;
-    if (len >= sizeof(cmd))
-        return -EINVAL;
-    if (copy_from_user(cmd, buf, len))
-        return -EFAULT;
-    cmd[len] = '\0';
+	/* Same reason as the open check: an fd opened before the process dropped
+	 * privileges must not become a way in.
+	 */
+	if (!susfs_control_visible())
+		return -ENOENT;
+	if (len == 0)
+		return 0;
+	if (len >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, buf, len))
+		return -EFAULT;
+	cmd[len] = '\0';
 
-    rc = sus_path_command(cmd, NULL);
-    if (rc)
-        return rc;
-    return len;	/* success reports the count, like every other node */
+	rc = sus_path_command(cmd, NULL);
+	if (rc)
+		return rc;
+	return len;	/* success reports the count, like every other node */
 }
 
 static const struct proc_ops sus_path_proc_ops = {
-    .proc_open = sus_path_proc_open,
-    .proc_read = seq_read,
-    .proc_write = sus_path_proc_write,
-    .proc_lseek = seq_lseek,
-    .proc_release = single_release,
+	.proc_open = sus_path_proc_open,
+	.proc_read = seq_read,
+	.proc_write = sus_path_proc_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
 };
 
 static const struct kernel_param_ops sus_path_list_ops = {
-    .get = sus_path_show_list,
-    .set = sus_path_store_list,
+	.get = sus_path_show_list,
+	.set = sus_path_store_list,
 };
 /* 0600, not 0444: this listing names every hidden path, so an app must not be able to read it -
  * that would hand a detector the exact answer it looks for.  The write bit is what makes a
- * mistaken rule removable (see sus_path_store_list). */
+ * mistaken rule removable (see sus_path_store_list).
+ */
 module_param_cb(hide_list, &sus_path_list_ops, NULL, 0600);
 
 /* ---- diagnostic: why does a registered rule not match? ----
  * echo /proc/susfs_kstat > .../parameters/sus_path_probe, then cat it: resolves the path as
  * sus_path_add_hidden_ex() does and reports the identity a reader would see next to the rule meant
  * to match it - the one question the counters cannot answer, which otherwise needs a kernel
- * debugger.  Process context only (kern_path sleeps); 0600 for the same reason hide_list is. */
+ * debugger.  Process context only (kern_path sleeps); 0600 for the same reason hide_list is.
+ */
 static char sus_path_probe_report[640];
 
 static int sus_path_probe_apply(const char *val)
 {
-    struct sus_path_entry *e;
-    struct path p;
-    struct inode *inode;
-    char path[SUS_PATH_LEN];
-    int i, rc, n, room;
+	struct sus_path_entry *e;
+	struct path p;
+	struct inode *inode;
+	char path[SUS_PATH_LEN];
+	int i, rc, n, room;
 
-    strscpy(path, val, sizeof(path));
-    /* A shell `echo` leaves a newline behind; trim it (and trailing spaces). */
-    for (i = (int)strlen(path) - 1; i >= 0 && (path[i] == '\n' || path[i] == '\r' || path[i] == ' '); i--)
-        path[i] = '\0';
-    if (!path[0])
-        return -EINVAL;
+	strscpy(path, val, sizeof(path));
+	/* A shell `echo` leaves a newline behind; trim it (and trailing spaces). */
+	for (i = (int)strlen(path) - 1; i >= 0 && (path[i] == '\n' || path[i] == '\r' || path[i] == ' '); i--)
+		path[i] = '\0';
+	if (!path[0])
+		return -EINVAL;
 
-    rc = kern_path(path, LOOKUP_FOLLOW, &p);
-    if (rc) {
-        scnprintf(sus_path_probe_report, sizeof(sus_path_probe_report),
+	rc = kern_path(path, LOOKUP_FOLLOW, &p);
+	if (rc) {
+		scnprintf(sus_path_probe_report, sizeof(sus_path_probe_report),
               "path=%s: kern_path failed rc=%d\n", path, rc);
-        return 0;
-    }
-    inode = d_inode(p.dentry);
-    if (!inode) {
-        path_put(&p);
-        scnprintf(sus_path_probe_report, sizeof(sus_path_probe_report),
+		return 0;
+	}
+	inode = d_inode(p.dentry);
+	if (!inode) {
+		path_put(&p);
+		scnprintf(sus_path_probe_report, sizeof(sus_path_probe_report),
               "path=%s: no inode (negative dentry)\n", path);
-        return 0;
-    }
+		return 0;
+	}
 
-    n = scnprintf(sus_path_probe_report, sizeof(sus_path_probe_report),
+	n = scnprintf(sus_path_probe_report, sizeof(sus_path_probe_report),
               "path=%s\n  resolved: inode=%px dev=%llu ino=%llu uid=%u in_hidden_set=%d\n",
               path, inode, (unsigned long long)inode->i_sb->s_dev,
               (unsigned long long)inode->i_ino, current_uid().val,
               (int)sus_path_inode_hidden(inode));
 
-    spin_lock(&sus_path_lock);
-    list_for_each_entry(e, &sus_path_list, list) {
-        if (e->dev != (u64)inode->i_sb->s_dev || e->ino != (u64)inode->i_ino)
-            continue;
-        room = (int)sizeof(sus_path_probe_report) - n;
-        if (room < 200)
-            break;
-        i = scnprintf(sus_path_probe_report + n, room,
+	spin_lock(&sus_path_lock);
+	list_for_each_entry(e, &sus_path_list, list) {
+		if (e->dev != (u64)inode->i_sb->s_dev || e->ino != (u64)inode->i_ino)
+			continue;
+		room = (int)sizeof(sus_path_probe_report) - n;
+		if (room < 200)
+			break;
+		i = scnprintf(sus_path_probe_report + n, room,
                   "  rule: inode=%px name=%s self_protect=%d ptr_equal=%d gate_inode=%d gate_any=%d\n",
                   e->inode, e->name, (int)e->self_protect,
                   (int)(e->inode == inode), (int)sus_path_entry_gate(e, inode),
                   (int)sus_path_entry_gate(e, NULL));
-        if (i >= room)
-            break;
-        n += i;
-    }
-    spin_unlock(&sus_path_lock);
-    path_put(&p);
-    return 0;
+		if (i >= room)
+			break;
+		n += i;
+	}
+	spin_unlock(&sus_path_lock);
+	path_put(&p);
+	return 0;
 }
 
 static int sus_path_probe_set(const char *val, const struct kernel_param *kp)
 {
-    mutex_lock(&sus_path_param_lock);
-    if (sus_path_ready) {
-        mutex_unlock(&sus_path_param_lock);
-        return sus_path_probe_apply(val);
-    }
+	mutex_lock(&sus_path_param_lock);
+	if (sus_path_ready) {
+		mutex_unlock(&sus_path_param_lock);
+		return sus_path_probe_apply(val);
+	}
 
-    /* parse_args(): cache only - see hide_list_pending (the probe reads a path, nothing here does). */
-    strscpy(sus_path_probe_pending, val, sizeof(sus_path_probe_pending));
-    sus_path_probe_given = true;
-    mutex_unlock(&sus_path_param_lock);
-    return 0;
+	/* parse_args(): cache only - see hide_list_pending (the probe reads a path, nothing here does). */
+	strscpy(sus_path_probe_pending, val, sizeof(sus_path_probe_pending));
+	sus_path_probe_given = true;
+	mutex_unlock(&sus_path_param_lock);
+	return 0;
 }
 
 static int sus_path_probe_get(char *buf, const struct kernel_param *kp)
 {
-    return scnprintf(buf, PAGE_SIZE, "%s",
+	return scnprintf(buf, PAGE_SIZE, "%s",
              sus_path_probe_report[0] ? sus_path_probe_report : "(no path probed yet)\n");
 }
 
 static const struct kernel_param_ops sus_path_probe_ops = {
-    .get = sus_path_probe_get,
-    .set = sus_path_probe_set,
+	.get = sus_path_probe_get,
+	.set = sus_path_probe_set,
 };
 module_param_cb(sus_path_probe, &sus_path_probe_ops, NULL, 0600);
 
 /* Add a path to the hidden set from kernel code, bypassing the supercall; used by susfs_init() to
  * self-hide the /proc control nodes.  Same entry shape and ihold discipline as
  * sus_path_supercall(): the inode pointer is what the LSM layer matches on and it must outlive
- * path_put() below. */
+ * path_put() below.
+ */
 static int sus_path_publish_entry(struct sus_path_entry *e, bool merge_pending)
 {
-    struct sus_path_entry *cur;
-    int rc = 0;
+	struct sus_path_entry *cur, *tmp;
+	LIST_HEAD(doomed);
+	int rc = 0;
 
-    mutex_lock(&sus_path_lifecycle_lock);
-    if (READ_ONCE(sus_path_stopping)) {
-        mutex_unlock(&sus_path_lifecycle_lock);
-        return -ESHUTDOWN;
-    }
-    if (e->inode && READ_ONCE(sus_path_lifetime_watch)) {
-        rc = susfs_sb_watch_add(e->sb);
-        if (rc) {
-            mutex_unlock(&sus_path_lifecycle_lock);
-            return rc;
-        }
-    }
-    spin_lock(&sus_path_lock);
-    list_for_each_entry(cur, &sus_path_list, list) {
-        if ((e->inode && cur->inode == e->inode) ||
-            (!e->inode && !cur->inode && !strcmp(cur->path, e->path))) {
-            rc = 1;
-            goto out;
-        }
-        if (merge_pending && e->inode && !cur->inode &&
-            !strcmp(cur->path, e->path)) {
-            cur->sb = e->sb;
-            cur->dev = e->dev;
-            cur->ino = e->ino;
-            strscpy(cur->name, e->name, sizeof(cur->name));
-            /* e was armed before publish: its inode points at our i_op copy and e->orig_iop
-             * holds the original.  The copy now belongs to cur, so the original must move with
-             * it - otherwise cur->orig_iop stays NULL, the restore on retire is a no-op, and
-             * the inode keeps a pointer into this module after it is unloaded. */
-            cur->orig_iop = e->orig_iop;
-            e->orig_iop = NULL;
-            cur->inode = e->inode;
-            e->inode = NULL;
-            atomic_dec(&sus_path_n_pending);
-            sus_path_relax_mode(cur);
-            rc = 1;
-            goto out;
-        }
-    }
-    if (sus_path_count >= SUS_PATH_MAX_ENTRIES) {
-        rc = -ENOSPC;
-        goto out;
-    }
-    list_add_tail(&e->list, &sus_path_list);
-    sus_path_count++;
-    if (!e->self_protect)
-        sus_path_user_count++;
-    if (e->inode)
-        sus_path_relax_mode(e);
-    else
-        atomic_inc(&sus_path_n_pending);
+	mutex_lock(&sus_path_lifecycle_lock);
+	if (READ_ONCE(sus_path_stopping)) {
+		mutex_unlock(&sus_path_lifecycle_lock);
+		return -ESHUTDOWN;
+	}
+	if (e->inode && READ_ONCE(sus_path_lifetime_watch)) {
+		rc = susfs_sb_watch_add(e->sb);
+		if (rc) {
+			mutex_unlock(&sus_path_lifecycle_lock);
+			return rc;
+		}
+	}
+	spin_lock(&sus_path_lock);
+	list_for_each_entry(cur, &sus_path_list, list) {
+		if ((e->inode && cur->inode == e->inode) ||
+			(!e->inode && !cur->inode && !strcmp(cur->path, e->path))) {
+			rc = 1;
+			goto out;
+		}
+		if (merge_pending && e->inode && !cur->inode &&
+			!strcmp(cur->path, e->path)) {
+			cur->sb = e->sb;
+			cur->dev = e->dev;
+			cur->ino = e->ino;
+			strscpy(cur->name, e->name, sizeof(cur->name));
+			/* e was armed before publish: its inode points at our i_op copy and e->orig_iop
+			 * holds the original.  The copy now belongs to cur, so the original must move with
+			 * it - otherwise cur->orig_iop stays NULL, the restore on retire is a no-op, and
+			 * the inode keeps a pointer into this module after it is unloaded.
+			 */
+			cur->orig_iop = e->orig_iop;
+			e->orig_iop = NULL;
+			cur->inode = e->inode;
+			e->inode = NULL;
+			atomic_dec(&sus_path_n_pending);
+			sus_path_relax_mode(cur);
+			rc = 1;
+			goto out;
+		}
+	}
+	/* Pass 2: retire ordinary rules that answer for this path through a dead inode.
+	 *
+	 * A dynamic pseudo-filesystem hands out a fresh inode number once its dentry is evicted
+	 * (proc_sysctl does this for every /proc/sys/net/<iface>/conf/<key> entry), so a
+	 * re-registered path never matches the entry stored for the previous inode: the two would
+	 * stack up, each holding an ihold() reference, until SUS_PATH_MAX_ENTRIES answers -ENOSPC.
+	 * Once the inode is gone, path equality is the only key left, and an ordinary rule is
+	 * policy about the path rather than about that one inode.  Retiring before the cap check
+	 * is what lets a re-registration replace its own slot instead of being refused by it.
+	 */
+	if (e->inode && !e->self_protect)
+		list_for_each_entry_safe(cur, tmp, &sus_path_list, list) {
+			if (cur->self_protect || !cur->inode ||
+			    cur->inode == e->inode || strcmp(cur->path, e->path))
+				continue;
+			sus_path_retire_entry(cur, &doomed);
+		}
+	/* Pass 3: a resolved rule supersedes the pending slots queued for its path.  Keeping
+	 * them would leave the resolved rule and its own pending copy holding two of the 8192
+	 * slots for one path, so re-registering a path that was added while it did not exist
+	 * yet would exhaust the table at half occupancy.
+	 */
+	if (e->inode && !e->self_protect)
+		list_for_each_entry_safe(cur, tmp, &sus_path_list, list) {
+			if (cur->self_protect || cur->inode || strcmp(cur->path, e->path))
+				continue;
+			sus_path_retire_entry(cur, &doomed);
+		}
+	if (sus_path_count >= SUS_PATH_MAX_ENTRIES) {
+		rc = -ENOSPC;
+		goto out;
+	}
+	list_add_tail(&e->list, &sus_path_list);
+	sus_path_count++;
+	if (!e->self_protect)
+		sus_path_user_count++;
+	if (e->inode)
+		sus_path_relax_mode(e);
+	else
+		atomic_inc(&sus_path_n_pending);
 out:
-    spin_unlock(&sus_path_lock);
-    mutex_unlock(&sus_path_lifecycle_lock);
-    return rc;
+	spin_unlock(&sus_path_lock);
+	/* Same order as sus_path_release_one(): the mode restore takes the lock again, and the
+	 * reference drop can sleep and evict, so both wait for the lifecycle lock to be gone.
+	 */
+	list_for_each_entry_safe(cur, tmp, &doomed, list)
+		sus_path_restore_mode(cur);
+	mutex_unlock(&sus_path_lifecycle_lock);
+	list_for_each_entry_safe(cur, tmp, &doomed, list) {
+		sus_path_iop_restore(cur);
+		iput(cur->inode);
+		spin_lock(&sus_path_lock);
+		list_del(&cur->retiring_list);
+		spin_unlock(&sus_path_lock);
+		wake_up_all(&sus_path_release_wait);
+		kfree(cur);
+	}
+	return rc;
 }
 
 static int sus_path_add_hidden_ex(const char *path, bool self_protect)
 {
-    struct path p;
-    struct inode *inode;
-    struct sus_path_entry *e;
-    int rc;
+	struct path p;
+	struct inode *inode;
+	struct sus_path_entry *e;
+	char norm[SUS_PATH_LEN];
+	int rc;
 
-    rc = kern_path(path, LOOKUP_FOLLOW, &p);
-    if (rc)
-        return rc;
-    inode = d_inode(p.dentry);
-    if (!inode) {
-        path_put(&p);
-        return -ENOENT;
-    }
-    e = kzalloc(sizeof(*e), GFP_KERNEL);
-    if (!e) {
-        path_put(&p);
-        return -ENOMEM;
-    }
-    e->sb = inode->i_sb;
-    e->dev = (u64)inode->i_sb->s_dev;
-    e->ino = (u64)inode->i_ino;
-    e->inode = inode;
-    e->self_protect = self_protect;
-    ihold(inode);
-    if (sus_path_iop_arm(e))
-        atomic_inc(&n_iop_arm_fail);
-    strscpy(e->name, p.dentry->d_name.name, sizeof(e->name));
-    sus_path_entry_set_path(e, path);
-    INIT_LIST_HEAD(&e->list);
-    rc = sus_path_publish_entry(e, false);
-    if (rc) {
-        sus_path_iop_restore(e);
-        iput(e->inode);
-        kfree(e);
-    }
-    path_put(&p);
-    if (rc < 0)
-        return rc;
-    sus_path_hooks_arm();
-    return 0;
+	if (sus_path_norm_path(path, norm, sizeof(norm)) < 0)
+		return -ENAMETOOLONG;
+	rc = kern_path(path, LOOKUP_FOLLOW, &p);
+	if (rc)
+		return rc;
+	inode = d_inode(p.dentry);
+	if (!inode) {
+		path_put(&p);
+		return -ENOENT;
+	}
+	e = kzalloc(sizeof(*e), GFP_KERNEL);
+	if (!e) {
+		path_put(&p);
+		return -ENOMEM;
+	}
+	e->sb = inode->i_sb;
+	e->dev = (u64)inode->i_sb->s_dev;
+	e->ino = (u64)inode->i_ino;
+	e->inode = inode;
+	e->self_protect = self_protect;
+	ihold(inode);
+	if (sus_path_iop_arm(e))
+		atomic_inc(&n_iop_arm_fail);
+	strscpy(e->name, p.dentry->d_name.name, sizeof(e->name));
+	sus_path_entry_set_path(e, path);
+	INIT_LIST_HEAD(&e->list);
+	rc = sus_path_publish_entry(e, false);
+	if (rc) {
+		sus_path_iop_restore(e);
+		iput(e->inode);
+		kfree(e);
+	}
+	path_put(&p);
+	if (rc < 0)
+		return rc;
+	sus_path_hooks_arm();
+	return 0;
 }
 
 /* Register one of the module's own control nodes: same table, flagged so the gate hides it from
- * every non-root caller rather than only from apps (sus_path_entry_gate(e, NULL)). */
+ * every non-root caller rather than only from apps (sus_path_entry_gate(e, NULL)).
+ */
 int sus_path_add_self_hidden(const char *path)
 {
 	return sus_path_add_hidden_ex(path, true);
@@ -2786,7 +3070,8 @@ int sus_path_add_hidden(const char *path)
  * __lsm_ro_after_init and RKP refuses the write, so the same decision runs from a kprobe on the
  * LSM implementation instead; `entry` then stays NULL and the armed probe is the evidence.  The
  * gate this feeds (susfs_control_node_allowed()) asks whether this layer can still answer ENOENT
- * for the control nodes, and a kprobe on selinux_inode_permission answers that just as well. */
+ * for the control nodes, and a kprobe on selinux_inode_permission answers that just as well.
+ */
 bool sus_path_lsm_active(void)
 {
 #if SUSFS_SAMSUNG_NO_PATCH_TEXT
@@ -2799,214 +3084,227 @@ bool sus_path_lsm_active(void)
 
 int sus_path_init(void)
 {
-    int rc;
+	int rc;
 
-    WRITE_ONCE(sus_path_stopping, false);
-    WRITE_ONCE(sus_path_lifetime_watch, false);
-    rc = susfs_sb_watch_init(sus_path_sb_release);
-    if (rc == -EOPNOTSUPP || rc == -ENOSYS) {
-        pr_warn("sus_path: fsnotify lifetime cleanup unavailable (%d); using legacy inode holds\n",
-                rc);
-    } else if (rc) {
-        pr_err("sus_path: filesystem cleanup initialization failed %d - refusing inode holds\n", rc);
-        return rc;
-    } else {
-        WRITE_ONCE(sus_path_lifetime_watch, true);
-    }
+	WRITE_ONCE(sus_path_stopping, false);
+	WRITE_ONCE(sus_path_lifetime_watch, false);
+	rc = susfs_sb_watch_init(sus_path_sb_release);
+	if (rc == -EOPNOTSUPP || rc == -ENOSYS) {
+		pr_warn("sus_path: fsnotify lifetime cleanup unavailable (%d); using legacy inode holds\n",
+				rc);
+	} else if (rc) {
+		pr_err("sus_path: filesystem cleanup initialization failed %d - refusing inode holds\n", rc);
+		return rc;
+	} else {
+		WRITE_ONCE(sus_path_lifetime_watch, true);
+	}
 
-    /* kvmalloc, not kmalloc: 64 KB of physically contiguous order-4 memory is not available on a
-     * phone that has been up for a while (measured: MemFree 394 MB, and kmalloc_order failed with a
-     * WARN in its call trace), while vmalloc memory is just as usable here - the buffer is only
-     * touched from the getdents64 filter, which never faults on it.  A failure is not fatal: listings
-     * then go unfiltered and the other layers still come up. */
-    dirent_tmp = kvmalloc(DIRENT_BUF_SIZE, GFP_KERNEL);
-    if (!dirent_tmp)
-        pr_warn("sus_path: dirent scratch buffer unavailable, listings will not be filtered\n");
+	/* kvmalloc, not kmalloc: 64 KB of physically contiguous order-4 memory is not available on a
+	 * phone that has been up for a while (measured: MemFree 394 MB, and kmalloc_order failed with a
+	 * WARN in its call trace), while vmalloc memory is just as usable here - the buffer is only
+	 * touched from the getdents64 filter, which never faults on it.  A failure is not fatal: listings
+	 * then go unfiltered and the other layers still come up.
+	 */
+	dirent_tmp = kvmalloc(DIRENT_BUF_SIZE, GFP_KERNEL);
+	if (!dirent_tmp)
+		pr_warn("sus_path: dirent scratch buffer unavailable, listings will not be filtered\n");
 
-    /* The dirent rewrite rides the stat layer's table entries (registered with the stat family),
-     * not a probe of its own, and nothing has to be armed for it on the first rule: what keeps that
-     * callback cheap while there is nothing to filter is the rule-count check inside
-     * sus_path_filter().  The scratch buffer above is what the rewrite itself needs, so it is
-     * allocated here rather than at first use. */
-    SUSFS_LOGI("sus_path: dirent rewrite rides the stat layer's table entries (no probe of its own)\n");
+	/* The dirent rewrite rides the stat layer's table entries (registered with the stat family),
+	 * not a probe of its own, and nothing has to be armed for it on the first rule: what keeps that
+	 * callback cheap while there is nothing to filter is the rule-count check inside
+	 * sus_path_filter().  The scratch buffer above is what the rewrite itself needs, so it is
+	 * allocated here rather than at first use.
+	 */
+	SUSFS_LOGI("sus_path: dirent rewrite rides the stat layer's table entries (no probe of its own)\n");
 
 
-    /* LSM hooks: reject path-based access to registered inodes outright.  These two ARE the
-     * mechanism - a registered path is hidden only because this layer answers ENOENT.  A failure
-     * here used to be a warning with a zero return, so add_sus_path() reported success while
-     * nothing was hidden; loading now fails instead. */
-    rc = ksu_register_lsm_hook(&sus_path_getattr_hook);
-    if (rc) {
-        pr_err("sus_path: getattr hook failed %d - nothing would be hidden, refusing to load\n", rc);
-        /* The scratch buffer is already allocated; the caller is about to fail the load, and a
-         * vmalloc'd buffer is not part of the module's own memory, so nobody else would free it. */
-        kvfree(dirent_tmp);
-        dirent_tmp = NULL;
-        return rc;
-    }
-    SUSFS_LOGI("sus_path: getattr hook inserted ahead of the chain (node %px)\n",
-            susfs_lsm_hook_target(&sus_path_getattr_hook));
+	/* LSM hooks: reject path-based access to registered inodes outright.  These two ARE the
+	 * mechanism - a registered path is hidden only because this layer answers ENOENT.  A failure
+	 * here used to be a warning with a zero return, so add_sus_path() reported success while
+	 * nothing was hidden; loading now fails instead.
+	 */
+	rc = ksu_register_lsm_hook(&sus_path_getattr_hook);
+	if (rc) {
+		pr_err("sus_path: getattr hook failed %d - nothing would be hidden, refusing to load\n", rc);
+		/* The scratch buffer is already allocated; the caller is about to fail the load, and a
+		 * vmalloc'd buffer is not part of the module's own memory, so nobody else would free it.
+		 */
+		kvfree(dirent_tmp);
+		dirent_tmp = NULL;
+		return rc;
+	}
+	SUSFS_LOGI("sus_path: getattr hook inserted ahead of the chain (node %px)\n",
+			susfs_lsm_hook_target(&sus_path_getattr_hook));
 
-    rc = ksu_register_lsm_hook(&sus_path_perm_hook);
-    if (rc) {
-        pr_err("sus_path: perm hook failed %d - nothing would be hidden, refusing to load\n", rc);
-        ksu_unregister_lsm_hook(&sus_path_getattr_hook);
-        kvfree(dirent_tmp);
-        dirent_tmp = NULL;
-        return rc;
-    }
-    SUSFS_LOGI("sus_path: perm hook inserted ahead of the chain (node %px)\n",
-            susfs_lsm_hook_target(&sus_path_perm_hook));
+	rc = ksu_register_lsm_hook(&sus_path_perm_hook);
+	if (rc) {
+		pr_err("sus_path: perm hook failed %d - nothing would be hidden, refusing to load\n", rc);
+		ksu_unregister_lsm_hook(&sus_path_getattr_hook);
+		kvfree(dirent_tmp);
+		dirent_tmp = NULL;
+		return rc;
+	}
+	SUSFS_LOGI("sus_path: perm hook inserted ahead of the chain (node %px)\n",
+			susfs_lsm_hook_target(&sus_path_perm_hook));
 
-    /* Name-based and metadata operations: without these an app that can write the parent directory
-     * can delete or rename a hidden file, and a hidden file can still be probed or modified through
-     * statfs/xattr/inotify - or answered with EPERM/EACCES, which says it exists. */
-    {
-        struct ksu_lsm_hook *extra[] = {
-            &sus_path_unlink_hook, &sus_path_rmdir_hook,
-            &sus_path_rename_hook, &sus_path_link_hook,
-            &sus_path_statfs_hook, &sus_path_setattr_hook,
-            &sus_path_getxattr_hook, &sus_path_listxattr_hook,
-            &sus_path_setxattr_hook, &sus_path_removexattr_hook,
-            &sus_path_notify_hook,
-            &sus_path_readlink_hook,
-        };
-        int i;
+	/* Name-based and metadata operations: without these an app that can write the parent directory
+	 * can delete or rename a hidden file, and a hidden file can still be probed or modified through
+	 * statfs/xattr/inotify - or answered with EPERM/EACCES, which says it exists.
+	 */
+	{
+		struct ksu_lsm_hook *extra[] = {
+			&sus_path_unlink_hook, &sus_path_rmdir_hook,
+			&sus_path_rename_hook, &sus_path_link_hook,
+			&sus_path_statfs_hook, &sus_path_setattr_hook,
+			&sus_path_getxattr_hook, &sus_path_listxattr_hook,
+			&sus_path_setxattr_hook, &sus_path_removexattr_hook,
+			&sus_path_notify_hook,
+			&sus_path_readlink_hook,
+		};
+		int i;
 
-        for (i = 0; i < (int)ARRAY_SIZE(extra); i++) {
-            rc = ksu_register_lsm_hook(extra[i]);
-            if (rc) {
-                /* Not fatal - the core two hooks are up, so a hidden path is still hidden -
-                 * but one class of operation is NOT covered, so it is counted and named in
-                 * hide_list rather than only logged. */
-                if (!n_lsm_ext_fail)
-                    first_lsm_ext_fail = extra[i]->head_name;
-                n_lsm_ext_fail++;
-                pr_warn("sus_path: %s hook failed %d - that operation will not be covered\n",
-                        extra[i]->head_name, rc);
-            } else {
-                SUSFS_LOGI("sus_path: %s hook inserted ahead of the chain (node %px)\n",
-                        extra[i]->head_name, susfs_lsm_hook_target(extra[i]));
-            }
-        }
-        if (n_lsm_ext_fail)
-            pr_warn("sus_path: %d/%d secondary hooks failed (first: %s)\n",
-                    n_lsm_ext_fail, (int)ARRAY_SIZE(extra), first_lsm_ext_fail);
-    }
+		for (i = 0; i < (int)ARRAY_SIZE(extra); i++) {
+			rc = ksu_register_lsm_hook(extra[i]);
+			if (rc) {
+				/* Not fatal - the core two hooks are up, so a hidden path is still hidden -
+				 * but one class of operation is NOT covered, so it is counted and named in
+				 * hide_list rather than only logged.
+				 */
+				if (!n_lsm_ext_fail)
+					first_lsm_ext_fail = extra[i]->head_name;
+				n_lsm_ext_fail++;
+				pr_warn("sus_path: %s hook failed %d - that operation will not be covered\n",
+						extra[i]->head_name, rc);
+			} else {
+				SUSFS_LOGI("sus_path: %s hook inserted ahead of the chain (node %px)\n",
+						extra[i]->head_name, susfs_lsm_hook_target(extra[i]));
+			}
+		}
+		if (n_lsm_ext_fail)
+			pr_warn("sus_path: %d/%d secondary hooks failed (first: %s)\n",
+					n_lsm_ext_fail, (int)ARRAY_SIZE(extra), first_lsm_ext_fail);
+	}
 
-    /* The DAC probes, the syscall-entry kprobes and the path-string probes are DELETED, not
-     * merely disabled: the mode relax in sus_path_relax_mode() covers the case where DAC
-     * answers EACCES before any LSM hook runs, and a hook that cannot fire reads as coverage.
-     * One of them also caused an FPAC panic, which is why they are not restored in
-     * their former shape. */
+	/* The DAC probes, the syscall-entry kprobes and the path-string probes are DELETED, not
+	 * merely disabled: the mode relax in sus_path_relax_mode() covers the case where DAC
+	 * answers EACCES before any LSM hook runs, and a hook that cannot fire reads as coverage.
+	 * One of them also caused an FPAC panic, which is why they are not restored in
+	 * their former shape.
+	 */
 
-    /* The control node goes up LAST, and only when the layer that hides it is really installed
-     * (susfs_control_node_allowed()): a 0777 world-writable node without the thing that answers
-     * ENOENT for it must not exist.  It has to be created before susfs_self_hide_nodes() runs,
-     * which is why it is here and not in susfs_main.c - that list is registered after every
-     * layer's own init, so paths resolve. */
-    if (susfs_control_node_allowed() && !READ_ONCE(no_extra)) {
-        sus_path_node_entry = proc_create("susfs_path", 0777, NULL, &sus_path_proc_ops);
-        if (!sus_path_node_entry)
-            pr_warn("sus_path: proc_create(susfs_path) failed - the listing stays reachable through the hide_list parameter\n");
-    } else if (READ_ONCE(no_extra)) {
-        SUSFS_LOGI("sus_path: /proc/susfs_path not created (no_extra=1); LSM/dirent stay active\n");
-    } else {
-        SUSFS_LOGI("sus_path: /proc/susfs_path not created (expose_proc=%d lsm=%d)\n",
-                (int)susfs_expose_proc, (int)sus_path_lsm_active());
-    }
+	/* The control node goes up LAST, and only when the layer that hides it is really installed
+	 * (susfs_control_node_allowed()): a 0777 world-writable node without the thing that answers
+	 * ENOENT for it must not exist.  It has to be created before susfs_self_hide_nodes() runs,
+	 * which is why it is here and not in susfs_main.c - that list is registered after every
+	 * layer's own init, so paths resolve.
+	 */
+	if (susfs_control_node_allowed() && !READ_ONCE(no_extra)) {
+		sus_path_node_entry = proc_create("susfs_path", 0777, NULL, &sus_path_proc_ops);
+		if (!sus_path_node_entry)
+			pr_warn("sus_path: proc_create(susfs_path) failed - the listing stays reachable through the hide_list parameter\n");
+	} else if (READ_ONCE(no_extra)) {
+		SUSFS_LOGI("sus_path: /proc/susfs_path not created (no_extra=1); LSM/dirent stay active\n");
+	} else {
+		SUSFS_LOGI("sus_path: /proc/susfs_path not created (expose_proc=%d lsm=%d)\n",
+				(int)susfs_expose_proc, (int)sus_path_lsm_active());
+	}
 
-    /* Apply what the insmod parameters handed over (see hide_list_pending): the import guard has passed
-     * and this layer is up, so this is the first moment they can run for real.  From here on both
-     * setters apply live.  The lock is what makes "cached first, later writes after" hold: a write
-     * landing between ready = true and this apply would otherwise be overwritten by the older value
-     * (hide_list is append-only, but hide_modules' commit is not - same pattern in both layers). */
-    mutex_lock(&sus_path_param_lock);
-    sus_path_ready = true;
-    if (hide_list_given) {
-        rc = sus_path_command(hide_list_pending, NULL);
-        if (rc)
-            pr_warn("sus_path: applying hide_list=\"%s\" from insmod failed %d - that rule is not in effect\n",
-                    hide_list_pending, rc);
-    }
-    if (sus_path_probe_given) {
-        rc = sus_path_probe_apply(sus_path_probe_pending);
-        if (rc)
-            pr_warn("sus_path: sus_path_probe=\"%s\" from insmod failed %d\n", sus_path_probe_pending, rc);
-    }
-    mutex_unlock(&sus_path_param_lock);
-    return 0;
+	/* Apply what the insmod parameters handed over (see hide_list_pending): the import guard has passed
+	 * and this layer is up, so this is the first moment they can run for real.  From here on both
+	 * setters apply live.  The lock is what makes "cached first, later writes after" hold: a write
+	 * landing between ready = true and this apply would otherwise be overwritten by the older value
+	 * (hide_list is append-only, but hide_modules' commit is not - same pattern in both layers).
+	 */
+	mutex_lock(&sus_path_param_lock);
+	sus_path_ready = true;
+	if (hide_list_given) {
+		rc = sus_path_command(hide_list_pending, NULL);
+		if (rc)
+			pr_warn("sus_path: applying hide_list=\"%s\" from insmod failed %d - that rule is not in effect\n",
+					hide_list_pending, rc);
+	}
+	if (sus_path_probe_given) {
+		rc = sus_path_probe_apply(sus_path_probe_pending);
+		if (rc)
+			pr_warn("sus_path: sus_path_probe=\"%s\" from insmod failed %d\n", sus_path_probe_pending, rc);
+	}
+	mutex_unlock(&sus_path_param_lock);
+	return 0;
 }
 
 void sus_path_exit(void)
 {
-    mutex_lock(&sus_path_lifecycle_lock);
-    spin_lock(&sus_path_lock);
-    WRITE_ONCE(sus_path_stopping, true);
-    spin_unlock(&sus_path_lock);
-    mutex_unlock(&sus_path_lifecycle_lock);
+	mutex_lock(&sus_path_lifecycle_lock);
+	spin_lock(&sus_path_lock);
+	WRITE_ONCE(sus_path_stopping, true);
+	spin_unlock(&sus_path_lock);
+	mutex_unlock(&sus_path_lifecycle_lock);
 
-    /* Our own node goes down first, while the LSM layer that hides it is still armed: the
-     * reverse order would expose a 0777 control surface for the duration of the unload. */
-    if (sus_path_node_entry) {
-        proc_remove(sus_path_node_entry);
-        sus_path_node_entry = NULL;
-    }
+	/* Our own node goes down first, while the LSM layer that hides it is still armed: the
+	 * reverse order would expose a 0777 control surface for the duration of the unload.
+	 */
+	if (sus_path_node_entry) {
+		proc_remove(sus_path_node_entry);
+		sus_path_node_entry = NULL;
+	}
 
-    /* Unregister the hooks FIRST: after this nothing can match, so the entries (and their inode
-     * references) can be torn down safely.  The dirent side needs no teardown of its own: it has
-     * no flag to clear and no entry of its own - the entries it rides belong to the stat family,
-     * so they are restored there, not here.
-     *
-     * ORDER DEPENDENCY, and it is now the only thing that makes that safe: susfs_layers_down() tears
-     * the layer table down in reverse, and the stat layer sits AFTER this one in susfs_layers[], so
-     * its susfs_fp_remove() calls + susfs_fp_drain() run before this function.  Reordering the table
-     * would leave the wrappers reachable while this layer is being taken apart - the rule table they
-     * read is emptied further down, and there is nothing in between any more (the old shape of this
-     * file cleared a dirent_armed flag here for exactly that window). */
+	/* Unregister the hooks FIRST: after this nothing can match, so the entries (and their inode
+	 * references) can be torn down safely.  The dirent side needs no teardown of its own: it has
+	 * no flag to clear and no entry of its own - the entries it rides belong to the stat family,
+	 * so they are restored there, not here.
+	 *
+	 * ORDER DEPENDENCY, and it is now the only thing that makes that safe: susfs_layers_down() tears
+	 * the layer table down in reverse, and the stat layer sits AFTER this one in susfs_layers[], so
+	 * its susfs_fp_remove() calls + susfs_fp_drain() run before this function.  Reordering the table
+	 * would leave the wrappers reachable while this layer is being taken apart - the rule table they
+	 * read is emptied further down, and there is nothing in between any more (the old shape of this
+	 * file cleared a dirent_armed flag here for exactly that window).
+	 */
 
-    /* The retry timer must be off and no resolution pass may be in flight while the table is
-     * emptied below: a pass re-finds its entry under the lock and never frees anything, but it
-     * may not run past the teardown either.  The pass uses trylock, so this cannot deadlock. */
-    cancel_delayed_work_sync(&sus_path_pending_wq);
-    mutex_lock(&sus_path_pending_lock);
-    mutex_unlock(&sus_path_pending_lock);
-    /* No walk can be in flight now, so the borrowed creds are ours to release. */
-    sus_path_drop_caller_cred();
-    if (sus_path_perm_hook.entry)
-        ksu_unregister_lsm_hook(&sus_path_perm_hook);
-    {
-        struct ksu_lsm_hook *extra[] = {
-            &sus_path_unlink_hook, &sus_path_rmdir_hook,
-            &sus_path_rename_hook, &sus_path_link_hook,
-            &sus_path_statfs_hook, &sus_path_setattr_hook,
-            &sus_path_getxattr_hook, &sus_path_listxattr_hook,
-            &sus_path_setxattr_hook, &sus_path_removexattr_hook,
-            &sus_path_notify_hook,
-            &sus_path_readlink_hook,
-        };
-        int i;
+	/* The retry timer must be off and no resolution pass may be in flight while the table is
+	 * emptied below: a pass re-finds its entry under the lock and never frees anything, but it
+	 * may not run past the teardown either.  The pass uses trylock, so this cannot deadlock.
+	 */
+	cancel_delayed_work_sync(&sus_path_pending_wq);
+	mutex_lock(&sus_path_pending_lock);
+	mutex_unlock(&sus_path_pending_lock);
+	/* No walk can be in flight now, so the borrowed creds are ours to release. */
+	sus_path_drop_caller_cred();
+	if (sus_path_perm_hook.entry)
+		ksu_unregister_lsm_hook(&sus_path_perm_hook);
+	{
+		struct ksu_lsm_hook *extra[] = {
+			&sus_path_unlink_hook, &sus_path_rmdir_hook,
+			&sus_path_rename_hook, &sus_path_link_hook,
+			&sus_path_statfs_hook, &sus_path_setattr_hook,
+			&sus_path_getxattr_hook, &sus_path_listxattr_hook,
+			&sus_path_setxattr_hook, &sus_path_removexattr_hook,
+			&sus_path_notify_hook,
+			&sus_path_readlink_hook,
+		};
+		int i;
 
-        for (i = 0; i < (int)ARRAY_SIZE(extra); i++) {
-            if (extra[i]->entry)
-                ksu_unregister_lsm_hook(extra[i]);
-        }
-    }
-    if (sus_path_getattr_hook.entry)
-        ksu_unregister_lsm_hook(&sus_path_getattr_hook);
+		for (i = 0; i < (int)ARRAY_SIZE(extra); i++) {
+			if (extra[i]->entry)
+				ksu_unregister_lsm_hook(extra[i]);
+		}
+	}
+	if (sus_path_getattr_hook.entry)
+		ksu_unregister_lsm_hook(&sus_path_getattr_hook);
 
-    kvfree(dirent_tmp);
-    dirent_tmp = NULL;
+	kvfree(dirent_tmp);
+	dirent_tmp = NULL;
 
-    while (sus_path_release_one(NULL, NULL, false))
-        ;
-    wait_event(sus_path_release_wait, !sus_path_releases_pending(NULL));
-    /* Every entry restored its inode's i_op before dropping the reference (see
-     * sus_path_iop_restore()), so nothing points at these copies any more; the copies
-     * themselves are ours and go with the module. */
-    sus_path_iops_free();
-    susfs_sb_watch_exit();
-    WRITE_ONCE(sus_path_lifetime_watch, false);
+	while (sus_path_release_one(NULL, NULL, false))
+		;
+	wait_event(sus_path_release_wait, !sus_path_releases_pending(NULL));
+	/* Every entry restored its inode's i_op before dropping the reference (see
+	 * sus_path_iop_restore()), so nothing points at these copies any more; the copies
+	 * themselves are ours and go with the module.
+	 */
+	sus_path_iops_free();
+	susfs_sb_watch_exit();
+	WRITE_ONCE(sus_path_lifetime_watch, false);
 }
 
 /* supercall: CMD_SUSFS_ADD_SUS_PATH (0x55550) / CMD_SUSFS_ADD_SUS_PATH_LOOP (0x55553)
@@ -3020,98 +3318,99 @@ void sus_path_exit(void)
  * A pending rule is not dead weight: it holds its place in the table, so the path is hidden from
  * the moment the background walk resolves its inode; what the pending state delays is every
  * layer - the LSM hooks (by inode) and the dirent filter ((ino, name)) - because none of them can
- * match an inode that does not exist yet. */
+ * match an inode that does not exist yet.
+ */
 void sus_path_supercall(unsigned int cmd, void __user **arg)
 {
-    struct st_susfs_sus_path info = {0};
-    struct sus_path_entry *e;
-    struct path path;
-    struct inode *inode = NULL;
-    bool have_path = false;
-    bool pending_ok = (cmd == CMD_SUSFS_ADD_SUS_PATH_LOOP);
-    int rc;
+	struct st_susfs_sus_path info = {0};
+	struct sus_path_entry *e;
+	struct path path;
+	struct inode *inode = NULL;
+	bool have_path = false;
+	bool pending_ok = (cmd == CMD_SUSFS_ADD_SUS_PATH_LOOP);
+	int rc;
 
-    if (copy_from_user(&info, (void __user *)*arg, sizeof(info))) {
-        info.err = -EFAULT;
-        goto out;
-    }
-    if (!info.target_pathname[0]) {
-        info.err = -EINVAL;
-        goto out;
-    }
-    if (!susfs_abi_path_ok(info.target_pathname, sizeof(info.target_pathname))) {
-        info.err = -ENAMETOOLONG;
-        goto out;
-    }
-    if (READ_ONCE(sus_path_stopping)) {
-        info.err = -ESHUTDOWN;
-        goto out;
-    }
-    rc = kern_path(info.target_pathname, LOOKUP_FOLLOW, &path);
-    if (!rc) {
-        have_path = true;
-        inode = d_inode(path.dentry);
-        if (!inode)
-            rc = -ENOENT;
-    }
-    if (rc && (rc != -ENOENT || !pending_ok)) {
-        info.err = rc;
-        goto out;
-    }
-    e = kzalloc(sizeof(*e), GFP_KERNEL);
-    if (!e) {
-        info.err = -ENOMEM;
-        goto out;
-    }
-    if (inode) {
-        e->sb = inode->i_sb;
-        e->dev = (u64)inode->i_sb->s_dev;
-        e->ino = (u64)inode->i_ino;
-        e->inode = inode;
-        ihold(inode);
-        if (sus_path_iop_arm(e))
-            atomic_inc(&n_iop_arm_fail);
-        strscpy(e->name, path.dentry->d_name.name, sizeof(e->name));
-    }
-    sus_path_entry_set_path(e, info.target_pathname);
-    if (!inode)
-        sus_path_basename(e->path, e->name, sizeof(e->name));
-    INIT_LIST_HEAD(&e->list);
-    rc = sus_path_publish_entry(e, true);
-    if (rc) {
-        if (e->inode) {
-            sus_path_iop_restore(e);
-            iput(e->inode);
-        }
-        kfree(e);
-    }
-    if (rc < 0) {
-        info.err = rc;
-        goto out;
-    }
-    if (inode && !inode->i_ino)
-        pr_warn("sus_path: '%s' reports ino 0 - hidden by inode, but a directory listing cannot be filtered for it\n",
-                info.target_pathname);
-    if (have_path) {
-        path_put(&path);
-        have_path = false;
-    }
-    if (!dirent_tmp) {
-        dirent_tmp = kvmalloc(DIRENT_BUF_SIZE, GFP_KERNEL);
-        if (!dirent_tmp)
-            pr_warn("sus_path: dirent scratch buffer unavailable, listings remain unfiltered\n");
-    }
-    sus_path_hooks_arm();
-    if (!inode) {
-        sus_path_save_caller_cred();
-        sus_path_pending_arm();
-    }
-    info.err = 0;
+	if (copy_from_user(&info, (void __user *)*arg, sizeof(info))) {
+		info.err = -EFAULT;
+		goto out;
+	}
+	if (!info.target_pathname[0]) {
+		info.err = -EINVAL;
+		goto out;
+	}
+	if (!susfs_abi_path_ok(info.target_pathname, sizeof(info.target_pathname))) {
+		info.err = -ENAMETOOLONG;
+		goto out;
+	}
+	if (READ_ONCE(sus_path_stopping)) {
+		info.err = -ESHUTDOWN;
+		goto out;
+	}
+	rc = kern_path(info.target_pathname, LOOKUP_FOLLOW, &path);
+	if (!rc) {
+		have_path = true;
+		inode = d_inode(path.dentry);
+		if (!inode)
+			rc = -ENOENT;
+	}
+	if (rc && (rc != -ENOENT || !pending_ok)) {
+		info.err = rc;
+		goto out;
+	}
+	e = kzalloc(sizeof(*e), GFP_KERNEL);
+	if (!e) {
+		info.err = -ENOMEM;
+		goto out;
+	}
+	if (inode) {
+		e->sb = inode->i_sb;
+		e->dev = (u64)inode->i_sb->s_dev;
+		e->ino = (u64)inode->i_ino;
+		e->inode = inode;
+		ihold(inode);
+		if (sus_path_iop_arm(e))
+			atomic_inc(&n_iop_arm_fail);
+		strscpy(e->name, path.dentry->d_name.name, sizeof(e->name));
+	}
+	sus_path_entry_set_path(e, info.target_pathname);
+	if (!inode)
+		sus_path_basename(e->path, e->name, sizeof(e->name));
+	INIT_LIST_HEAD(&e->list);
+	rc = sus_path_publish_entry(e, true);
+	if (rc) {
+		if (e->inode) {
+			sus_path_iop_restore(e);
+			iput(e->inode);
+		}
+		kfree(e);
+	}
+	if (rc < 0) {
+		info.err = rc;
+		goto out;
+	}
+	if (inode && !inode->i_ino)
+		pr_warn("sus_path: '%s' reports ino 0 - hidden by inode, but a directory listing cannot be filtered for it\n",
+				info.target_pathname);
+	if (have_path) {
+		path_put(&path);
+		have_path = false;
+	}
+	if (!dirent_tmp) {
+		dirent_tmp = kvmalloc(DIRENT_BUF_SIZE, GFP_KERNEL);
+		if (!dirent_tmp)
+			pr_warn("sus_path: dirent scratch buffer unavailable, listings remain unfiltered\n");
+	}
+	sus_path_hooks_arm();
+	if (!inode) {
+		sus_path_save_caller_cred();
+		sus_path_pending_arm();
+	}
+	info.err = 0;
 out:
-    if (have_path)
-        path_put(&path);
-    sus_path_maybe_drop_caller_cred();
-    if (copy_to_user(&((struct st_susfs_sus_path __user *)*arg)->err,
+	if (have_path)
+		path_put(&path);
+	sus_path_maybe_drop_caller_cred();
+	if (copy_to_user(&((struct st_susfs_sus_path __user *)*arg)->err,
                      &info.err, sizeof(info.err)))
-        pr_warn("sus_path supercall copy_to_user failed\n");
+		pr_warn("sus_path supercall copy_to_user failed\n");
 }

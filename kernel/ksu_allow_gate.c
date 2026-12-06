@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * ksu_allow_gate.c - resolve KernelSU's allow predicate once, at load, and hand it to the layers.
  *
@@ -29,7 +29,8 @@ static const char *const ksu_allow_symbols[] = {
 
 /* Written once in init, read by every caller through susfs_ksu_allow_current().  Non-NULL exactly
  * while susfs_ksu_allow_kind == 1, which is what lets the inline above test the kind instead of the
- * pointer on every call. */
+ * pointer on every call.
+ */
 static bool (*ksu_allow_fn)(uid_t uid);
 
 /* 0 = no source resolved (strict fallback), 1 = KernelSU's predicate.  See the header. */
@@ -37,7 +38,8 @@ int susfs_ksu_allow_kind;
 
 /* Whether the control nodes actually carry the ksu_file label, i.e. whether the KernelSU set may
  * be let through the gate at all.  Written once by susfs_relabel_control_nodes(), read by every
- * caller; see ksu_allow_gate.h for why an unrelabelled node has to stay root-only. */
+ * caller; see ksu_allow_gate.h for why an unrelabelled node has to stay root-only.
+ */
 bool susfs_control_relabelled;
 
 /* noinline __nocfi: an indirect call through a resolved address.  CFI checks indirect call sites,
@@ -46,7 +48,8 @@ bool susfs_control_relabelled;
  * The switch is the extension point, and it is deliberately a switch on a kind rather than a chain
  * of ifs: adding a second allow source (another root solution, a local rule table) means adding a
  * case here and setting the kind in init - no caller changes, and the strict default stays put for
- * every kind nobody implemented. */
+ * every kind nobody implemented.
+ */
 bool __nocfi noinline susfs_ksu_allow_ask(uid_t uid)
 {
 	switch (READ_ONCE(susfs_ksu_allow_kind)) {
@@ -54,7 +57,8 @@ bool __nocfi noinline susfs_ksu_allow_ask(uid_t uid)
 		return ksu_allow_fn(uid);
 	default:
 		/* Unreachable while the flag above says a source exists; the strict answer is the safe
-		 * one if the kind ever changes under a caller. */
+		 * one if the kind ever changes under a caller.
+		 */
 		return uid == 0;
 	}
 }
@@ -83,7 +87,8 @@ int susfs_ksu_allow_gate_init(void)
 		 * control surface is root-only whatever this resolves, so a missing symbol changes
 		 * nothing and warning about it names a problem that is not one.  The version alone
 		 * is not enough: below 6.4, expose_proc=0 reaches the same early return and leaves
-		 * the same root-only gate. */
+		 * the same root-only gate.
+		 */
 		if (SUSFS_CONTROL_GATE_CAN_WIDEN && READ_ONCE(susfs_expose_proc))
 			pr_warn("susfs_samsung_lkm: neither %s nor %s is in kallsyms - the privileged-view predicate falls back to uid == 0, so a su-granted app and the manager app are NOT covered here.\n",
 				ksu_allow_symbols[0], ksu_allow_symbols[1]);
