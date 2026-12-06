@@ -3,10 +3,16 @@
 //
 //   (no arguments)   does something already answer the SUSFS supercalls on this kernel
 //   --status-json    what does the ko we just loaded say about itself, as JSON
+//   --statx <path>   the mount id the kernel reports for a path (STATX_MNT_ID)
+//
+// bionic only declares statx() under __USE_GNU.
+#define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -208,9 +214,34 @@ static int wire_probe(void)
     return WIRE_ABSENT;
 }
 
+#ifndef STATX_MNT_ID
+#define STATX_MNT_ID 0x1000U
+#endif
+
+// The whole point of the statx face: an app reads stx_mnt_id and compares it with a
+// /proc/self/mountinfo line.  Print both halves of that comparison for one path so a
+// device run says whether the kernel's own answer is already 0 (a mount the table does
+// not list) or a real id that the module then has to match.
+static int statx_mnt_id(const char *path)
+{
+    struct statx stx;
+
+    memset(&stx, 0, sizeof(stx));
+    if (statx(AT_FDCWD, path, 0, STATX_BASIC_STATS | STATX_MNT_ID, &stx) < 0) {
+        printf("statx %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    printf("path=%s mnt_id=%llu dev=%u:%u ino=%llu\n", path,
+           (unsigned long long)stx.stx_mnt_id, (unsigned)stx.stx_dev_major,
+           (unsigned)stx.stx_dev_minor, (unsigned long long)stx.stx_ino);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--status-json"))
         return status_json();
+    if (argc > 2 && !strcmp(argv[1], "--statx"))
+        return statx_mnt_id(argv[2]);
     return wire_probe();
 }

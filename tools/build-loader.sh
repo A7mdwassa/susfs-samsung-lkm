@@ -16,4 +16,3 @@ clang --target=aarch64-linux-gnu -O2 -fPIC -nostdlib -static-pie \
       -o "$OUT" "$ROOT/tools/susfs_insmod.c"
 
 file "$OUT"
-printf 'sha256: %s\n' "$(sha256sum "$OUT" | cut -d' ' -f1)"
