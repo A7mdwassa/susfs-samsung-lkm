@@ -12,7 +12,7 @@ feature source [susfs4ksu](https://gitlab.com/simonpunk/susfs4ksu).
 
 Each release provides:
 
-- `susfs_samsung_lkm-<kmi>.ko` -- one per kernel KMI (android13-5.15 / android14-6.1 / android15-6.6)
+- `susfs_samsung_lkm-<kmi>.ko` -- one per kernel KMI.
 - `susfs-lkm-module-<tag>-arm64.zip` -- KernelSU module: flash it in a manager, then **soft reboot**;
   `late-load.sh` picks the ko for `/proc/sys/kernel/osrelease` and loads it with `expose_proc=1`
   (loading only, no susfs rules; skipped if susfs is already present). A hard reboot removes both
@@ -32,11 +32,11 @@ The `/proc/susfs_*` control nodes: see [PROC_INTERFACES.en.md](PROC_INTERFACES.e
 | Directory | Contents |
 |---|---|
 | `kernel/` | Module sources. `susfs_*.c` are the feature layers; `susfs_rkp.c` and `susfs_arm64.h` hold the branch patcher and the AArch64 instruction tests; `kallrecon/lib/` is the vendored symbol resolver (only `lib/` is compiled) |
-| `tools/` | Build-time tools. `build-loader.sh` builds `bin/susfs_insmod`; `pack_module.py` builds the module zip; `susfs_insmod.c` and `susfs_probe.c` are the sources for the loader and the status probe |
+| `tools/` | Build-time tools. `build-loader.sh` builds `bin/susfs_insmod`; `pack_module.py` builds the module zip; `susfs_insmod.c`, `susfs_probe.c`, `susfs_cmd.c` and `susfs_plan.c` are the sources for the loader, the status probe, `susfs-ctl` and the plan engine, and the last three ship as `source/` inside the zip |
 | `module/` | KernelSU module skeleton. `module.prop`, `customize.sh`, `post-mount.sh`, `late-load.sh`, `lib.sh`, `uninstall.sh`, `emulated-soft-reboot.sh`, `trampoline/` |
 | `bin/` | Prebuilt aarch64 static binaries. `susfs_insmod` rewrites relocations and loads the ko; `susfs_probe` reads `/proc/susfs_status` |
 
-Build: `./build.sh`, which builds all three KMIs inside the DDK container.
+Build: `./build.sh`, which builds all KMIs inside the DDK container.
 
 ## Module status
 

@@ -12,7 +12,7 @@ SUSFS 的可加载内核模块（LKM）移植，面向三星 RKP/KDP/DEFEX 设�
 
 Release 提供：
 
-- `susfs_samsung_lkm-<kmi>.ko` —— 按内核 KMI 三选一（android13-5.15 / android14-6.1 / android15-6.6）
+- `susfs_samsung_lkm-<kmi>.ko` —— 按内核 KMI 选择。
 - `susfs-lkm-module-<tag>-arm64.zip` —— KernelSU 模块包：管理器刷入后**软重启**，`late-load.sh`
   按 `/proc/sys/kernel/osrelease` 自动选 ko 加载（`expose_proc=1`，只加载、不设 susfs 规则；
   系统已有 susfs 则跳过）。硬重启后两个模块都不在，需重跑 late-load 流程。
@@ -31,11 +31,11 @@ rmmod susfs_samsung_lkm
 | 目录 | 内容 |
 |---|---|
 | `kernel/` | 模块源码。`susfs_*.c` 是各功能层；`susfs_rkp.c`、`susfs_arm64.h` 是分支补丁与 AArch64 指令判定；`kallrecon/lib/` 是符号解析（vendored，只编 `lib/`） |
-| `tools/` | 构建期工具。`build-loader.sh` 编 `bin/susfs_insmod`；`pack_module.py` 打模块 zip；`susfs_insmod.c`、`susfs_probe.c` 是 loader 与状态探针的源码 |
+| `tools/` | 构建期工具。`build-loader.sh` 编 `bin/susfs_insmod`；`pack_module.py` 打模块 zip；`susfs_insmod.c`、`susfs_probe.c`、`susfs_cmd.c`、`susfs_plan.c` 分别是 loader、状态探针、`susfs-ctl` 与 plan 引擎的源码，后三者的源码随 zip 的 `source/` 发布 |
 | `module/` | KernelSU 模块骨架。`module.prop`、`customize.sh`、`post-mount.sh`、`late-load.sh`、`lib.sh`、`uninstall.sh`、`emulated-soft-reboot.sh`、`trampoline/` |
 | `bin/` | 预编译的 aarch64 静态程序。`susfs_insmod` 改重定位后加载 ko；`susfs_probe` 读 `/proc/susfs_status` |
 
-编译：`./build.sh`，在 DDK 容器里按三个 KMI 各编一次。
+编译：`./build.sh`，在 DDK 容器里按 KMI 各编一次。
 
 ## 模块状态
 
@@ -47,6 +47,7 @@ rmmod susfs_samsung_lkm
 | `< 0%` | 已停用/待删除；或卸载后残留在卡片上 |
 | `0.571024%` | 试过加载但没成功；或 ko 在内核里但一层都没 armed |
 | `0.409431%` | 部分生效；或状态读不出来 |
+| `0.456903%` | 全部 armed，但 LSM 载体装上后从未被调用（这一半隐藏是空转） |
 | `1.130205%` | 全部armed，但走的不是分支补丁 |
 | `1.048596%` | 全部armed，走分支补丁 |
 
