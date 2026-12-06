@@ -1,0 +1,371 @@
+/* Mantine 8 appearance for the handful of class names the ported markup uses.
+ *
+ * The ported pages keep the upstream class names (`mantine-Button-root` and friends) because that
+ * is what Studio's own JSX reads like.  Mantine 8 ships *hashed* selectors (`.m_77c9d27d`), so
+ * its styles.css cannot style those names; this file supplies the same shapes from the metrics
+ * Mantine 8 uses for the default size, with the colours taken from our MD3 roles.
+ *
+ * Only the components actually referenced by our tree are here -- see the class census in
+ * `theme/README` if a new one shows up unstyled.
+ */
+
+.mantine-Button-root {
+  --button-height: 36px;
+  --button-padding-x: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+  height: var(--button-height);
+  padding-inline: var(--button-padding-x);
+  border: 1px solid transparent;
+  border-radius: var(--r-full);
+  background: var(--primary);
+  color: var(--on-primary);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1;
+  text-align: center;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.mantine-Button-root:disabled,
+.mantine-Button-root[data-disabled] {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.mantine-Button-root[data-variant="subtle"] {
+  background: transparent;
+  color: var(--primary);
+  border-color: transparent;
+  padding-inline: 12px;
+}
+
+.mantine-Button-root[data-variant="subtle"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary) 10%, transparent);
+}
+
+.mantine-Button-root[data-variant="light"] {
+  background: color-mix(in srgb, var(--primary) 14%, transparent);
+  color: var(--primary);
+}
+
+.mantine-Button-root[data-variant="outline"] {
+  background: transparent;
+  color: var(--primary);
+  border-color: color-mix(in srgb, var(--primary) 50%, transparent);
+}
+
+.mantine-Button-root[data-variant="default"] {
+  background: var(--settings-row-surface);
+  color: var(--on-surface);
+  border-color: color-mix(in srgb, var(--on-surface) 16%, transparent);
+}
+
+.mantine-Button-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mantine-Stack-root {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--stack-gap, 16px);
+}
+
+.mantine-Group-root {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--group-gap, 8px);
+}
+
+.mantine-SimpleGrid-root {
+  display: grid;
+  gap: var(--grid-gap, 16px);
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+}
+
+.mantine-InputWrapper-root {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mantine-InputWrapper-label {
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.375rem;
+  color: var(--on-surface);
+}
+
+.mantine-InputWrapper-description {
+  font-size: 0.75rem;
+  line-height: 1.125rem;
+  color: var(--on-muted);
+}
+
+.mantine-InputWrapper-error {
+  font-size: 0.75rem;
+  line-height: 1.125rem;
+  color: var(--error);
+}
+
+.mantine-Input-input,
+.mantine-TextInput-input,
+.mantine-Textarea-input,
+.mantine-FileInput-input {
+  width: 100%;
+  min-height: 3.5rem;
+  padding: 0 var(--s16);
+  border: 1px solid color-mix(in srgb, var(--outline) 68%, transparent);
+  border-radius: var(--r16);
+  background: color-mix(in srgb, var(--surface) 42%, transparent);
+  color: var(--on-surface);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.5rem;
+  outline: none;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.mantine-Textarea-input {
+  min-height: 6rem;
+  padding-block: var(--s12);
+  resize: vertical;
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+/* Focus is the border plus a one-pixel inset ring: two pixels of primary, no layout shift and no
+ * outline that would sit a second rounded rectangle around the field. */
+.mantine-Input-input:focus,
+.mantine-TextInput-input:focus,
+.mantine-Textarea-input:focus {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--surface) 58%, transparent);
+  box-shadow: inset 0 0 0 1px var(--primary);
+}
+
+.mantine-Input-input[aria-invalid="true"],
+.mantine-TextInput-input[aria-invalid="true"],
+.mantine-Textarea-input[aria-invalid="true"] {
+  border-color: var(--error);
+  box-shadow: inset 0 0 0 1px var(--error);
+}
+
+/* A file row is a trigger and a name; the OS control is never painted. */
+.mantine-FileInput-input[type="file"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.mantine-FileInput-trigger {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 2.5rem;
+  padding-inline: var(--s16);
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  color: var(--primary);
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mantine-FileInput-placeholder {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--on-muted);
+  font-size: 0.875rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mantine-Input-wrapper {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.mantine-FileInput-clear {
+  position: static;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--on-muted);
+  cursor: pointer;
+}
+
+.mantine-FileInput-clear:hover {
+  background: color-mix(in srgb, var(--on-surface) 10%, transparent);
+}
+
+.mantine-FileInput-placeholder {
+  color: var(--on-muted);
+}
+
+.mantine-Alert-root {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px;
+  border-radius: var(--r10);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  color: var(--on-surface);
+}
+
+/* The tint follows the alert's own role: a note is not a failure, and an error-pink callout under a
+ * sentence that only describes what a save touches reads as a warning the reader has to decode. */
+.mantine-Alert-root[data-color="info"] {
+  background: color-mix(in srgb, var(--primary) 10%, transparent);
+}
+.mantine-Alert-root[data-color="warning"] {
+  background: color-mix(in srgb, var(--status-warning) 16%, transparent);
+}
+
+.mantine-Alert-label {
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.375rem;
+}
+
+.mantine-Alert-body {
+  font-size: 0.875rem;
+  line-height: 1.375rem;
+  color: var(--on-muted);
+}
+
+.mantine-Modal-title {
+  font-size: 1.125rem;
+  font-weight: 500;
+  line-height: 1.625rem;
+}
+
+/* ---------------------------------------------------------------- overlays
+ *
+ * Mantine 8 ships hashed component classes, so a port that writes `mantine-Modal-content` gets no
+ * styling at all.  These are the pieces the panel actually names: the archive dialogs and the
+ * small popovers.  Sizes follow the M3e dialog the panel already draws itself, so a Mantine modal
+ * and our own dialog do not look like two different applications.
+ */
+
+.mantine-Modal-root {
+  --modal-padding: 1rem;
+  /* Mantine's own stylesheet is not loaded (only the hashed classes it would have generated are
+   * what the port targets), so the structural half of a modal has to be spelled out here. */
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  display: flex;
+}
+
+.mantine-Modal-overlay {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--on-surface) 40%, transparent);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+
+.mantine-Modal-inner {
+  position: relative;
+  z-index: 1;
+  overflow: auto;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+}
+
+.mantine-Modal-content {
+  width: 100%;
+  max-width: 35rem;
+  max-height: calc(100dvh - 2rem);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--r28);
+  background: var(--surface-container-high, var(--settings-row-surface));
+  color: var(--on-surface);
+  box-shadow: 0 12px 32px color-mix(in srgb, #000 28%, transparent);
+}
+
+.mantine-Modal-header {
+  padding: 1rem 1rem 0.5rem;
+  background: transparent;
+}
+
+.mantine-Modal-body {
+  padding: 0 1rem 1rem;
+  overflow: auto;
+}
+
+.mantine-Menu-dropdown {
+  min-width: 11rem;
+  padding: 0.375rem;
+  border-radius: var(--r16);
+  background: var(--surface-container-high, var(--settings-row-surface));
+  color: var(--on-surface);
+  box-shadow: 0 8px 24px color-mix(in srgb, #000 24%, transparent);
+}
+
+.mantine-Menu-item {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.5rem;
+  padding-inline: 0.75rem;
+  border-radius: var(--r10);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+
+@media (hover: hover) {
+  .mantine-Menu-item:hover {
+    background: var(--surface-bright, var(--settings-row-surface));
+  }
+}
+
+.mantine-Menu-itemLabel {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mantine-Loader-root {
+  width: 1.5rem;
+  height: 1.5rem;
+  color: var(--primary);
+}
+
+.mantine-NativeSelect-root {
+  width: 100%;
+}
+
+.mantine-NativeSelect-input {
+  height: 2.25rem;
+  padding-inline: 0.75rem;
+  border: 1px solid color-mix(in srgb, var(--on-surface) 22%, transparent);
+  border-radius: var(--r10);
+  background: transparent;
+  color: var(--on-surface);
+  font-size: 0.875rem;
+}

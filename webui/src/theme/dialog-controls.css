@@ -1,0 +1,386 @@
+/* Dialog control surface.
+ *
+ * The ported component CSS stays byte-identical to Studio's, so the corrections that make our
+ * glass panel coherent live here: one field metric, one button metric, one row metric, and none
+ * of the leftovers the transcription picked up (native file control, underline tabs, double ring).
+ */
+
+/* Content rhythm. */
+#app [role="dialog"] [class*="_content_"] {
+	gap: var(--s20);
+}
+/* The label carries its own bottom margin; a flex gap here would add to it, which is why a
+ * labelled field sat twice as far from its text as the same field without a label. */
+#app [role="dialog"] .mantine-InputWrapper-root {
+	gap: 0;
+}
+#app [role="dialog"] :is(.mantine-InputWrapper-description, .mantine-InputWrapper-error) {
+	margin: 0;
+	font-size: 0.8125rem;
+	line-height: 1.125rem;
+}
+
+/* One field rhythm: block labels (an inline label drops its own margin, which is why the control
+ * used to sit 1px under the text), 8px to the control, 4px if a description follows. */
+#app [role="dialog"] :is(label[for], .mantine-InputWrapper-label):not(.mantine-FileInput-trigger) {
+	display: block;
+	margin: 0 0 var(--s8);
+}
+/* The file picker's trigger is a label too, but it is a control, not a caption: the rule above
+ * would make it a block and strand its text at the top of the 40px pill. */
+#app [role="dialog"] label.mantine-FileInput-trigger {
+	display: inline-flex;
+	align-items: center;
+	margin: 0;
+}
+#app [role="dialog"] :is(.mantine-TextInput-root, .mantine-Textarea-root, .mantine-InputWrapper-root):has(> .mantine-InputWrapper-description) > label {
+	margin-bottom: var(--s4);
+}
+#app [role="dialog"] :is(.mantine-TextInput-root, .mantine-Textarea-root, .mantine-InputWrapper-root) > .mantine-InputWrapper-description {
+	margin: 0 0 var(--s8);
+}
+
+/* Fields carry their focus as a border, never as a second outline. The dialog module still paints
+ * an opaque fill on its inputs; override it so the sheet shows through here too. */
+#app [role="dialog"] :is(.mantine-TextInput-input, .mantine-Textarea-input, .mantine-Input-input) {
+	border-color: color-mix(in srgb, var(--outline) 68%, transparent);
+	background: color-mix(in srgb, var(--surface) 42%, transparent);
+}
+/* One ring, not two: focus fills the field's own border with the primary colour, so the inset
+ * shadow Mantine painted on top of it stacked a second 1px line inside the first and the field
+ * read as a 2px frame.  The border alone marks focus here. */
+#app [role="dialog"] :is(.mantine-TextInput-input, .mantine-Textarea-input, .mantine-Input-input):focus {
+	border-color: var(--primary);
+	background: color-mix(in srgb, var(--surface) 58%, transparent);
+	box-shadow: none;
+}
+#app [role="dialog"] :is(.mantine-TextInput-input, .mantine-Textarea-input, .mantine-Input-input, select):focus-visible {
+	outline: none;
+}
+
+/* The body is the only scrolling part, so a row that is taller than the remaining space ends on a
+ * hard edge right above the footer.  A bottom-only fade says "there is more" without touching the
+ * first row: the content keeps 16px of bottom padding, so a fully scrolled list stops above it. */
+#app [role="dialog"] [class*="_body_"] {
+	-webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 20px), transparent);
+	mask-image: linear-gradient(to bottom, #000 calc(100% - 20px), transparent);
+}
+
+/* Action bar: the dialog's own sheet with one hairline, not a lighter strip. */
+#app [role="dialog"] [data-testid="dialog-actions"] {
+	flex-wrap: wrap;
+	row-gap: var(--s8);
+	padding-block: var(--s12) 0;
+	background: none;
+	-webkit-backdrop-filter: none;
+	backdrop-filter: none;
+	box-shadow: inset 0 1px 0 color-mix(in srgb, var(--outline) 22%, transparent);
+}
+#app [role="dialog"] [data-testid="dialog-actions"] button {
+	height: 2.5rem;
+	padding-inline: var(--s20);
+	border: 0;
+	border-radius: var(--r-full);
+	background: transparent;
+	color: var(--primary);
+	font: inherit;
+	font-size: 0.875rem;
+	font-weight: 600;
+}
+#app [role="dialog"] [data-testid="dialog-actions"] button:not(:last-child) {
+	color: var(--on-surface-variant);
+	font-weight: 500;
+}
+#app [role="dialog"] [data-testid="dialog-actions"] button:disabled {
+	color: color-mix(in srgb, var(--on-surface) 38%, transparent);
+}
+#app [role="dialog"] [data-testid="dialog-actions"] button:not(:disabled):active {
+	background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+/* Header: the title and the one-line subtitle under it are two ranks, so the gap has to be a gap
+ * and not the header's 12px bottom padding pressed against a 32px line box. */
+#app [role="dialog"] [class*="_header_"] {
+	padding-block: var(--s24) var(--s16);
+}
+#app [role="dialog"] [class*="_body_"] > [class*="_content_"] > p:first-child {
+	margin: 0;
+	color: var(--on-muted);
+	font-size: 0.9375rem;
+	line-height: 1.375rem;
+}
+
+/* Diff rows: the label is the muted half, the path is the statement.  One metric for the line and
+ * an inherited body font, because the browser's own `code` face is what made the row look pasted
+ * in from another surface. */
+#app [role="dialog"] [class*="_change_"] {
+	font-size: 0.875rem;
+	line-height: 1.5rem;
+	color: var(--on-surface);
+}
+#app [role="dialog"] [class*="_change_"] strong {
+	color: var(--on-muted);
+	font-weight: 500;
+}
+#app [role="dialog"] [class*="_change_"] code {
+	font-family: var(--font-mono, ui-monospace, monospace);
+	font-size: inherit;
+}
+
+/* Facts rows: label left, value right, both on the 14px metric, one padding for every row.  The
+ * ported `.facts` grid leaves each row its own height, which is why the three lines in the
+ * diagnostic sheet looked misaligned. */
+#app [role="dialog"] dl {
+	display: grid;
+	gap: 0;
+	margin: 0;
+}
+#app [role="dialog"] dl > div {
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr);
+	align-items: baseline;
+	gap: var(--s16);
+	padding-block: var(--s8);
+}
+#app [role="dialog"] dl :is(dt, dd) {
+	margin: 0;
+	font-size: 0.875rem;
+	line-height: 1.25rem;
+}
+#app [role="dialog"] dl dt {
+	color: var(--on-muted);
+}
+#app [role="dialog"] dl dd {
+	text-align: end;
+	overflow-wrap: anywhere;
+}
+
+/* Tabs: the pill row the page already uses, not Studio's underlined tabs. */
+#app [role="dialog"] [class*="_tabs_"] {
+	gap: 2px;
+	padding: 4px;
+	border: 0;
+	border-radius: var(--r-full);
+	background: color-mix(in srgb, var(--surface-container-highest) 72%, transparent);
+}
+#app [role="dialog"] [class*="_tab_"] {
+	flex: 1;
+	min-height: 2.5rem;
+	padding-inline: var(--s12);
+	border-radius: var(--r-full);
+	color: var(--on-surface-variant);
+	font-size: 0.875rem;
+	font-weight: 500;
+}
+#app [role="dialog"] [class*="_tab_"][aria-selected="true"] {
+	background: var(--secondary-container);
+	color: var(--on-secondary-container);
+	font-weight: 600;
+}
+#app [role="dialog"] [class*="_tab_"]::after {
+	content: none;
+}
+
+/* A heading inside the sheet is a section caption, not a page title: it keeps the settings-section
+ * metric so every stacked block in one dialog shares an edge and a text size. */
+#app [role="dialog"] [class*="_body_"] h2 {
+	margin: 0 0 var(--s8);
+	padding-inline-start: var(--s16);
+	font-size: 0.875rem;
+	line-height: 1.25rem;
+	font-weight: 500;
+	color: var(--primary);
+}
+
+/* Choice rows and the switch row: one 56px row, 16px radius, 4px gap. */
+#app [role="dialog"] [class*="_choices_"] {
+	gap: var(--s4);
+}
+/* A choice is text on the sheet, not a card: no fill, no frame. Only the picked row tints. */
+#app [role="dialog"] [class*="_choice_"] {
+	min-height: 3.5rem;
+	padding: var(--s12) var(--s20);
+	border-radius: var(--r16);
+	background: none;
+}
+#app [role="dialog"] [class*="_choice_"]:first-child,
+#app [role="dialog"] [class*="_choice_"]:last-child {
+	border-radius: var(--r16);
+}
+#app [role="dialog"] [class*="_radio_"] {
+	width: 1.25rem;
+	height: 1.25rem;
+	border-color: color-mix(in srgb, var(--outline) 90%, transparent);
+}
+#app [role="dialog"] [class*="_choice_"][data-selected="true"] [class*="_radio_"]::after {
+	width: 0.625rem;
+	height: 0.625rem;
+}
+#app [role="dialog"] [class*="_toggle_"] {
+	min-height: 3.5rem;
+	border-radius: var(--r16);
+	background: none;
+}
+
+/* App picker: the search box is a field, the rows are the same cards as everywhere else. */
+#app [role="dialog"] [class*="_header_"] h2 {
+	font-size: 1.5rem;
+	line-height: 1.75rem;
+	font-weight: 500;
+	letter-spacing: 0;
+}
+#app [role="dialog"] [class*="_body_"] {
+	padding-block-start: var(--s4);
+}
+#app [role="dialog"] [class*="_appSearch_"] {
+	padding-inline: var(--s16) var(--s8);
+	border: 1px solid color-mix(in srgb, var(--outline) 70%, transparent);
+	border-radius: var(--r16);
+	background: color-mix(in srgb, var(--surface) 40%, transparent);
+}
+#app [role="dialog"] [class*="_appSearch_"]:focus-within {
+	outline: none;
+	/* Keep one ring: a 1px border plus a 1px inset shadow reads as a double outline. */
+	border-color: transparent;
+	box-shadow: inset 0 0 0 2px var(--primary);
+}
+#app [role="dialog"] [class*="_appSearch_"] .mantine-Input-rightSection {
+	width: 2.5rem;
+}
+/* The clear button belongs to the field, so it carries no fill of its own: the field already has
+ * one, and a second lighter disc on top of it reads as a stray white circle. */
+#app [role="dialog"] [class*="_appSearch_"] .mantine-CloseButton-root {
+	width: 2.5rem;
+	height: 2.5rem;
+	border-radius: var(--r-full);
+	background: none;
+	color: var(--on-muted);
+}
+#app [role="dialog"] [class*="_appSearch_"] input,
+#app [role="dialog"] [class*="_appSearch_"] input:focus-visible {
+	min-height: 3.25rem;
+	outline: none;
+}
+#app [role="dialog"] [class*="_appList_"] {
+	gap: var(--s4);
+}
+/* The dialog owns the scrolling; a manual grip would let a drag push the action row out of
+ * the panel on a desktop window, and a touch device has nothing to grab. */
+#app [role="dialog"] textarea {
+	resize: none;
+}
+#app [role="dialog"] [class*="_appChoice_"] {
+	min-height: 4.25rem;
+	border-radius: var(--r16);
+	background: color-mix(in srgb, var(--surface-container-highest) 78%, transparent);
+}
+#app [role="dialog"] [class*="_appChoice_"]:first-child,
+#app [role="dialog"] [class*="_appChoice_"]:last-child {
+	border-radius: var(--r16);
+}
+#app [role="dialog"] [class*="_appCheck_"] {
+	width: 1.25rem;
+	height: 1.25rem;
+	border-radius: var(--r4);
+}
+#app [role="dialog"] [class*="_appPickerIntro_"] strong {
+	color: var(--on-surface);
+	font-size: 0.9375rem;
+	font-weight: 600;
+}
+
+/* File rows: a styled trigger, so the OS control never renders. */
+/* Only the file control's wrapper is a row; TextInput/Textarea use this class too.
+ * `border-box` plus symmetric 4px padding keeps the 40px trigger centred in a 56px row. */
+#app [role="dialog"] .mantine-Input-wrapper:has(> input[type="file"]) {
+	box-sizing: border-box;
+	display: flex;
+	align-items: center;
+	gap: var(--s12);
+	min-height: 3.5rem;
+	padding: var(--s4) var(--s8) var(--s4) var(--s4);
+	border: 1px solid color-mix(in srgb, var(--outline) 68%, transparent);
+	border-radius: var(--r16);
+	background: color-mix(in srgb, var(--surface) 42%, transparent);
+}
+
+/* File fields are one row: hidden native input, a chip that opens the picker, the chosen name. */
+#app [role="dialog"] input[type="file"] {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	opacity: 0;
+	pointer-events: none;
+}
+#app [role="dialog"] .mantine-FileInput-trigger {
+	display: inline-flex;
+	align-items: center;
+	height: 2.5rem;
+	padding-inline: var(--s16);
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--primary) 12%, transparent);
+	color: var(--primary);
+	font-size: 0.875rem;
+	font-weight: 500;
+	cursor: pointer;
+}
+#app [role="dialog"] .mantine-FileInput-placeholder {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--on-surface-variant);
+	font-size: 0.875rem;
+}
+#app [role="dialog"] .mantine-FileInput-clear {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 2.5rem;
+	height: 2.5rem;
+	border: 0;
+	border-radius: 999px;
+	background: transparent;
+	color: var(--on-surface-variant);
+	cursor: pointer;
+}
+#app [role="dialog"] .mantine-FileInput-clear:hover {
+	background: color-mix(in srgb, var(--on-surface) 8%, transparent);
+}
+#app [role="dialog"] [data-testid="dialog-actions"] button {
+	padding-inline: var(--s16);
+}
+
+/* A file row already names its action on the chip, so the wrapper label would repeat it. */
+#app [role="dialog"] .mantine-InputWrapper-root:has(.mantine-Input-wrapper > input[type="file"]) > .mantine-InputWrapper-label {
+	display: none;
+}
+
+/* Actions now live outside the scroller (see M3eDialog), so they pin by layout instead of sticking
+ * over the cards. Same sheet, one hairline, full-width footer inset. */
+#app [role="dialog"] .mantine-Modal-body {
+	flex: 1 1 auto;
+}
+
+#app [role="dialog"] > [data-testid="dialog-actions"] {
+	position: static;
+	flex: 0 0 auto;
+	padding: var(--s12) var(--s24) var(--s16);
+	background: none;
+	-webkit-backdrop-filter: none;
+	backdrop-filter: none;
+	box-shadow: inset 0 1px 0 color-mix(in srgb, var(--outline) 22%, transparent);
+}
+
+/* Selection must stay visible: the translucent base above would otherwise hide the tint the module
+ * paints for `[data-selected="true"]`. */
+#app [role="dialog"] [class*="_choice_"][data-selected="true"],
+#app [role="dialog"] [class*="_appChoice_"][data-selected="true"] {
+	background: color-mix(in srgb, var(--secondary-container) 74%, transparent);
+	color: var(--on-secondary-container);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 26%, transparent);
+}
+#app [role="dialog"] [class*="_choice_"][data-selected="true"] [class*="_radio_"] {
+	color: var(--primary);
+}

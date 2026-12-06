@@ -1,0 +1,292 @@
+/*
+ * Frosted chrome.
+ *
+ * Studio paints the app bar and the bottom navigation with the flat canvas colour.  We make both
+ * glass instead: the panel is a scrolling page with two fixed surfaces, and the seam between
+ * "chrome" and "content" is the one place where a blurred backdrop reads as depth rather than
+ * decoration.
+ *
+ * Two rules follow from the way Android 17 composes this, and they are what make the effect
+ * visible instead of cosmetic:
+ *   - one full-bleed layer per surface (the bar itself), never a blur per control;
+ *   - a strong blur *plus* a tint, so text sitting on the glass keeps its contrast.
+ *
+ * The tint is the canvas colour at a fraction rather than plain white: over a light page a
+ * semi-transparent white layer does nothing, while a canvas-tinted layer still dims what slides
+ * beneath it.  There is deliberately no settings entry for any of this -- see PORTING.md.
+ *
+ * Selectors are element-based on purpose.  Every class in this tree is a CSS-module hash, so a
+ * file that lives beside the modules has no stable class name to hook onto; `header` and `nav`
+ * are the two elements the shell promises to keep.  The child combinator matters: the rules pages
+ * draw their own pill navigation inside the content column, and a bare `#app nav` would pin that
+ * one to the bottom of the screen too.
+ */
+
+/* Chrome is edge-to-edge, content is not.  The shell insets the app bar on the rules pages (the
+ * content column carries the page gutter as padding there) while on the home layout it is already
+ * flush, so a negative margin would overflow one variant and do nothing for the other.  Sizing the
+ * bar against the viewport and re-applying the gutter as padding gives the same geometry on both. */
+#app header,
+#app main nav {
+  width: 100vw;
+  max-width: 100vw;
+  margin-inline: calc(50% - 50vw);
+  padding-inline: calc(var(--s16) + var(--safe-left)) calc(var(--s16) + var(--safe-right));
+}
+
+/* The rules pages position their title absolutely against the bar, so with the bar now edge-to-edge
+ * the start edge has to be the page gutter rather than the viewport edge. */
+#app header [class*="_title_"] {
+  inset-inline-start: calc(var(--page-gutter) + var(--safe-left));
+}
+
+/* The bar must read as part of the page, not as a band above it: Studio's app bar shares the page
+ * surface, so any tint here shows up as a horizontal seam exactly at its bottom edge.  At rest the
+ * bar therefore paints nothing at all -- not even a blur.  Blurring the colour field is not a
+ * no-op: the field has a slope, so inside the bar every pixel becomes the local average, and the
+ * header's bottom edge lands 2 levels away from the same column just below it.  Measured on
+ * home.png at x=430: 201,212,223 above the edge, 203,215,224 below. */
+#app header {
+  background: transparent;
+  transition: background 160ms linear;
+}
+/* `data-scrolled` is a presence attribute ("") -- main.ts sets it with setAttribute, so a
+ * `="true"` selector here would never match and the bar would stay flat while content moved under
+ * it.  The pill bar below uses the same convention for `data-stuck`. */
+#app header[data-scrolled] {
+  background: color-mix(in srgb, var(--canvas) 34%, transparent);
+  backdrop-filter: blur(32px) saturate(175%);
+  -webkit-backdrop-filter: blur(32px) saturate(175%);
+  box-shadow: 0 1px 0 color-mix(in srgb, var(--on-surface) 8%, transparent);
+}
+
+/* A backdrop can only exist if something is behind the glass.  In Studio's grid the navigation is
+ * its own row below the scroll area, so the only thing under it is the page background -- a flat
+ * colour, which blurs into itself.  Lifting the bar out of the flow and reserving its height at
+ * the bottom of the scroll container is what makes content actually pass underneath. */
+#app > div > nav {
+  position: fixed;
+  inset: auto 0 0 0;
+  height: calc(var(--nav-height) + var(--safe-bottom));
+  /* Same rule as the app bar: at rest the bar is the page, so no fill and no hairline -- both of
+   * those read as a seam along the top edge of the bar. */
+  background: transparent;
+  backdrop-filter: blur(30px);
+  -webkit-backdrop-filter: blur(30px);
+  transition: background 160ms linear;
+}
+#app > div > nav[data-scrolled] {
+  background: color-mix(in srgb, var(--canvas) 56%, transparent);
+  backdrop-filter: blur(30px) saturate(170%);
+  -webkit-backdrop-filter: blur(30px) saturate(170%);
+  box-shadow: 0 -1px 0 color-mix(in srgb, var(--on-surface) 8%, transparent);
+}
+
+/* The rules pages draw their own pill navigation inside the scroll column.  Pinning it does two
+ * things at once: the section switcher stays reachable on a long list, and the rows scrolling
+ * under it are exactly the high-frequency content a backdrop blur needs in order to be visible --
+ * a blur over a flat canvas (or over the smooth colour field) is indistinguishable from a plain
+ * translucent fill. */
+#app main nav {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  padding-block: 0.5rem;
+  /* Six tabs do not fit a 430px phone; without a scroll container the last ones were simply cut by
+   * the viewport edge, which reads as a broken row rather than a scrollable one.  The fade has to
+   * finish on the page gutter, not on the viewport edge: a pill peeking into the outer 16px breaks
+   * the alignment every other element on the page keeps. */
+  overflow-x: auto;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+  /* Same as the two bars: at rest the switcher is part of the page, so it paints no fill of its own
+   * -- a translucent band here cut the colour field in two right under the app bar.  The fill and
+   * the blur arrive together with `data-stuck`, i.e. when the list is passing underneath. */
+  background: transparent;
+  transition: background 160ms linear;
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 4rem), transparent calc(100% - 1rem));
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 4rem), transparent calc(100% - 1rem));
+}
+
+#app main nav[data-stuck] {
+  background: color-mix(in srgb, var(--canvas) 52%, transparent);
+  backdrop-filter: blur(26px) saturate(170%);
+  -webkit-backdrop-filter: blur(26px) saturate(170%);
+}
+
+#app main nav::-webkit-scrollbar {
+  display: none;
+}
+
+/* The seed-colour control is a fieldset that paints the row surface itself, one row taller than its
+ * neighbours (the label row plus the swatch strip).  Now that the rows around it are glass, an opaque
+ * fieldset reads as a slab punched into the card, so it takes the same treatment and its inner label
+ * row stops painting a second surface on top. */
+#app fieldset[class*="_seedField_"] {
+  background: color-mix(in srgb, var(--settings-row-surface) 52%, transparent);
+  backdrop-filter: blur(16px) saturate(155%);
+  -webkit-backdrop-filter: blur(16px) saturate(155%);
+}
+
+#app fieldset[class*="_seedField_"] [class*="_row_"] {
+  background: transparent;
+}
+
+/* The bar left the flow, so the scroll container has to reserve its height or the last row ends up
+ * underneath it. */
+#app > div > main {
+  padding-bottom: calc(var(--nav-height) + var(--safe-bottom));
+}
+
+/* A browser that cannot blur gets the flat bar it had before, not a washed-out one: a translucent
+ * fill without the blur would put legible content right under the labels. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  #app header,
+  #app > div > nav {
+    background: var(--canvas);
+  }
+  #app [data-glass] {
+    background-color: var(--settings-row-surface);
+  }
+  #app [role="dialog"] {
+    background-color: var(--dialog-surface);
+  }
+}
+/* ------------------------------------------------------------------ control glass
+ *
+ * The chrome is the only place where a blur is guaranteed to have something behind it.  Controls
+ * (rows, pills, inputs, the dialog) sit on a flat canvas in Studio, so a blurred control there is
+ * indistinguishable from an opaque one -- the blur would be real and still invisible.
+ *
+ * Rather than fake it with a translucent fill (which reads as haze, not glass), the page gets a
+ * fixed, very soft colour field behind the content.  It is the same set of MD3 roles the rest of
+ * the panel already uses, at low alpha, and it does not move with the scroll.  Controls then get a
+ * translucent surface plus a modest blur, and the field shows through them, softened.
+ *
+ * Two limits keep this cheap: the radius stays small (14px) because a control is at most a few
+ * hundred pixels tall, and the blur is applied to `[data-glass]` surfaces only -- the row-level
+ * buttons `main.ts` marks, the dialog, the menus and the inputs -- not to every element.
+ */
+
+/* The shell element owns the canvas fill (`_shell` in the port), so the field goes there: a field
+ * painted on `#app` would sit behind an opaque sibling background and never be seen. */
+#app > div {
+  background:
+    radial-gradient(
+      44rem 44rem at 6% -8%,
+      color-mix(in srgb, var(--md-sys-color-primary) 22%, transparent),
+      transparent 68%
+    ),
+    radial-gradient(
+      40rem 40rem at 98% 16%,
+      color-mix(in srgb, var(--md-sys-color-tertiary) 17%, transparent),
+      transparent 70%
+    ),
+    radial-gradient(
+      48rem 48rem at 60% 106%,
+      color-mix(in srgb, var(--md-sys-color-secondary) 20%, transparent),
+      transparent 72%
+    ),
+    var(--canvas);
+  background-attachment: fixed, fixed, fixed, fixed;
+}
+
+/* One id in the selector is load bearing: the modules set their own `background` on the same
+ * element, and a bare attribute selector loses to them on source order. */
+#app [data-glass] {
+  background-color: color-mix(in srgb, var(--settings-row-surface) 52%, transparent);
+  backdrop-filter: blur(16px) saturate(155%);
+  -webkit-backdrop-filter: blur(16px) saturate(155%);
+}
+
+/* The dialog is the one control large enough to deserve the chrome's radius: it covers content,
+ * not the canvas. */
+#app [role="dialog"] {
+  /* Nearly opaque: the blur is there for the edge, not for the page.  At 84% the rows behind the
+   * dialog ghost through as rounded bands, which reads as a stray pill above the action row. */
+  background-color: color-mix(in srgb, var(--dialog-surface) 96%, transparent);
+  backdrop-filter: blur(28px) saturate(165%);
+  -webkit-backdrop-filter: blur(28px) saturate(165%);
+}
+
+.mantine-Modal-content,
+.mantine-Menu-dropdown {
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+}
+
+/* The section bar only needs a shadow once it is actually pinned over content; a permanent one
+ * would draw a line under a bar that is still sitting in its own place. */
+#app main nav[data-stuck] {
+  box-shadow: 0 1px 0 color-mix(in srgb, var(--on-surface) 8%, transparent);
+}
+
+/* Focus has to stay visible on glass, where the browser default ring is either invisible or a
+ * hard black box.  One ring for every interactive surface keeps tabbing legible. */
+#app :is(button, a, input, textarea, select, [role="button"], [role="switch"], [tabindex]):focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--primary) 82%, transparent);
+  outline-offset: 2px;
+}
+
+/* A field already shows focus as a two-pixel border; a ring on top of it reads as a second box. */
+#app :is(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="submit"]), textarea):focus-visible {
+  outline: none;
+}
+
+/* Mobile WebViews paint a grey flash over every tap; on a translucent row that flash is the most
+ * visible thing on screen. */
+#app {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* The scroll column owns the gesture: without this the browser's rubber band drags the page
+ * behind the fixed bar and the glass appears to double-expose. */
+#app > div > main {
+  overscroll-behavior-y: contain;
+}
+
+/* People who ask for more contrast get the pre-glass panel back, not a less readable one. */
+@media (prefers-contrast: more) {
+  #app header,
+  #app > div > nav,
+  #app main nav,
+  #app [data-glass],
+  #app [role="dialog"] {
+    background-color: var(--canvas);
+    background-image: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  #app > div {
+    background-image: none;
+  }
+}
+
+/* The sheets are already glass; a second translucent bar over them reads as a brighter band. Keep the
+ * action row in the flow (it carries the submit buttons) and only draw its divider. */
+#app [role="dialog"] [data-testid="dialog-actions"] {
+  background-color: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--outline) 34%, transparent);
+}
+
+/* Touch feedback: a translucent row barely moves under the finger, so the press state has to be
+ * a fill change rather than a shape change -- M3 does the same. */
+#app [data-glass]:active {
+  background-color: color-mix(in srgb, var(--settings-row-surface) 74%, transparent);
+}
+
+#app ::selection {
+  background-color: color-mix(in srgb, var(--md-sys-color-primary) 30%, transparent);
+}
+
+/* The rules page paints a chrome strip behind the header and the tab row so that list content
+ * disappears beneath it. That strip is inset by the page gutter (16px) and filled with an opaque
+ * canvas colour -- invisible while the bars above it were opaque, but the bars are now full-bleed
+ * glass, so those 16px margins showed as two vertical bands of a different colour at the left and
+ * right edges of the tab row. The bars do the hiding themselves, so the strip keeps its geometry
+ * and loses only the paint. */
+#app [class*="_rulesChrome_"] {
+  background: transparent;
+}

@@ -1,0 +1,203 @@
+/* ---- CapabilityPage ---- */
+.rulesPage {
+  --settings-row-font-size: 1.0625rem;
+  --settings-row-line-height: 1.375rem;
+  --settings-row-detail-size: 0.9375rem;
+  --settings-row-detail-line-height: 1.25rem;
+  --settings-row-pressed-scale: 0.97;
+  --top-app-bar-height: 7.5rem;
+  --top-app-bar-title-top: 3rem;
+  --top-app-bar-title-size: 2.25rem;
+  --top-app-bar-title-line: 2.75rem;
+  height: 100%;
+  position: relative;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  width: 100%;
+  max-width: 52.5rem;
+  margin-inline: auto;
+}
+.rulesChrome {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 2;
+  min-width: 0;
+  background: var(--canvas);
+}
+.rulesHeader {
+  position: relative;
+  height: calc(var(--top-app-bar-height) + var(--safe-top));
+  margin: 0;
+  padding: 0;
+  padding-top: var(--safe-top);
+}
+.rulesToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  height: 4rem;
+  min-width: 0;
+}
+.title {
+  position: absolute;
+  inset-inline-start: 0;
+  top: calc(var(--safe-top) + var(--top-app-bar-title-top));
+  display: grid;
+  grid-template-columns: auto auto;
+  align-items: baseline;
+  justify-content: start;
+  gap: var(--s8);
+  max-width: calc(100% - 6rem);
+  min-width: 0;
+  pointer-events: none;
+}
+.title h1 {
+  font-size: var(--top-app-bar-title-size);
+  line-height: var(--top-app-bar-title-line);
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.title span {
+  color: var(--on-muted);
+  font-size: 0.75rem;
+}
+.refresh {
+  flex: none;
+  min-height: var(--hit);
+  color: var(--primary);
+  padding-inline: var(--s16);
+  white-space: nowrap;
+}
+.subnav {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  padding: var(--s8) 0;
+  scrollbar-width: none;
+}
+.subnav::-webkit-scrollbar {
+  display: none;
+}
+.subnav a {
+  flex: none;
+  display: grid;
+  place-items: center;
+  min-height: var(--hit);
+  padding-inline: 1.25rem;
+  border-radius: var(--r-full);
+  background: var(--settings-row-surface);
+  color: var(--on-muted);
+  text-decoration: none;
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  transition:
+    background var(--fast),
+    color var(--fast);
+}
+.subnav a[aria-current="page"] {
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+}
+.subnav a:focus-visible {
+  outline-offset: -2px;
+}
+.subnav a[aria-current="page"]:focus-visible {
+  outline-color: var(--on-secondary-container);
+}
+.rulesContent {
+  touch-action: pan-y pinch-zoom;
+  grid-row: 1;
+  grid-column: 1;
+  min-height: 0;
+  height: 100%;
+  padding-top: calc(var(--safe-top) + 120px + 64px + var(--s20));
+  padding-bottom: var(--s24);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-width: 0;
+  scrollbar-width: none;
+}
+.scrollBody {
+  display: grid;
+  align-content: start;
+  gap: var(--s20);
+  min-height: calc(100% + 56px);
+}
+.rulesContent::-webkit-scrollbar {
+  display: none;
+}
+@media (max-width: 839px) {
+  .rulesPage {
+    padding-top: 0;
+  }
+}
+
+/* ---- RuleArchive ---- */
+.group {
+  display: grid;
+  align-content: start;
+  gap: var(--s8);
+  min-width: 0;
+}
+.group button span {
+  white-space: pre-line;
+}
+.source {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--surface-container);
+  padding: var(--s12);
+  border-radius: var(--r10);
+}
+.removalHint {
+  color: var(--on-muted);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  padding-inline: var(--s16);
+}
+.sourceBlock {
+  padding: var(--s12) var(--s16);
+  color: var(--on-muted);
+}
+.sourceBlock summary {
+  cursor: pointer;
+  min-height: var(--hit);
+  display: flex;
+  align-items: center;
+}
+.sourceBlock .source {
+  margin-top: var(--s8);
+}
+
+/* ---- RulesOverview ---- */
+.overview {
+  display: grid;
+  gap: var(--s20);
+}
+.archive,
+.capabilities {
+  display: grid;
+  min-width: 0;
+}
+.archive h2,
+.capabilities h2 {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+  color: var(--primary);
+  padding-inline-start: var(--s16);
+  margin-bottom: var(--s8);
+}
+.archive > :last-child,
+.capabilities > :last-child {
+  min-width: 0;
+}
+.capabilities > p {
+  color: var(--on-muted);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  padding: var(--s8) var(--s16) 0;
+}

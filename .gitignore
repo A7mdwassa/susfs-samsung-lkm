@@ -64,3 +64,18 @@ __pycache__/
 
 # local scratch: downloaded CI artifacts, device scripts and CI logs used while verifying
 dist/
+
+# module builds land here (build.sh), the panel toolchain in webui/.  Both are regenerated output:
+# a checkout only needs the sources, and the release zip carries the built artefacts.
+/out/
+webui/node_modules/
+webui/dist/
+webui/.shot-state/
+webui/.blur-state/
+
+# The browser harness that drives the panel lives outside this repo (dev/webui/ in the working
+# tree).  The pattern keeps a stray copy from being committed; webui/src is the only source of
+# truth for the panel itself.
+webui/_*
+webui/dev/
+
