@@ -9,6 +9,8 @@
 #   dmesg             whatever is still in the kernel ring, filtered to this feature
 #   pstore            the PREVIOUS boot's console log, where an Oops survives the panic
 #   /proc/susfs_status  which layer is up, and what was denied
+#   map_stat          the sus_map probes: armed= is over the probes this KMI has (6.6 has 4 of 5)
+#   /proc/susfs_map, the two uid filters  the 2.4.0 rule sets
 #
 # Run it as root.  Default output is /sdcard/susfs-log-<date>.txt.
 set -u
@@ -46,6 +48,16 @@ fi
 	echo
 	echo "== /proc/susfs_kstat"
 	cat /proc/susfs_kstat 2>/dev/null || echo "(missing)"
+	echo
+	echo "== map_stat (sus_map probes; armed= counts only the ones this KMI has)"
+	cat /sys/module/susfs_samsung_lkm/parameters/map_stat 2>/dev/null || echo "(missing)"
+	echo
+	echo "== /proc/susfs_map"
+	cat /proc/susfs_map 2>/dev/null || echo "(missing - not loaded, or the node is hidden)"
+	echo
+	echo "== uid filters (2.4.0)"
+	cat /proc/susfs_priority_uid_filter 2>/dev/null || echo "(priority filter: missing)"
+	cat /proc/susfs_sus_path_uid_filter 2>/dev/null || echo "(sus_path filter: missing)"
 	echo
 	echo "== /proc/susfs_log (this module's ring, this boot)"
 	cat /proc/susfs_log 2>/dev/null || echo "(missing - needs a build with the ring, or the module is not loaded)"

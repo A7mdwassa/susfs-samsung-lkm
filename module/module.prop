@@ -1,6 +1,6 @@
 id=susfs_samsung_lkm
-name=SUSFS SAMSUNG LKM L-L
-version=v2.3.0-r18.8
+name=SUSFS SAMSUNG LKM
+version=v2.4.0
 versionCode=1
 author=yettocom; base by inforcqb
-description=[Worldline Shifting...] Late-load SUSFS loader for Samsung RKP-safe.
+description=[Worldline Shifting...] Late-load SUSFS loader for Samsung RKP/KDP/DEFEX-safe.

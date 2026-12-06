@@ -17,7 +17,7 @@ fi
 # Disabled or marked for removal: KernelSU runs nothing from the module directory, so the unload
 # happens here.
 if [ -d "$MODDIR" ]; then
-  echo "SUSFS loader disabled; unloading susfs_samsung_lkm"
+  echo "susfs[!]: loader disabled; unloading susfs_samsung_lkm"
   . "$MODDIR/lib.sh" 2>/dev/null
   unload 2>/dev/null || rmmod susfs_samsung_lkm 2>/dev/null
   # No script of this module runs again while it is disabled, so the card has to say it now.
@@ -28,7 +28,7 @@ if [ -d "$MODDIR" ]; then
 fi
 
 # The module directory is gone (uninstalled): finish the job here and stop being a leftover.
-echo "SUSFS loader is gone; unloading susfs_samsung_lkm and removing this hook"
+echo "susfs[!]: loader is gone; unloading susfs_samsung_lkm and removing this hook"
 rmmod susfs_samsung_lkm 2>/dev/null ||
   { [ -x /data/adb/ksu/bin/busybox ] && /data/adb/ksu/bin/busybox rmmod susfs_samsung_lkm 2>/dev/null; }
 rm -f "$0"

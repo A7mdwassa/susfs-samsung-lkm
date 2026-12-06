@@ -8,11 +8,11 @@ MODDIR=${0%/*}
 umask 077
 PENDING="$MODDIR/.pending"
 exec > "$MODDIR/load.log" 2>&1
-echo "SUSFS load: stage=${SUSFS_STAGE:-late-load} $(date)"
+say "load: stage=${SUSFS_STAGE:-late-load} $(date)"
 
 # ksud already skips a disabled module; this is a second net for the one outcome worth ruling out.
 if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
-  echo "Module is disabled or marked for removal; not loading."
+  say "module is disabled or marked for removal; not loading"
   exit 0
 fi
 
@@ -29,20 +29,20 @@ echo "Selected kernel KMI: $KMI"
 # bin/susfs_insmod reads the release from kmsg and rewrites the vermagic before retrying.
 
 # 0 = SUSFS already there, 10 = provably absent, anything else = we cannot tell, so refuse.
-"$MODDIR/bin/susfs_probe"
+probe_once
 RESULT=$?
 case "$RESULT" in
   0)
     if [ -f "$PENDING" ]; then
-      echo "SUSFS is running, but it is the build from before this install."
-      echo "  installed: $(cat "$PENDING")"
-      echo "A loaded module keeps running until the next boot. Reboot to switch to it."
+      say "SUSFS is running, but it is the build from before this install"
+      say "  installed: $(cat "$PENDING")"
+      say "a loaded module keeps running until the next boot; reboot to switch to it"
     else
-      echo "SUSFS already detected; leaving it untouched."
+      say "SUSFS already detected; leaving it untouched"
     fi
     exit 0 ;;
   10) ;;
-  *) echo "Cannot safely establish SUSFS absence (probe=$RESULT); refusing load."; exit 1 ;;
+  *) say_fail "cannot safely establish SUSFS absence (probe=$RESULT); refusing load"; exit 1 ;;
 esac
 
 # The loader that ships in this package, not `ksud insmod`: /data/adb/ksud is a shared, mutable file
@@ -51,9 +51,14 @@ esac
 # /proc/susfs_status echoes it back for lib.sh's unload to compare.
 "$MODDIR/bin/susfs_insmod" "$LKM" expose_proc=1 owner_nonce="${MODDIR##*/}"
 RESULT=$?
-[ "$RESULT" = "0" ] || { echo "susfs_insmod failed: $RESULT"; exit "$RESULT"; }
-echo "Loaded via susfs_insmod"
+[ "$RESULT" = "0" ] || { say_fail "susfs_insmod failed: $RESULT"; exit "$RESULT"; }
+say "loaded via susfs_insmod"
 
-"$MODDIR/bin/susfs_probe" || { echo "Load returned success but protocol probe failed."; exit 1; }
-echo "SUSFS detected after loading. No rules were applied by this module."
+probe_once || { say_fail "load returned success but protocol probe failed"; exit 1; }
+say "SUSFS detected after loading; no rules were applied by this module"
 rm -f "$PENDING"
+
+# post-mount runs one stage after this on the boot path and refreshes the description; a load
+# started by hand (this script run directly) would otherwise leave it at the pre-load state until
+# the next reboot.  status_refresh only reads /proc/susfs_status, so it is safe on the boot path too.
+status_refresh
