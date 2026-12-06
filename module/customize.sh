@@ -19,6 +19,8 @@ set_perm "$MODPATH/uninstall.sh" 0 0 0755
 set_perm "$MODPATH/bin/susfs_probe" 0 0 0755
 set_perm "$MODPATH/bin/susfs-log" 0 0 0755
 set_perm "$MODPATH/bin/susfs_insmod" 0 0 0755
+set_perm "$MODPATH/bin/susfs-ctl" 0 0 0755
+set_perm "$MODPATH/bin/susfs-cmd" 0 0 0755
 set_perm "$MODPATH/lib.sh" 0 0 0755
 set_perm "$MODPATH/post-mount.sh" 0 0 0755
 set_perm "$MODPATH/.pending" 0 0 0644

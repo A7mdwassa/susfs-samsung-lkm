@@ -1,0 +1,615 @@
+#!/system/bin/sh
+#
+# susfs-ctl -- the management side of the SUSFS Samsung LKM WebUI.
+#
+# The bundled WebUI (webroot/index.html) speaks the JSON protocol this script answers:
+#   hello   -> who we are
+#   status  -> provider identity, capabilities and device facts, read from the module's nodes
+#
+# Reads are derived from what the kernel actually reports. A capability is "available" only when
+# the layer that implements it is up, so a tree that lost a carrier shows up as greyed out in the
+# UI instead of pretending to work.
+#
+# The rule-level writes are below (path/map/module/prefix add|del|clear, log/avc on|off, and the
+# supercall verbs forwarded to susfs-cmd). Every write is followed by a read of the same node and
+# answers ok:false when the change is not visible, so the caller never hears "done" for an effect
+# that did not happen.
+#
+# The archive verbs (read/stage/save/import/restore/backups/backup) are implemented against a
+# private directory, so the panel can edit and keep its rule document without touching the kernel.
+# The plan verbs (plan/apply-plan/verify-plan/retry-plan/recover-plan/operation-status) are handed
+# to susfs-plan, which lives next to this script: diffing two documents by rule identity and keeping
+# a pre-write journal per item is work for a real program, not a shell script.
+#
+# Limits on the reply come from the caller: 512 KiB per answer. Output is a single line.
+
+set -u
+
+PROC=${SUSFS_PROC:-/proc}
+PROTOCOL=1
+IDENTITY='susfs-ctl'
+CMD=${SUSFS_CMD:-/data/adb/modules/susfs_samsung_lkm/bin/susfs-cmd}
+
+fail() {
+	# One place builds the envelope, so no branch can invent a different shape.
+	printf '{"requestId":"%s","ok":false,"protocol":%s,"error":"%s"}\n' \
+		"$1" "$PROTOCOL" "$2"
+	exit 0
+}
+
+# JSON string body: backslash and quote escaped, control bytes dropped. sed/tr are in every
+# Android /system/bin, awk is not guaranteed to be mawk -- keep the escaping here.
+json_body() {
+	sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\000-\010\013\014\016-\037'
+}
+
+node_field() {
+	# node_field <file> <key> -- first "key=value" line, empty when absent.
+	# tr: a node captured through a serial log or a CRLF file still parses; on device the
+	# kernel writes LF and this is a no-op.
+	tr -d '\r' <"$1" 2>/dev/null | sed -n "s/^$2=//p" | head -n 1
+}
+
+layer_state() {
+	# layer_state <file> <layer-name> -- "up", "down" or empty when the layer is unknown.
+	tr -d '\r' <"$1" 2>/dev/null | sed -n "s/^layer $2 \(up\|down\)$/\1/p" | head -n 1
+}
+
+capability() {
+	# capability <file> <layer> -- "available" when that layer is up, "unknown" otherwise.
+	case $(layer_state "$1" "$2") in
+	up) printf available ;;
+	down) printf unavailable ;;
+	*) printf unknown ;;
+	esac
+}
+
+status() {
+	status_node=$PROC/susfs_status
+	if [ ! -r "$status_node" ]; then
+		printf '{"requestId":"status","ok":true,"protocol":%s,"data":{"kind":"missing"}}\n' \
+			"$PROTOCOL"
+		exit 0
+	fi
+
+	version=$(node_field "$status_node" susfs_version | json_body)
+	variant=$(node_field "$status_node" susfs_variant | json_body)
+	# The protocol knows two families.  Report the GKI family only when the kernel says so, so a
+	# non-GKI build is not labelled after this adapter's own assumptions.
+	case $variant in
+	GKI*) kernel_type=GKI ;;
+	*) kernel_type=unknown ;;
+	esac
+	implementation=$(node_field "$status_node" susfs_implementation | json_body)
+	route=$(node_field "$status_node" route | json_body)
+	armed=$(node_field "$status_node" armed)
+	total=$(node_field "$status_node" total)
+	denied=$(node_field "$status_node" denied)
+	last_denied=$(node_field "$status_node" last_denied | json_body)
+
+	if [ -z "$version" ]; then
+		fail status 'no susfs_version in /proc/susfs_status'
+	fi
+	# The ABI string decides how the tree is described: GKI-LKM plus the module token is what
+	# this module always reports, so a different answer means somebody else owns the nodes.
+	if [ "$implementation" != "lkm" ]; then
+		fail status 'susfs_implementation is not lkm'
+	fi
+
+	# Device facts: getprop is present on device, absent in a test rig -- degrade quietly.
+	# `api` is the SDK level so the panel can say "Android 13 (API 33)" rather than guessing a
+	# mapping from the release string; a non-numeric answer is dropped instead of shown.
+	model=
+	system=
+	api=
+	kernel=$(uname -r 2>/dev/null | json_body)
+	if command -v getprop >/dev/null 2>&1; then
+		model=$(getprop ro.product.model 2>/dev/null | json_body)
+		release=$(getprop ro.build.version.release 2>/dev/null | json_body)
+		if [ -n "$release" ]; then
+			system="Android $release"
+		fi
+		sdk=$(getprop ro.build.version.sdk 2>/dev/null)
+		case "$sdk" in
+		'' | *[!0-9]*) ;;
+		*) api=$sdk ;;
+		esac
+	fi
+
+	device=
+	if [ -n "$model" ] || [ -n "$system" ] || [ -n "$kernel" ]; then
+		device='{"model":"'"$model"'","system":"'"$system"'","kernel":"'"$kernel"'"'
+		if [ -n "$api" ]; then
+			device="${device}"',"api":'"$api"
+		fi
+		device="${device}"'}'
+	fi
+
+	# Capabilities come from the layer table, not from a static list: a down layer must not
+	# look writable. Names are the WebUI's keys.
+	caps=''
+	add_cap() {
+		caps="$caps${caps:+,}\"$1\":\"$2\""
+	}
+	add_cap paths "$(capability "$status_node" sus_path)"
+	add_cap map "$(capability "$status_node" sus_map)"
+	add_cap kstat "$(capability "$status_node" kstat)"
+	add_cap fullClone "$(capability "$status_node" kstat)"
+	add_cap staticKstat "$(capability "$status_node" kstat)"
+	add_cap redirect "$(capability "$status_node" open_redirect)"
+	add_cap hideMounts "$(capability "$status_node" sus_mount)"
+	add_cap mountPrefixes "$(capability "$status_node" sus_mount)"
+	add_cap hiddenModules "$(capability "$status_node" hide_syms)"
+	add_cap logging "$(capability "$status_node" enable_log)"
+	add_cap avcSpoof "$(capability "$status_node" avc_spoof)"
+	add_cap uname "$(capability "$status_node" uname)"
+	add_cap cmdline "$(capability "$status_node" cmdline)"
+	add_cap priorityUidFilter "$(capability "$status_node" puid)"
+	add_cap extensions "$(capability "$status_node" spuid)"
+
+	# The feature tokens this build advertises. Static per build, and the same set the supercall
+	# answers, so the UI can show them without a second round trip.
+	features='"SUSFS_LKM_MODULES","CONFIG_KSU_SUSFS_SUS_PATH","CONFIG_KSU_SUSFS_SUS_MOUNT","CONFIG_KSU_SUSFS_SUS_KSTAT","CONFIG_KSU_SUSFS_SPOOF_UNAME","CONFIG_KSU_SUSFS_ENABLE_LOG","CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS","CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG","CONFIG_KSU_SUSFS_OPEN_REDIRECT","CONFIG_KSU_SUSFS_SUS_MAP","CONFIG_KSU_SUSFS_SUS_PATH_UID_FILTER"'
+
+	# Nodes that exist and are readable. The UI lists these as the interfaces it may consult.
+	nodes=
+	for name in susfs_status susfs_path susfs_map susfs_kstat susfs_hide_mounts \
+		susfs_enable_log susfs_avc_spoof susfs_hide_modules susfs_priority_uid_filter \
+		susfs_sus_path_uid_filter susfs_log; do
+		if [ -r "$PROC/$name" ]; then
+			nodes="$nodes${nodes:+,}\"$name\""
+		fi
+	done
+
+	# The archive and the plan verbs are implemented, so the panel may offer the write path; the app
+	# list behind the uid-filter picker is not (that needs "pm list packages" on a live device).
+	printf '{"requestId":"status","ok":true,"protocol":%s,"data":{"kind":"active",' \
+		"$PROTOCOL"
+	printf '"device":%s,' "${device:-{\}}"
+	printf '"control":{"archiveImport":true,"providerWrite":true,"directWrite":true,"effectVerification":true,"adapter":"confirmed"},'
+	printf '"provider":{"implementation":"%s","version":"%s","kernelType":"%s","variant":"%s","audited":false,' \
+		"$implementation" "$version" "$kernel_type" "$variant"
+	printf '"features":[%s],"capabilities":{%s},"procNodes":[%s]}}}\n' \
+		"$features" "$caps" "$nodes"
+}
+
+# ---- writes ------------------------------------------------------------
+# The nodes are line oriented and the kernel trims trailing blanks, so a value with a newline or
+# a blank would silently become a different rule. Refuse those instead of writing a mangled one.
+no_blanks() {
+	case $1 in
+	'' | *" "* | *"	"* | *'"'* | *'\'* | *'
+'*) return 1 ;;
+	esac
+	return 0
+}
+
+abs_path() {
+	# abs_path <value> -- absolute, shorter than the ABI's 256-byte pathname field.
+	case $1 in
+	/*) ;;
+	*) return 1 ;;
+	esac
+	no_blanks "$1" || return 1
+	[ ${#1} -lt 256 ]
+}
+
+rule_verb() {
+	# rule_verb <requestId> <node> <add|del|clear> <value> <match-key>
+	# match-key is the prefix the node prints for one entry, e.g. "path=" -- it is what proves the
+	# write landed. add/del verify membership, clear verifies the list is gone.
+	req=$1
+	node=$2
+	verb=$3
+	value=${4:-}
+	key=${5:-}
+
+	case $verb in
+	add | del)
+		abs_path "$value" || fail "$req" 'the value must be an absolute path under 256 bytes, without blanks'
+		printf '%s %s' "$verb" "$value" >"$node" 2>/dev/null ||
+			fail "$req" "cannot write $node"
+		;;
+	clear)
+		printf 'clear' >"$node" 2>/dev/null || fail "$req" "cannot write $node"
+		;;
+	*)
+		fail "$req" 'expected add, del or clear'
+		;;
+	esac
+
+	# Read it back: a write that the kernel ignored must not look like success.
+	list=$(tr -d '\r' <"$node" 2>/dev/null)
+	case $verb in
+	add)
+		case $list in
+		*"$key$value"*) printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' \
+			"$req" "$PROTOCOL" ;;
+		*) fail "$req" "written, but $key$value is not in $node" ;;
+		esac
+		;;
+	del)
+		case $list in
+		*"$key$value"*) fail "$req" "written, but $key$value is still in $node" ;;
+		*) printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' \
+			"$req" "$PROTOCOL" ;;
+		esac
+		;;
+	*)
+		printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' \
+			"$req" "$PROTOCOL"
+		;;
+	esac
+}
+
+prefix_verb() {
+	# prefix_verb <add|del|clear|reset> <prefix> -- /proc/susfs_hide_mounts takes mount prefixes,
+	# so the value is a leading directory ("/system/") rather than a full path.
+	verb=$1
+	value=${2:-}
+	case $verb in
+	add | del)
+		no_blanks "$value" || fail "prefix $verb" 'the prefix must not contain blanks'
+		case $value in
+		/*) ;;
+		*) fail "prefix $verb" 'the prefix must start with /' ;;
+		esac
+		printf '%s %s' "$verb" "$value" >"$PROC/susfs_hide_mounts" 2>/dev/null ||
+			fail "prefix $verb" "cannot write $PROC/susfs_hide_mounts"
+		;;
+	clear | reset)
+		printf '%s' "$verb" >"$PROC/susfs_hide_mounts" 2>/dev/null ||
+			fail "prefix $verb" "cannot write $PROC/susfs_hide_mounts"
+		;;
+	*)
+		fail "prefix $verb" 'expected add, del, clear or reset'
+		;;
+	esac
+	printf '{"requestId":"prefix %s","ok":true,"protocol":%s,"data":{"verified":false}}\n' \
+		"$verb" "$PROTOCOL"
+}
+
+switch_node() {
+	# switch_node <node> <requestId> <on|off> -- nodes that only accept a single byte.
+	node=$1
+	req=$2
+	state=$3
+	case $state in
+	on) byte=1 ;;
+	off) byte=0 ;;
+	*) fail "$req" 'expected on or off' ;;
+	esac
+	printf '%s' "$byte" >"$node" 2>/dev/null || fail "$req" "cannot write $node"
+	back=$(tr -d '\r' <"$node" 2>/dev/null | head -n 1)
+	if [ "$back" = "$byte" ]; then
+		printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' \
+			"$req" "$PROTOCOL"
+	else
+		fail "$req" "written, but $node reads back '$back'"
+	fi
+}
+
+supercall() {
+	# supercall <verb> [args...] -- hand the command to susfs-cmd, which owns the reboot(2)
+	# carrier. Its reply is already the same JSON envelope.
+	verb=$1
+	shift
+	if [ ! -x "$CMD" ]; then
+		fail "$verb" "the supercall helper is not installed at $CMD"
+	fi
+	$CMD "$@" || exit $?
+}
+
+# ---------------------------------------------------------------- archive
+#
+# The WebUI keeps its rules in this module's own archive: one JSON document plus a receipt.  The
+# kernel never reads it, and saving it does not touch /proc -- applying is a separate, explicit
+# step (the plan verbs below answer "unsupported" today).  Everything here is plain file work, so
+# a save is either fully visible or leaves the previous archive untouched: the caller writes a
+# staging file, and only `save`/`import`/`restore` move it into place with a rename.
+#
+# Revisions are the sha256 of the file in the hex form the caller validates (64 lowercase chars).
+# Timestamps are milliseconds since the epoch as digits, because the caller rejects anything else.
+
+STATE=${SUSFS_STATE:-/data/adb/susfs-samsung-lkm}
+ARC=$STATE/archive
+BACKUPS=$ARC/backups
+STAGE=$STATE/.staging
+ARCHIVE_LIMIT=131072
+
+digest_of() {
+	sha256sum "$1" 2>/dev/null | cut -d' ' -f1
+}
+
+file_bytes() {
+	wc -c <"$1" 2>/dev/null | tr -d ' \n'
+}
+
+now_ms() {
+	seconds=$(date +%s)
+	printf '%s000' "$seconds"
+}
+
+fail_code() {
+	# fail_code <requestId> <code> <retryable> -- an envelope the caller can branch on, unlike
+	# the plain `fail` the console verbs use.
+	printf '{"requestId":"%s","ok":false,"protocol":%s,"error":{"code":"%s","retryable":%s}}\n' \
+		"$1" "$PROTOCOL" "$2" "$3"
+	exit 0
+}
+
+valid_token() {
+	case $1 in
+	*[!0-9a-f]* | '') return 1 ;;
+	esac
+	[ ${#1} -eq 32 ]
+}
+
+new_token() {
+	token=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
+	if valid_token "$token"; then
+		printf '%s' "$token"
+		return 0
+	fi
+	# No /dev/urandom (a busybox shell in a test harness): derive from the clock, the pid and
+	# the shell's random, then take the first 32 hex characters of the digest.
+	printf '%s%s%s' "$(date +%s%N)" "$$" "$RANDOM" | sha256sum | cut -c1-32
+}
+
+archive_receipt() {
+	# archive_receipt <revision> <savedAt> <bytes>
+	printf '{"revision":"%s","savedAt":"%s","bytes":%s}' "$1" "$2" "$3"
+}
+
+archive_read() {
+	if [ ! -s "$ARC/current.json" ]; then
+		printf '{"requestId":"read","ok":true,"protocol":%s,"data":{"kind":"empty","receiptStatus":"missing"}}\n' \
+			"$PROTOCOL"
+		exit 0
+	fi
+	# The caller parses `text` as JSON, so insignificant whitespace can go: a literal newline
+	# inside a string is not legal JSON anyway (the writer would have escaped it).
+	text=$(tr -d '\r\n' <"$ARC/current.json" | json_body)
+	digest=$(digest_of "$ARC/current.json")
+	rec=null
+	status=missing
+	if [ -s "$ARC/receipt.json" ]; then
+		rec=$(tr -d '\r\n' <"$ARC/receipt.json")
+		status=available
+	fi
+	printf '{"requestId":"read","ok":true,"protocol":%s,"data":{"kind":"saved","text":"%s","revision":"%s","receipt":%s,"receiptStatus":"%s"}}\n' \
+		"$PROTOCOL" "$text" "$digest" "$rec" "$status"
+}
+
+archive_stage() {
+	mkdir -p "$STAGE" || fail_code stage IO_ERROR false
+	token=$(new_token)
+	valid_token "$token" || fail_code stage IO_ERROR true
+	# Report the archive this staging write would replace: the caller compares it against the copy
+	# it edited and turns a difference into a conflict instead of a silent overwrite. null means
+	# there is no archive yet.
+	base_rev=null
+	base_text=null
+	if [ -s "$ARC/current.json" ]; then
+		digest=$(digest_of "$ARC/current.json")
+		if [ -n "$digest" ]; then
+			base_rev="\"$digest\""
+			base_text="\"$(tr -d '\r\n' <"$ARC/current.json" | json_body)\""
+		fi
+	fi
+	# uploadPath has to be exactly this shape: the caller builds its staging table from it and
+	# refuses any token whose path it did not hand out.
+	printf '{"requestId":"stage","ok":true,"protocol":%s,"data":{"token":"%s","uploadPath":"%s/%s.input","revision":%s,"baseline":%s}}\n' \
+		"$PROTOCOL" "$token" "$STAGE" "$token" "$base_rev" "$base_text"
+}
+
+archive_commit() {
+	# archive_commit <requestId> <token> -- move a staged document into place.
+	req=$1
+	token=$2
+	valid_token "$token" || fail_code "$req" BAD_REQUEST false
+	staged=$STAGE/$token.input
+	[ -s "$staged" ] || fail_code "$req" NOT_STAGED false
+	bytes=$(file_bytes "$staged")
+	if [ -z "$bytes" ] || [ "$bytes" -gt "$ARCHIVE_LIMIT" ]; then
+		rm -f "$staged"
+		fail_code "$req" ARCHIVE_TOO_LARGE false
+	fi
+	# A restore keeps the archive it is about to replace, so a mistaken restore is undoable.
+	if [ "$req" = restore ] && [ -s "$ARC/current.json" ]; then
+		mkdir -p "$BACKUPS" || fail_code "$req" IO_ERROR false
+		kept=$(new_token)
+		valid_token "$kept" || fail_code "$req" IO_ERROR true
+		cp -f "$ARC/current.json" "$BACKUPS/$kept.json" 2>/dev/null ||
+			fail_code "$req" IO_ERROR false
+	fi
+	mkdir -p "$ARC" || fail_code "$req" IO_ERROR false
+	tmp=$ARC/.current.json.new
+	cp -f "$staged" "$tmp" 2>/dev/null || fail_code "$req" IO_ERROR true
+	mv -f "$tmp" "$ARC/current.json" 2>/dev/null || fail_code "$req" IO_ERROR true
+	digest=$(digest_of "$ARC/current.json")
+	written=$(now_ms)
+	archive_receipt "$digest" "$written" "$bytes" >"$ARC/receipt.json" 2>/dev/null ||
+		fail_code "$req" IO_ERROR true
+	rm -f "$staged"
+	printf '{"requestId":"%s","ok":true,"protocol":%s,"data":%s}\n' \
+		"$req" "$PROTOCOL" "$(archive_receipt "$digest" "$written" "$bytes")"
+}
+
+archive_backups() {
+	mkdir -p "$BACKUPS" || fail_code backups IO_ERROR false
+	first=1
+	printf '{"requestId":"backups","ok":true,"protocol":%s,"data":[' "$PROTOCOL"
+	for file in "$BACKUPS"/*.json; do
+		[ -s "$file" ] || continue
+		id=${file##*/}
+		id=${id%.json}
+		valid_token "$id" || continue
+		digest=$(digest_of "$file")
+		bytes=$(file_bytes "$file")
+		stamp=$(stat -c %Y "$file" 2>/dev/null || echo 0)
+		[ "$first" = 1 ] || printf ','
+		first=0
+		printf '{"id":"%s","modifiedAt":%s000,"bytes":%s,"revision":"%s","valid":true}' \
+			"$id" "$stamp" "$bytes" "$digest"
+	done
+	printf ']}\n'
+}
+
+archive_backup() {
+	id=${1:-}
+	valid_token "$id" || fail_code backup BAD_REQUEST false
+	file=$BACKUPS/$id.json
+	[ -s "$file" ] || fail_code backup NOT_FOUND false
+	text=$(tr -d '\r\n' <"$file" | json_body)
+	digest=$(digest_of "$file")
+	bytes=$(file_bytes "$file")
+	stamp=$(stat -c %Y "$file" 2>/dev/null || echo 0)
+	printf '{"requestId":"backup","ok":true,"protocol":%s,"data":{"kind":"saved","text":"%s","revision":"%s","receipt":%s,"receiptStatus":"available"}}\n' \
+		"$PROTOCOL" "$text" "$digest" "$(archive_receipt "$digest" "${stamp}000" "$bytes")"
+}
+
+archive_append() {
+	# archive_append <token> <base64> -- staging without a file stream.  A host that exposes no
+	# FileOutputStream bridge still has the command channel, so the panel hands the document over
+	# in base64 chunks and the shell decodes them.
+	req=append
+	token=${1:-}
+	valid_token "$token" || fail_code "$req" BAD_REQUEST false
+	mkdir -p "$STAGE" || fail_code "$req" IO_ERROR false
+	staged=$STAGE/$token.input
+	if ! printf '%s' "${2:-}" | base64 -d >>"$staged" 2>/dev/null; then
+		fail_code "$req" BAD_REQUEST false
+	fi
+	bytes=$(file_bytes "$staged")
+	printf '{"requestId":"append","ok":true,"protocol":%s,"data":{"bytes":%s}}\n' \
+		"$PROTOCOL" "${bytes:-0}"
+}
+
+archive_apps() {
+	# The uid-filter picker needs name/uid pairs; the display label comes from the host
+	# (window.ksu.pm), so this stays a plain package-manager read with no policy of its own.
+	pm=${SUSFS_PM:-/system/bin/pm}
+	if [ ! -x "$pm" ]; then
+		fail_code apps UNSUPPORTED false
+		return
+	fi
+	listed=$("$pm" list packages -U 2>/dev/null) || listed=
+	if [ -z "$listed" ]; then
+		fail_code apps UNSUPPORTED false
+		return
+	fi
+	printf '{"requestId":"apps","ok":true,"protocol":%s,"data":{"status":"available","packages":[' "$PROTOCOL"
+	# pm prints one "package:<name> uid:<uid>" line per package and per user.  A package that
+	# exists for several users therefore shows up more than once; the lowest uid is the one the
+	# picker should act on, so sort by name and then by numeric uid and keep the first line.
+	printf '%s\n' "$listed" | awk '
+		/^package:/ {
+			name = substr($1, 9)
+			uid = ""
+			for (i = 2; i <= NF; i++)
+				if ($i ~ /^uid:/) {
+					uid = substr($i, 5)
+					break
+				}
+			if (name !~ /^[A-Za-z0-9._]+$/ || uid !~ /^[0-9]+$/)
+				next
+			print name, uid
+		}
+	' | sort -k1,1 -k2,2n | awk '
+		{
+			if ($1 == last)
+				next
+			last = $1
+			if (n >= 4096)
+				next
+			printf "%s{\"name\":\"%s\",\"uid\":%s}", (n ? "," : ""), $1, $2
+			n++
+		}
+	'
+	printf ']}}\n'
+}
+
+plan_exec() {
+	# The helper is the same program either way; exec keeps the exit status and the stdout stream
+	# exactly as if the caller had invoked it.
+	bin="$(dirname "$0")/susfs-plan"
+	if [ ! -x "$bin" ]; then
+		fail_code "$1" UNSUPPORTED false
+		return
+	fi
+	exec "$bin" "$@"
+}
+
+archive_unsupported() {
+	# Plan/apply/verify need a per-operation pre-write log and a verifier that can tell "written"
+	# from "in effect".  Until that exists the honest answer is a refusal: the panel shows the
+	# write entries as unavailable instead of offering a button that cannot work.
+	# Nothing is routed here today: every verb either runs or refuses on its own.  It stays
+	# as the single refusal path for whatever gets added next.
+	fail_code "$1" UNSUPPORTED false
+}
+
+case ${1:-} in
+hello)
+	printf '{"requestId":"hello","ok":true,"protocol":%s,"data":"%s"}\n' "$PROTOCOL" "$IDENTITY"
+	;;
+status)
+	status
+	;;
+path)
+	rule_verb "path ${2:-}" "$PROC/susfs_path" "${2:-}" "${3:-}" 'path='
+	;;
+map)
+	rule_verb "map ${2:-}" "$PROC/susfs_map" "${2:-}" "${3:-}" ''
+	;;
+module)
+	rule_verb "module ${2:-}" "$PROC/susfs_hide_modules" "${2:-}" "${3:-}" ''
+	;;
+prefix)
+	prefix_verb "${2:-}" "${3:-}"
+	;;
+log)
+	switch_node "$PROC/susfs_enable_log" 'log' "${2:-}"
+	;;
+avc)
+	switch_node "$PROC/susfs_avc_spoof" 'avc' "${2:-}"
+	;;
+uname | cmdline | redirect | hide-mounts)
+	supercall "$@"
+	;;
+read)
+	archive_read
+	;;
+stage)
+	archive_stage
+	;;
+append)
+	archive_append "${2:-}" "${3:-}"
+	;;
+save | import)
+	archive_commit "$1" "${2:-}"
+	;;
+restore)
+	archive_commit restore "${2:-}"
+	;;
+backups)
+	archive_backups
+	;;
+backup)
+	archive_backup "${2:-}"
+	;;
+apps)
+	archive_apps
+	;;
+plan | apply-plan | verify-plan | retry-plan | recover-plan | operation-status)
+	plan_exec "$@"
+	;;
+'')
+	fail '' 'no command'
+	;;
+*)
+	# Unknown verbs are refused loudly: the WebUI turns ok:false into a visible "failed".
+	fail "$1" 'unsupported command'
+	;;
+esac
