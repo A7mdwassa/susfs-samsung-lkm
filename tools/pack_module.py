@@ -17,10 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXED_MTIME = (1980, 1, 1, 0, 0, 0)
 
 
-def zip_write(z, path, arcname):
+def zip_write(z, path, arcname, mode=0o644):
     info = zipfile.ZipInfo(arcname, date_time=FIXED_MTIME)
-    info.external_attr = 0o644 << 16
+    info.external_attr = mode << 16
     info.compress_type = zipfile.ZIP_DEFLATED
+    info._compresslevel = 9
     z.writestr(info, Path(path).read_bytes())
 
 
@@ -28,6 +29,7 @@ def zip_writestr(z, arcname, data):
     info = zipfile.ZipInfo(arcname, date_time=FIXED_MTIME)
     info.external_attr = 0o644 << 16
     info.compress_type = zipfile.ZIP_DEFLATED
+    info._compresslevel = 9
     z.writestr(info, data)
 
 # The loader reads the same list from `kmis` inside the ZIP.
@@ -43,6 +45,17 @@ SCRIPTS = (
     "uninstall.sh",
 )
 TRAMPOLINE = "trampoline/susfs-lkm-unload.sh"
+
+# The WebUI's management side: susfs-ctl answers the UI's JSON protocol, susfs-cmd carries the
+# supercalls that have no /proc node.  Both are shipped, so the UI works on a fresh flash.
+CTL = "susfs-ctl"
+CMD = "susfs-cmd"
+# The plan helper is the same kind of management-side binary: susfs-ctl hands the plan verbs
+# to it, so it has to sit next to the script.
+PLAN = "susfs-plan"
+
+# Built by `pnpm build` in webui/; the manager serves this directory as the module's WebUI root.
+WEBROOT = "webroot"
 
 
 def module_prop(tag):
@@ -71,6 +84,12 @@ def main():
                     help="path to the built susfs_probe binary (aarch64 static)")
     ap.add_argument("--log", default=str(ROOT / "bin" / "susfs-log"),
                     help="path to the susfs-log collector script")
+    ap.add_argument("--cmd", default=str(ROOT / "out" / "susfs-cmd"),
+                    help="path to the built susfs-cmd binary (aarch64 static)")
+    ap.add_argument("--plan", default=str(ROOT / "out" / "susfs-plan"),
+                    help="path to the built susfs-plan binary (aarch64 static)")
+    ap.add_argument("--webroot", default=str(ROOT / "webroot"),
+                    help="directory holding the built WebUI (index.html + assets/)")
     ap.add_argument("--tag", required=True, help="release tag, used as the module version")
     ap.add_argument("--out", required=True, help="output ZIP path")
     args = ap.parse_args()
@@ -82,14 +101,23 @@ def main():
     insmod = Path(args.insmod)
     probe = Path(args.probe)
     log = Path(args.log)
+    cmd = Path(args.cmd)
+    plan = Path(args.plan)
+    webroot = Path(args.webroot)
     # The build writes <kmi>_susfs_samsung_lkm.ko; the ZIP stores
     # susfs_samsung_lkm-<kmi>.ko.
     kos = sorted(ko_dir.glob("*_susfs_samsung_lkm.ko"))
     if not kos:
         raise SystemExit(f"no <kmi>_susfs_samsung_lkm.ko in {ko_dir}")
-    for path, what in ((insmod, "loader"), (probe, "probe"), (log, "log collector")):
+    ctl = ROOT / "bin" / CTL
+    for path, what in ((insmod, "loader"), (probe, "probe"), (log, "log collector"),
+                       (cmd, "supercall helper"), (plan, "plan helper"),
+                       (ctl, "UI control script")):
         if not path.is_file():
             raise SystemExit(f"{what} not found: {path}")
+    if not (webroot / "index.html").is_file():
+        raise SystemExit(f"WebUI not built: {webroot / 'index.html'} is missing "
+                         "(run `pnpm build` in webui/)")
 
     kmis = [p.name[: -len("_susfs_samsung_lkm.ko")] for p in kos]
     # A failed KMI leaves the others in --ko-dir; a partial ZIP boots into
@@ -106,18 +134,28 @@ def main():
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as z:
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for name in SCRIPTS:
             zip_write(z, ROOT / "module" / name, name)
         zip_write(z, ROOT / "module" / TRAMPOLINE, TRAMPOLINE)
         zip_writestr(z, "module.prop", module_prop(args.tag))
         zip_writestr(z, "kmis", "".join(k + "\n" for k in kmis))
-        zip_write(z, insmod, "bin/susfs_insmod")
-        zip_write(z, probe, "bin/susfs_probe")
-        zip_write(z, log, "bin/susfs-log")
+        zip_write(z, insmod, "bin/susfs_insmod", 0o755)
+        zip_write(z, probe, "bin/susfs_probe", 0o755)
+        zip_write(z, cmd, "bin/" + CMD, 0o755)
+        zip_write(z, ctl, "bin/" + CTL, 0o755)
+        zip_write(z, plan, "bin/" + PLAN, 0o755)
+        zip_write(z, log, "bin/susfs-log", 0o755)
+        # Sorted so two packs of the same build produce the same archive.
+        for asset in sorted(p for p in webroot.rglob("*") if p.is_file()):
+            arcname = asset.relative_to(webroot).as_posix()
+            zip_write(z, asset, "webroot/" + arcname,
+                      0o755 if arcname.endswith(".sh") else 0o644)
         for p, kmi in zip(kos, kmis):
             zip_write(z, p, "lib/susfs_samsung_lkm-" + kmi + ".ko")
         zip_write(z, ROOT / "tools" / "susfs_probe.c", "source/susfs_probe.c")
+        zip_write(z, ROOT / "tools" / "susfs_cmd.c", "source/susfs_cmd.c")
+        zip_write(z, ROOT / "tools" / "susfs_plan.c", "source/susfs_plan.c")
         zip_write(z, ROOT / "LICENSE", "LICENSE")
     print(out)
 
