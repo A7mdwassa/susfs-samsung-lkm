@@ -18,7 +18,11 @@ import { renderIcon } from "./ui/icons";
 import uiStyles from "./ui/ui.module.css";
 import { actionTarget, html, mount, raw } from "./dom";
 import { translator, type Locale, type Translate } from "./i18n/messages";
-import { renderCapabilityPage, type CapabilityPageState } from "./features/rules/page";
+import {
+  bindCapabilityPage,
+  renderCapabilityPage,
+  type CapabilityPageState,
+} from "./features/rules/page";
 import { RuleArchiveStore } from "./core/rules";
 import { createDemoArchive } from "./transport/host";
 import { object, type JsonObject } from "./core/archive";
@@ -245,6 +249,7 @@ function pageBody(tr: ReturnType<typeof translator>): string {
     workflow: state.scenario === "workflow",
     stale: state.stale,
     channel,
+    report: rulesState.overview.report,
     archive: archiveStore.state,
     bridge: archiveBridge(),
     connected: channel === "ksu" || channel === "injected",
@@ -394,6 +399,10 @@ function render(): void {
     if (main) positions.set(state.route ?? "/", main.scrollTop);
     syncFlexible(next);
     syncSectionBar(next);
+    /* The rules layout scrolls a nested column rather than `main`, so its app bar only follows the
+     * content when the sync is attached to the nodes this render just created: the collapse, the
+     * active tab scrolling into the pill row, and the swipe between tabs all live in there. */
+    bindCapabilityPage(next);
   }
   bindScroll();
   wireAvatars();
@@ -578,12 +587,16 @@ function controlShell(): ControlArchiveShell {
 function rulesContext(): RulesShellContext {
   return {
     ui: rulesState.archive,
+    overview: rulesState.overview,
+    refreshGeneration: () => request,
+    refreshStatus: () => { void loadStatus(); },
     archive: () => archiveStore.state,
     render,
     navigate: (hash) => {
       if (location.hash !== hash) location.hash = hash;
     },
     t: t(),
+    staticKstatFields: () => liveProvider()?.staticKstatFields,
   };
 }
 

@@ -711,7 +711,9 @@ input:focus-visible + .track {
   line-height: 1.125rem;
 }
 .content [class*="mantine-InputWrapper-error"] {
-  color: var(--on-error-container);
+  /* The error role is the one colour a field's message has to spend: --on-error-container is a
+   * near-black on this canvas and read as ordinary text, so a rejected field looked unremarked. */
+  color: var(--error);
 }
 .toggle {
   display: flex;
@@ -726,7 +728,7 @@ input:focus-visible + .track {
 .tabs {
   display: flex;
   gap: var(--s8);
-  border-bottom: 1px solid var(--outline-variant);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
 }
 .tab {
   position: relative;

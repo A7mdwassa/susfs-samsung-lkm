@@ -1183,6 +1183,10 @@ export class ControlArchiveShell {
   private openApps(): boolean {
     const value = this.archiveValue();
     const basic = this.deps.basic;
+    /* A rejected apply used to latch this flag: the picker then reported a load error forever and
+     * "更新草稿" stayed disabled, with no way back short of reloading the page.  Every open is a
+     * fresh attempt, so the failure belongs to the attempt, not to the page. */
+    basic.appsError = false;
     basic.selectedApps = value ? this.namesOf(value) : [];
     basic.dialog = "apps";
     this.render();

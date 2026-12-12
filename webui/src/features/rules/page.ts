@@ -115,7 +115,7 @@ export function renderCapabilityPage({
           status,
           demo,
           workflow,
-          report,
+          report: report ?? state.overview.report,
           stale,
           channel,
           archive,

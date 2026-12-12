@@ -138,6 +138,41 @@
   padding-bottom: calc(var(--nav-height) + var(--safe-bottom));
 }
 
+/* The desktop layout (>=840px, in the module sheet) turns the bottom bar into a 12rem rail and puts
+ * the content in the second column, narrower than the viewport.  Two of the rules above assume the
+ * phone layout and would break it: full-bleed would push the app bar and the section switcher past
+ * their column, and a fixed bottom bar ignores the grid area the rail was placed in.  Both go back
+ * to the column here; the rail keeps its own fill from the module sheet. */
+@media (min-width: 840px) {
+  #app header,
+  #app main nav {
+    width: auto;
+    max-width: none;
+    margin-inline: 0;
+    padding-inline: calc(var(--page-gutter) + var(--safe-left))
+      calc(var(--page-gutter) + var(--safe-right));
+  }
+  #app > div > nav {
+    position: static;
+    inset: auto;
+    width: auto;
+    height: auto;
+    margin: 0;
+    padding-bottom: var(--s32);
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: none;
+  }
+  #app > div > nav[data-scrolled] {
+    background: transparent;
+    box-shadow: none;
+  }
+  #app > div > main {
+    padding-bottom: 0;
+  }
+}
+
 /* A browser that cannot blur gets the flat bar it had before, not a washed-out one: a translucent
  * fill without the blur would put legible content right under the labels. */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
@@ -215,6 +250,13 @@
   -webkit-backdrop-filter: blur(24px) saturate(160%);
 }
 
+/* The dropdown's Mantine class only carries the backdrop hint; the sheet's own rule paints an
+ * opaque fill, which turns that blur into a no-op.  A near-opaque fill keeps every option legible
+ * while still sampling what is behind the panel (the reason the blur is there at all). */
+#app [role="menu"] {
+  background-color: color-mix(in srgb, var(--surface-container-low) 88%, transparent);
+}
+
 /* The section bar only needs a shadow once it is actually pinned over content; a permanent one
  * would draw a line under a bar that is still sitting in its own place. */
 #app main nav[data-stuck] {
@@ -251,6 +293,7 @@
   #app > div > nav,
   #app main nav,
   #app [data-glass],
+  #app [role="menu"],
   #app [role="dialog"] {
     background-color: var(--canvas);
     background-image: none;

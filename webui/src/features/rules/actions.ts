@@ -18,6 +18,12 @@ import type { CapabilityPageState } from "./page";
 export interface RulesShellContext {
   /** rulesState.archive of the page state, mutated in place. */
   ui: CapabilityPageState["archive"];
+  /** rulesState.overview: the operation/workflow review state, mutated in place. */
+  overview: CapabilityPageState["overview"];
+  /** Current status-read generation, for the workflow report. */
+  refreshGeneration(): number;
+  /** Re-read the host status (the workflow refresh action). */
+  refreshStatus(): void;
   /** live snapshot of the store (call again after each await). */
   archive(): RuleArchiveState;
   /** re-render the app; called after every state change. */
@@ -26,6 +32,9 @@ export interface RulesShellContext {
   navigate(hash: string): void;
   /** required when a form's radio/checkbox lives inside a dialog: reads the input that changed. */
   t: Translate;
+  /** Fields the provider admits on a static kstat rule; undefined means "all of them".  The form's
+   *  submit button is gated on this list, so the submit path has to gate on the same one. */
+  staticKstatFields(): readonly string[] | undefined;
 }
 
 const groupNames = ["paths", "maps", "kstats", "redirects"] as const;
@@ -129,18 +138,26 @@ function removeConfirm(
 function ruleFormValid(
   group: RuleGroup,
   fields: Record<string, string>,
+  reportedFields?: readonly string[],
 ): boolean {
   const field = (name: string): string => fields[name] ?? "";
   const isStatic = group === "kstats" && field("mode") === "static";
   const redirect = group === "redirects";
   const destination = field("destination");
   const validDestination = path(destination) && destination !== field("path");
+  // A provider reports which static fields it can carry; the form only offers those, so a rule is
+  // complete when one of the *offered* fields is set.  Using the full list here rejected exactly
+  // the rules the form still considered valid.
+  const editableStaticFields =
+    reportedFields === undefined
+      ? staticFields
+      : staticFields.filter((key) => reportedFields.includes(key));
   return (
     path(field("path")) &&
     (!redirect || validDestination) &&
     (!isStatic ||
-      (staticFields.some((key) => field(key) !== "") &&
-        staticFields.every(
+      (editableStaticFields.some((key) => field(key) !== "") &&
+        editableStaticFields.every(
           (key) => !field(key) || validStaticField(key, field(key)),
         )))
   );
@@ -150,7 +167,11 @@ function submitRuleForm(ctx: RulesShellContext): void {
   const { dialog, form } = ctx.ui;
   if (dialog?.kind !== "edit" || !form) return;
   const state = ctx.archive();
-  if (!state.canEdit || !ruleFormValid(dialog.group, form.fields)) return;
+  if (!state.canEdit) return;
+  // The submit button is gated on the same predicate, so an invalid form only reaches here through
+  // implicit submission (Enter).  The field-level messages already say what is wrong; the form's
+  // generic error would replace that with a list of reasons that may not include the real one.
+  if (!ruleFormValid(dialog.group, form.fields, ctx.staticKstatFields())) return;
   const after = editRule(dialog.group, dialog.rule, form.fields);
   const applied = after
     ? state.edit({ group: dialog.group, before: dialog.rule, after })
@@ -226,6 +247,74 @@ export function handleRulesAction(
   _el: HTMLElement,
   ctx: RulesShellContext,
 ): boolean {
+  if (action === "overview-dialog-close") {
+    ctx.overview.review = undefined;
+    ctx.overview.reviewOperation = undefined;
+    ctx.render();
+    return true;
+  }
+  if (action === "operation-apply-review" || action === "operation-retry-review") {
+    ctx.overview.reviewOperation = action === "operation-retry-review" ? "retry" : "apply";
+    ctx.render();
+    return true;
+  }
+  if (action.startsWith("operation-confirm:")) {
+    const operation = action.slice("operation-confirm:".length);
+    ctx.overview.reviewOperation = undefined;
+    ctx.render();
+    if (operation === "apply") void ctx.archive().applyOperation();
+    else if (operation === "retry") void ctx.archive().retryOperation();
+    return true;
+  }
+  if (action === "operation-verify") {
+    void ctx.archive().verifyOperation();
+    return true;
+  }
+  if (action === "operation-recover") {
+    void ctx.archive().recoverOperation();
+    return true;
+  }
+  if (action === "operation-inspect") {
+    void ctx.archive().inspectOperation();
+    return true;
+  }
+  if (action === "workflow-simulate") {
+    const revision = ctx.archive().saved?.receipt?.revision;
+    if (revision) {
+      ctx.overview.review = revision;
+      ctx.render();
+    }
+    return true;
+  }
+  if (action === "workflow-confirm") {
+    const review = ctx.overview.review;
+    if (review) {
+      ctx.overview.instance += 1;
+      ctx.overview.report = {
+        revision: review,
+        instance: ctx.overview.instance,
+        refreshGeneration: ctx.refreshGeneration(),
+        outcome: ctx.overview.outcome,
+        verified: false,
+      };
+      ctx.overview.review = undefined;
+      ctx.render();
+    }
+    return true;
+  }
+  if (action === "workflow-verify") {
+    if (ctx.overview.report) {
+      ctx.overview.report = { ...ctx.overview.report, verified: true };
+      ctx.render();
+    }
+    return true;
+  }
+  if (action === "workflow-refresh") {
+    ctx.overview.report = undefined;
+    ctx.refreshStatus();
+    ctx.render();
+    return true;
+  }
   if (
     action === "rules-close-dialog" ||
     action === "rule-form-cancel" ||
@@ -329,6 +418,11 @@ export function handleRulesInput(
   el: HTMLInputElement | HTMLTextAreaElement,
   ctx: RulesShellContext,
 ): boolean {
+  if (action === "workflow-outcome") {
+    ctx.overview.outcome = el.value as CapabilityPageState["overview"]["outcome"];
+    ctx.render();
+    return true;
+  }
   switch (action) {
     case "rule-field": {
       const form = ctx.ui.form;

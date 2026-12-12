@@ -101,6 +101,8 @@ export interface RulesOverviewState {
   reviewOperation?: "apply" | "retry";
   outcome: (typeof outcomes)[number];
   instance: number;
+  /** Last simulated workflow run, shown by the experience section. */
+  report?: WorkflowReport;
 }
 
 export function renderRulesOverview({

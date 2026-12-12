@@ -13,7 +13,10 @@ export class ArchiveCommandError extends Error {
 }
 
 const executable = "/data/adb/modules/susfs_samsung_lkm/bin/susfs-ctl";
-const stagePrefix = "/data/adb/susfs-samsung-lkm/.staging/";
+/* The staging directory is whatever `susfs-ctl` reports: it lives under $SUSFS_STATE, which a
+ * test rig or a non-default install can move.  The token file name is the part this side needs.
+ */
+const stageMarker = "/.staging/";
 const tokenPattern = /^[0-9a-f]{32}$/;
 
 
@@ -207,7 +210,9 @@ function prepared(value: unknown): PreparedArchive {
   if (
     typeof value.token !== "string" ||
     !tokenPattern.test(value.token) ||
-    value.uploadPath !== `${stagePrefix}${value.token}.input` ||
+    typeof value.uploadPath !== "string" ||
+    !value.uploadPath.includes(stageMarker) ||
+    !value.uploadPath.endsWith(`${stageMarker.slice(1)}${value.token}.input`) ||
     (value.baseline != null && typeof value.baseline !== "string") ||
     (value.revision != null && revision(value.revision) === undefined)
   )
@@ -365,7 +370,7 @@ export function createArchiveBridge(
       // No FileOutputStream on this host: hand the document over through the command bridge
       // instead.  One `append` per chunk, and the shell decodes it straight into the staging
       // file, so `save` still moves a finished file into place with a rename.
-      const token = path.slice(stagePrefix.length, -".input".length);
+      const token = path.slice(path.lastIndexOf(stageMarker) + stageMarker.length, -".input".length);
       if (!tokenPattern.test(token))
         throw new ArchiveCommandError("STAGE_UNAVAILABLE");
       for (let offset = 0; offset < bytes.length; offset += 6 * 1024) {
