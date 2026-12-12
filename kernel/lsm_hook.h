@@ -164,20 +164,6 @@ static inline bool ksu_lsm_hook_live(const struct ksu_lsm_hook *hook)
 int ksu_lsm_hook(struct ksu_lsm_hook *hook);
 void ksu_lsm_unhook(struct ksu_lsm_hook *hook);
 
-/* Whether this hook is currently installed.  The two install paths publish it in different
- * fields - the hook list / static-call path sets `entry`, the Samsung kprobe path sets the
- * probe's `addr` - so callers that tear a set of hooks down ask here instead of testing one
- * of them and silently skipping the other build's hooks.
- */
-static inline bool susfs_lsm_hook_armed(const struct ksu_lsm_hook *hook)
-{
-#if SUSFS_SAMSUNG_NO_PATCH_TEXT
-	return hook->kp.addr != NULL;
-#else
-	return hook->entry != NULL;
-#endif
-}
-
 /* The address this hook is actually installed at, for logs: the probed dispatcher on the
  * Samsung kprobe path, the hook-list node (or patched slot) on the other.
  */

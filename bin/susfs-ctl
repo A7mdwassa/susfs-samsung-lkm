@@ -82,11 +82,6 @@ status() {
 	*) kernel_type=unknown ;;
 	esac
 	implementation=$(node_field "$status_node" susfs_implementation | json_body)
-	route=$(node_field "$status_node" route | json_body)
-	armed=$(node_field "$status_node" armed)
-	total=$(node_field "$status_node" total)
-	denied=$(node_field "$status_node" denied)
-	last_denied=$(node_field "$status_node" last_denied | json_body)
 
 	if [ -z "$version" ]; then
 		fail status 'no susfs_version in /proc/susfs_status'
@@ -243,6 +238,32 @@ rule_verb() {
 	esac
 }
 
+names_list() {
+	# names_list <node content> -- the names after the `names:` line.  The node's header line
+	# also says "name(s)", so nothing is ever matched against the whole node.  An empty table
+	# leaves the label bare; `(none)` is the other printed convention for "nothing set", and
+	# a module name can never be that literal (A-Za-z0-9_.- only), so it is unambiguous.
+	list=$(printf '%s\n' "$1" | sed -n 's/^names:[[:space:]]*//p' | head -n 1)
+	case $list in
+	'(none)') list='' ;;
+	esac
+	printf '%s' "$list"
+}
+
+name_listed() {
+	# name_listed <node content> <name> -- exact token match.  A substring test would let
+	# `mod` claim `module_x`, and would also hit the header's own "name(s)".
+	case " $(names_list "$1") " in
+	*" $2 "*) return 0 ;;
+	esac
+	return 1
+}
+
+node_rule_count() {
+	# node_rule_count <node> -- the `rules: n/64` counter, empty when the node has no counter.
+	tr -d '\r' <"$1" 2>/dev/null | sed -n 's/^rules: \([0-9][0-9]*\)\/.*/\1/p' | head -n 1
+}
+
 name_verb() {
 	# name_verb <requestId> <add|del|clear> <name> -- /proc/susfs_hide_modules takes module
 	# names, not paths, so the path validator does not apply here.  The node prints the names it
@@ -273,30 +294,40 @@ name_verb() {
 	list=$(tr -d '\r' <"$node" 2>/dev/null)
 	case $verb in
 	add)
-		case $list in
-		*"$value"*) printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL" ;;
-		*) fail "$req" "written, but $node does not list $value" ;;
-		esac
+		if name_listed "$list" "$value"; then
+			printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL"
+		else
+			fail "$req" "written, but $node does not list $value"
+		fi
 		;;
 	del)
-		case $list in
-		*"$value"*) fail "$req" "written, but $node still lists $value" ;;
-		*) printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL" ;;
-		esac
+		if name_listed "$list" "$value"; then
+			fail "$req" "written, but $node still lists $value"
+		else
+			printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL"
+		fi
 		;;
 	*)
+		if [ -n "$(names_list "$list")" ]; then
+			fail "$req" "cleared, but $node still lists names"
+		fi
 		printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL"
 		;;
 	esac
 }
 
 map_verb() {
-	# map_verb <add|del|clear> <path> -- /proc/susfs_map prints counts and ino/dev, never the
-	# path, so membership cannot be proven; the count is what this verb verifies.
+	# map_verb <add|del|clear> <path> -- /proc/susfs_map prints the optional count in
+	# `rules: n/64` and then one ino/dev line per rule; it never prints the path, so a specific
+	# rule cannot be proven deleted.  The count is what this verb answers with: add verifies only
+	# when the count grew, del only when it shrank, and an unchanged count answers
+	# verified:false (the write was accepted, the effect was not observed).
 	verb=$1
 	value=${2:-}
 	node=$PROC/susfs_map
 	req="map $verb"
+	before=$(node_rule_count "$node")
+	[ -n "$before" ] || before=0
 
 	case $verb in
 	add | del)
@@ -311,18 +342,26 @@ map_verb() {
 		;;
 	esac
 
-	count=$(tr -d '\r' <"$node" 2>/dev/null | sed -n 's/^rules: \([0-9][0-9]*\)\/.*/\1/p' | head -n 1)
+	after=$(node_rule_count "$node")
+	[ -n "$after" ] || fail "$req" "written, but $node does not report a rule count"
 	case $verb in
 	add)
-		[ "${count:-0}" -ge 1 ] || fail "$req" "written, but $node reports ${count:-no} rule(s)"
-		printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL"
+		if [ "$after" -gt "$before" ]; then
+			printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL"
+		else
+			printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":false}}\n' "$req" "$PROTOCOL"
+		fi
 		;;
-	clear)
-		[ "${count:-1}" -eq 0 ] || fail "$req" "cleared, but $node still reports $count rule(s)"
-		printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL"
+	del)
+		if [ "$after" -lt "$before" ]; then
+			printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL"
+		else
+			printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":false}}\n' "$req" "$PROTOCOL"
+		fi
 		;;
 	*)
-		printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":false}}\n' "$req" "$PROTOCOL"
+		[ "$after" -eq 0 ] || fail "$req" "cleared, but $node still reports $after rule(s)"
+		printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL"
 		;;
 	esac
 }
