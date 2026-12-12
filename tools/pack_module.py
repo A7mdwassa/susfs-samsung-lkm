@@ -3,7 +3,8 @@
 """Pack a flashable KernelSU module for the Samsung LKM build.
 
 Every .ko in --ko-dir is bundled and listed in `kmis`; the loader picks the one
-matching the device kernel at boot.
+matching the device kernel at boot.  The ZIP ships the module scripts, module.prop,
+`kmis` and `kmi_override`, lib/<kmi>.ko, bin/*, webroot/** and source/*.c.
 """
 import argparse
 from pathlib import Path
@@ -92,6 +93,8 @@ def main():
                     help="directory holding the built WebUI (index.html + assets/)")
     ap.add_argument("--tag", required=True, help="release tag, used as the module version")
     ap.add_argument("--out", required=True, help="output ZIP path")
+    ap.add_argument("--kmi-override", default=None,
+                    help="force this packaged KMI at install/load time; written as kmi_override")
     args = ap.parse_args()
     # module.prop is one key per line, so a newline in the tag would add a line of its own.
     if not args.tag or any(ord(c) < 0x20 for c in args.tag):
@@ -131,6 +134,10 @@ def main():
         if not re.fullmatch(r"android[0-9]+-[0-9]+(?:\.[0-9]+)*", kmi):
             raise SystemExit(f"unexpected KMI name {kmi!r} in {ko_dir}: expected "
                              f"android<release>-<kernel>_susfs_samsung_lkm.ko")
+    # A forced KMI is only useful when this ZIP actually carries its .ko: the scripts would fall
+    # back to detection otherwise, which is not what choosing one means.
+    if args.kmi_override is not None and args.kmi_override not in kmis:
+        raise SystemExit(f"--kmi-override {args.kmi_override!r} is not one of {kmis}")
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -140,6 +147,9 @@ def main():
         zip_write(z, ROOT / "module" / TRAMPOLINE, TRAMPOLINE)
         zip_writestr(z, "module.prop", module_prop(args.tag))
         zip_writestr(z, "kmis", "".join(k + "\n" for k in kmis))
+        # Always written: the scripts read it on every boot, and an empty file is the normal
+        # "automatic detection" case, not a missing-file case.
+        zip_writestr(z, "kmi_override", args.kmi_override + "\n" if args.kmi_override else "")
         zip_write(z, insmod, "bin/susfs_insmod", 0o755)
         zip_write(z, probe, "bin/susfs_probe", 0o755)
         zip_write(z, cmd, "bin/" + CMD, 0o755)

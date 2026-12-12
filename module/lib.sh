@@ -12,9 +12,36 @@ say_fail() { echo "susfs[!]: $*"; }
 # ksud maps a stage straight onto "<stage>.sh", so the file count is fixed; only the logic inside
 # them can be shared.
 
+# A packaged `kmi_override` forces one KMI instead of matching the release string.  Its value is the
+# file's first line with CR and surrounding blanks trimmed; a missing or empty file means "no
+# override" and returns 1 with empty output, which is the normal automatic path, not an error.
+kmi_override_value() {
+  f="$1/kmi_override"
+  [ -f "$f" ] || return 1
+  # Only the ends are trimmed: an inner character is part of the value, and silently repairing it
+  # would select a KMI the operator never named.
+  v=$(head -n 1 "$f" 2>/dev/null | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  [ -n "$v" ] || return 1
+  echo "$v"
+}
+
+# The forced KMI, when this module ships its .ko.  An override that names nothing packaged is a
+# packaging mistake, so it warns rather than falling back in silence; the caller then decides
+# whether to refuse (install) or to detect (load).
+select_kmi_override() {
+  v=$(kmi_override_value "$1") || return 1
+  [ -f "$1/lib/susfs_samsung_lkm-$v.ko" ] || {
+    say_fail "kmi_override '$v' is not packaged; using automatic KMI detection"
+    return 1
+  }
+  echo "$v"
+  return 0
+}
+
 # Pick the packaged KMI ("$2/kmis", one <android-os>-<kver> per line) whose version the running
 # release starts with.  The patch level is parsed before any tag so a "-vendor" suffix cannot be
 # swallowed by a glob: the loader may patch vermagic, so a wrong pick would look like a success.
+#
 select_kmi() {
   rel="$1"
   while IFS= read -r kmi; do

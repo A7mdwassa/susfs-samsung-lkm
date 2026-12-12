@@ -848,10 +848,10 @@ static int modinfo_lookup(char *base, u64 size, const char *key, char **val, u64
  * optional pre-load hit probe                                                *
  * -------------------------------------------------------------------------- *
  * The loader is a user-space program, so it can drive tracefs before the
- * module exists.  This is the C equivalent of tools/probe_hits.py: it installs
- * kprobes on unique kernel symbols, runs a few opens, and reports how many
- * times each out-of-line entry executed.  It deliberately does not patch the
- * module yet; -p is the bring-up mode for the bitmap design.
+ * module exists.  It installs kprobes on unique kernel symbols, runs a few
+ * opens, and reports how many times each out-of-line entry executed.  It
+ * deliberately does not patch the module yet; -p is the bring-up mode for the
+ * bitmap design.
  */
 
 struct hit_probe {

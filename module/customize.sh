@@ -4,8 +4,17 @@
 [ "$ARCH" = arm64 ] || abort "Only arm64 is packaged."
 REAL_KERNEL=$(cat /proc/sys/kernel/osrelease) || abort "Cannot read real kernel release."
 . "$MODPATH/lib.sh" || abort "Missing script library."
-KMI=$(select_kmi "$REAL_KERNEL" "$MODPATH") \
-  || abort "Unrecognized kernel release: $REAL_KERNEL. No packaged KMI matches it; refusing to guess."
+# A packaged `kmi_override` beats release matching, and one that names no shipped .ko is a
+# packaging error: the install refuses instead of quietly loading another kernel's module.
+OVERRIDE=$(kmi_override_value "$MODPATH")
+if [ -n "$OVERRIDE" ]; then
+  KMI=$(select_kmi_override "$MODPATH") \
+    || abort "kmi_override '$OVERRIDE' is not packaged (no lib/susfs_samsung_lkm-$OVERRIDE.ko)."
+  say "kmi_override: $KMI"
+else
+  KMI=$(select_kmi "$REAL_KERNEL" "$MODPATH") \
+    || abort "Unrecognized kernel release: $REAL_KERNEL. No packaged KMI matches it; refusing to guess."
+fi
 [ -s "$MODPATH/lib/susfs_samsung_lkm-$KMI.ko" ] || abort "Missing packaged LKM for $KMI."
 
 LKM="$MODPATH/lib/susfs_samsung_lkm-$KMI.ko"

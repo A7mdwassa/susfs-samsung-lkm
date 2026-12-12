@@ -31,16 +31,17 @@ IDENTITY='susfs-ctl'
 CMD=${SUSFS_CMD:-/data/adb/modules/susfs_samsung_lkm/bin/susfs-cmd}
 
 fail() {
-	# One place builds the envelope, so no branch can invent a different shape.
-	printf '{"requestId":"%s","ok":false,"protocol":%s,"error":"%s"}\n' \
-		"$1" "$PROTOCOL" "$2"
+	# One place builds the envelope, so no branch can invent a different shape.  The error is an
+	# object: the panel branches on `code` and refuses a string as a protocol error.
+	printf '{"requestId":"%s","ok":false,"protocol":%s,"error":{"code":"IO_ERROR","retryable":false,"detail":"%s"}}\n' \
+		"$1" "$PROTOCOL" "$(printf '%s' "$2" | json_body)"
 	exit 0
 }
 
 # JSON string body: backslash and quote escaped, control bytes dropped. sed/tr are in every
 # Android /system/bin, awk is not guaranteed to be mawk -- keep the escaping here.
 json_body() {
-	sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\000-\010\013\014\016-\037'
+	sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\000-\011\013\014\016-\037'
 }
 
 node_field() {
@@ -242,6 +243,90 @@ rule_verb() {
 	esac
 }
 
+name_verb() {
+	# name_verb <requestId> <add|del|clear> <name> -- /proc/susfs_hide_modules takes module
+	# names, not paths, so the path validator does not apply here.  The node prints the names it
+	# holds, so membership is still what gets verified.
+	req=$1
+	verb=$2
+	value=${3:-}
+	node=$PROC/susfs_hide_modules
+
+	case $verb in
+	add | del)
+		case $value in
+		'' | *[!A-Za-z0-9_.-]*)
+			fail "$req" 'the module name may only use A-Za-z0-9_.-'
+			;;
+		esac
+		[ ${#value} -lt 256 ] || fail "$req" 'the module name is too long'
+		printf '%s %s' "$verb" "$value" >"$node" 2>/dev/null || fail "$req" "cannot write $node"
+		;;
+	clear)
+		printf 'clear' >"$node" 2>/dev/null || fail "$req" "cannot write $node"
+		;;
+	*)
+		fail "$req" 'expected add, del or clear'
+		;;
+	esac
+
+	list=$(tr -d '\r' <"$node" 2>/dev/null)
+	case $verb in
+	add)
+		case $list in
+		*"$value"*) printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL" ;;
+		*) fail "$req" "written, but $node does not list $value" ;;
+		esac
+		;;
+	del)
+		case $list in
+		*"$value"*) fail "$req" "written, but $node still lists $value" ;;
+		*) printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL" ;;
+		esac
+		;;
+	*)
+		printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL"
+		;;
+	esac
+}
+
+map_verb() {
+	# map_verb <add|del|clear> <path> -- /proc/susfs_map prints counts and ino/dev, never the
+	# path, so membership cannot be proven; the count is what this verb verifies.
+	verb=$1
+	value=${2:-}
+	node=$PROC/susfs_map
+	req="map $verb"
+
+	case $verb in
+	add | del)
+		abs_path "$value" || fail "$req" 'the value must be an absolute path under 256 bytes, without blanks'
+		printf '%s %s' "$verb" "$value" >"$node" 2>/dev/null || fail "$req" "cannot write $node"
+		;;
+	clear)
+		printf 'clear' >"$node" 2>/dev/null || fail "$req" "cannot write $node"
+		;;
+	*)
+		fail "$req" 'expected add, del or clear'
+		;;
+	esac
+
+	count=$(tr -d '\r' <"$node" 2>/dev/null | sed -n 's/^rules: \([0-9][0-9]*\)\/.*/\1/p' | head -n 1)
+	case $verb in
+	add)
+		[ "${count:-0}" -ge 1 ] || fail "$req" "written, but $node reports ${count:-no} rule(s)"
+		printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL"
+		;;
+	clear)
+		[ "${count:-1}" -eq 0 ] || fail "$req" "cleared, but $node still reports $count rule(s)"
+		printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' "$req" "$PROTOCOL"
+		;;
+	*)
+		printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":false}}\n' "$req" "$PROTOCOL"
+		;;
+	esac
+}
+
 prefix_verb() {
 	# prefix_verb <add|del|clear|reset> <prefix> -- /proc/susfs_hide_mounts takes mount prefixes,
 	# so the value is a leading directory ("/system/") rather than a full path.
@@ -280,7 +365,8 @@ switch_node() {
 	*) fail "$req" 'expected on or off' ;;
 	esac
 	printf '%s' "$byte" >"$node" 2>/dev/null || fail "$req" "cannot write $node"
-	back=$(tr -d '\r' <"$node" 2>/dev/null | head -n 1)
+	# Some nodes append diagnostics to the value (`1 (su_sid=...)`): compare the first token.
+	back=$(tr -d '\r' <"$node" 2>/dev/null | head -n 1 | cut -d' ' -f1)
 	if [ "$back" = "$byte" ]; then
 		printf '{"requestId":"%s","ok":true,"protocol":%s,"data":{"verified":true}}\n' \
 			"$req" "$PROTOCOL"
@@ -297,7 +383,10 @@ supercall() {
 	if [ ! -x "$CMD" ]; then
 		fail "$verb" "the supercall helper is not installed at $CMD"
 	fi
-	$CMD "$@" || exit $?
+	# susfs-cmd dispatches on argv[1], so the verb travels with the arguments.  A failed
+	# supercall still answers a JSON envelope on stdout, and the bridge treats a non-zero exit
+	# code as "no answer" -- keep the exit code at 0 so the panel can read the error.
+	$CMD "$verb" "$@" || true
 }
 
 # ---------------------------------------------------------------- archive
@@ -561,10 +650,10 @@ path)
 	rule_verb "path ${2:-}" "$PROC/susfs_path" "${2:-}" "${3:-}" 'path='
 	;;
 map)
-	rule_verb "map ${2:-}" "$PROC/susfs_map" "${2:-}" "${3:-}" ''
+	map_verb "${2:-}" "${3:-}"
 	;;
 module)
-	rule_verb "module ${2:-}" "$PROC/susfs_hide_modules" "${2:-}" "${3:-}" ''
+	name_verb "module ${2:-}" "${2:-}" "${3:-}"
 	;;
 prefix)
 	prefix_verb "${2:-}" "${3:-}"

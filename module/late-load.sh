@@ -19,11 +19,18 @@ fi
 # Read the real release: uname may already be spoofed by another SUSFS implementation.
 REAL_KERNEL=$(cat /proc/sys/kernel/osrelease) || exit 1
 . "$MODDIR/lib.sh" || { echo "Missing script library."; exit 1; }
-KMI=$(select_kmi "$REAL_KERNEL" "$MODDIR") \
-  || { echo "Refusing unrecognized kernel release (no packaged KMI matches): $REAL_KERNEL"; exit 1; }
+# A packaged `kmi_override` wins over the release string, but at load time it is only a
+# preference: a missing .ko must fall back to detection, not stop a module that is installed.
+KMI=$(select_kmi_override "$MODDIR") || KMI=""
+if [ -n "$KMI" ]; then
+  echo "Selected kernel KMI: $KMI (kmi_override)"
+else
+  KMI=$(select_kmi "$REAL_KERNEL" "$MODDIR") \
+    || { echo "Refusing unrecognized kernel release (no packaged KMI matches): $REAL_KERNEL"; exit 1; }
+  echo "Selected kernel KMI: $KMI"
+fi
 LKM="$MODDIR/lib/susfs_samsung_lkm-$KMI.ko"
 [ -s "$LKM" ] || { echo "Missing packaged LKM for $KMI."; exit 1; }
-echo "Selected kernel KMI: $KMI"
 
 # The .ko carries the DDK image's release string, which will not match this device's.
 # bin/susfs_insmod reads the release from kmsg and rewrites the vermagic before retrying.

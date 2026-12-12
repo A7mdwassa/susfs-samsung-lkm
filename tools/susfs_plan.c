@@ -139,6 +139,7 @@ static void sha256_hex(struct sha256 *ctx, char out[65])
 {
 	unsigned char pad[72];
 	size_t padlen;
+	uint64_t bits = ctx->bits;	/* the length word is the message length, not the padded one */
 	unsigned i;
 
 	padlen = ctx->used < 56 ? 56 - ctx->used : 120 - ctx->used;
@@ -146,7 +147,7 @@ static void sha256_hex(struct sha256 *ctx, char out[65])
 	pad[0] = 0x80;
 	sha256_update(ctx, pad, padlen);
 	for (i = 0; i < 8; i++)
-		pad[i] = (unsigned char)(ctx->bits >> (56 - i * 8));
+		pad[i] = (unsigned char)(bits >> (56 - i * 8));
 	sha256_update(ctx, pad, 8);
 	for (i = 0; i < 8; i++)
 		snprintf(out + i * 8, 9, "%08x", ctx->h[i]);
@@ -833,20 +834,28 @@ static bool doc_load(const char *path, struct doc *out, char *err, size_t errlen
 	out->have_avc = load_bool(settings, "avcSpoof", &out->avc);
 	out->have_puid = load_strlist(settings, "priorityUidFilter", &out->puid);
 
+	/* Schema 2 keeps uname and cmdline at the document root (that is what the panel writes);
+	 * schema 1 kept them under settings.  Read the root first and fall back, so a document from
+	 * either generation produces the same plan instead of silently dropping those items.
+	 */
 	{
-		struct jval *uname = jget(settings, "uname");
+		struct jval *uname = jget(root, "uname");
 
+		if (!uname || uname->type == J_NULL)
+			uname = jget(settings, "uname");
 		if (uname && uname->type == J_OBJ) {
 			out->uname_release = load_string(uname, "release");
 			out->uname_version = load_string(uname, "version");
 			out->have_uname = out->uname_release != NULL;
 		} else if (uname && uname->type != J_NULL) {
-			snprintf(err, errlen, "settings.uname must be an object or null");
+			snprintf(err, errlen, "uname must be an object or null");
 			return false;
 		}
 	}
-	out->cmdline = load_string(settings, "cmdline");
-	out->have_cmdline = jhas(settings, "cmdline") && jget(settings, "cmdline")->type == J_STR;
+	out->cmdline = load_string(root, "cmdline");
+	if (!out->cmdline)
+		out->cmdline = load_string(settings, "cmdline");
+	out->have_cmdline = out->cmdline != NULL;
 
 	lkm = jget(root, "lkm");
 	if (lkm && lkm->type == J_OBJ) {
@@ -1303,12 +1312,14 @@ static bool probe_eval(struct probe *probe, bool *observed, const char **code)
 			*observed = !text_contains(content, probe->needle);
 			break;
 		case PROBE_NODE_EQUALS: {
+			/* Compare the first token: some nodes append diagnostics after the value
+			 * (\`1 (su_sid=...)\`), and the value is what the switch wrote.
+			 */
 			char *trimmed = content + strspn(content, " \t\r\n");
-			size_t len = strlen(trimmed);
+			size_t len = strcspn(trimmed, " \t\r\n");
+			const char *want = probe->needle ? probe->needle : "";
 
-			while (len && isspace((unsigned char)trimmed[len - 1]))
-				trimmed[--len] = '\0';
-			*observed = !strcmp(trimmed, probe->needle ? probe->needle : "");
+			*observed = strlen(want) == len && !strncmp(trimmed, want, len);
 			break;
 		}
 		case PROBE_NODE_COUNT: {
@@ -1374,8 +1385,11 @@ static struct item *item_new(struct builder *b, const char *category, const char
 	item->category = xstrdup(category);
 	item->intent = xstrdup(intent);
 	item->stage = xstrdup(stage);
-	item->reason = xstrdup("");
-	item->recovery = xstrdup("");
+	/* The panel validates both as non-empty printable text; they are optional metadata, but an
+	 * empty string is what made it reject the whole plan.
+	 */
+	item->reason = xstrdup("NONE");
+	item->recovery = xstrdup("NONE");
 	item->payload = xstrdup(payload);
 	item->identity = identity_digest(category, key);
 	item->value_digest = digest_of_text(payload);

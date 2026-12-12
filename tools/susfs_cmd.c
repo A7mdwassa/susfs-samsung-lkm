@@ -80,11 +80,14 @@ static int issue(unsigned long command, void *payload)
 static int report(const char *verb, int err)
 {
 	if (err == 0) {
-		printf("{\"requestId\":\"%s\",\"ok\":true}\n", verb);
+		printf("{\"requestId\":\"%s\",\"ok\":true,\"protocol\":1,\"data\":{\"verified\":true}}\n", verb);
 		return 0;
 	}
-	printf("{\"requestId\":\"%s\",\"ok\":false,\"err\":%d,\"reason\":\"%s\"}\n",
-	       verb, err, strerror(err < 0 ? -err : err));
+	// The panel validates \`protocol\` and wants the error as an object; a bare errno reads as a
+	// protocol error and hides the reason.
+	printf("{\"requestId\":\"%s\",\"ok\":false,\"protocol\":1,"
+	       "\"error\":{\"code\":\"%s\",\"retryable\":false,\"detail\":\"%s\"}}\n",
+	       verb, err == -1 ? "UNSUPPORTED" : "IO_ERROR", strerror(err < 0 ? -err : err));
 	return 1;
 }
 
