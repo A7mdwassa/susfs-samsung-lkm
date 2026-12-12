@@ -613,10 +613,19 @@ void susfs_rkp_exit(void)
 	 * outlive the module in that case; the alternative is a jump into freed memory.
 	 */
 	if (rkp_stub_page && restored) {
-		set_memory_nx((unsigned long)rkp_stub_page, 1);
-		susfs_rkp_free(rkp_stub_page);
-		rkp_stub_page = NULL;
-		rkp_stub_next = 0;
+		/* The page goes back to the allocator.  Handing it over read-only means the
+		 * next vmalloc that is given it faults in clear_page(): measured as an
+		 * "Unable to handle kernel write to read-only memory" Oops on the reload
+		 * right after this module was removed.
+		 */
+		if (set_memory_rw((unsigned long)rkp_stub_page, 1)) {
+			pr_err("rkp: the stub page would not go back to RW, keeping it\n");
+		} else {
+			set_memory_nx((unsigned long)rkp_stub_page, 1);
+			susfs_rkp_free(rkp_stub_page);
+			rkp_stub_page = NULL;
+			rkp_stub_next = 0;
+		}
 	} else if (rkp_stub_page) {
 		pr_err("rkp: a branch is still installed, keeping the stub page\n");
 	}

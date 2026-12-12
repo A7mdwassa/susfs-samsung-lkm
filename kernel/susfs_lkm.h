@@ -8,7 +8,6 @@
  * name, so the self-hide rule has to use this and not a literal.
  */
 #define SUSFS_LKM_MODULE_NAME "susfs_samsung_lkm"
-#define SUSFS_LKM_SYSFS_DIR   "/sys/module/" SUSFS_LKM_MODULE_NAME
 
 /* The build's version string.  It lives here rather than in susfs_main.c because imports_guard.c
  * reports it when it refuses a load - and that happens before susfs_main.c prints its banner.

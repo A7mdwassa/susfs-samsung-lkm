@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * spoof_cmdline.c - spoof /proc/bootconfig (SUSFS SPOOF_CMDLINE_OR_BOOTCONFIG).  boot_config_proc_show()
- * (fs/proc/bootconfig.c) does `if (saved_boot_config) seq_puts(m, saved_boot_config);`, so rewriting the static
- * pointer spoofs the whole file; that variable is a static BSS pointer resolved at load time by ksud insmod
- * (kallsyms relocation, like selinux_state in kstat) and the write is atomic, so concurrent seq reads are safe.
+ * spoof_cmdline.c - spoof /proc/bootconfig and /proc/cmdline (SUSFS SPOOF_CMDLINE_OR_BOOTCONFIG).
+ * boot_config_proc_show() (fs/proc/bootconfig.c) prints saved_boot_config and
+ * cmdline_proc_show() (fs/proc/cmdline.c) prints saved_command_line, so rewriting the
+ * two static pointers spoofs both files.  Both are unexported and resolved at load time
+ * by ksud insmod (kallsyms relocation, like selinux_state in kstat); the stores are
+ * atomic, so concurrent seq reads are safe.  The cmdline pointer is only republished
+ * where it is ordinary writable data: 6.6 moved it into .rodata..ro_after_init, where
+ * a store would fault; those kernels keep the real cmdline and say so.
  * The fake string is heap-allocated (kstrdup): the supercall ABI accepts up to 8192 bytes, and the insmod
  * parameter is copied to the heap as well so a later supercall can free it safely.
  */
@@ -13,9 +17,13 @@
 #include "susfs_abi.h"
 #include "susfs_log.h"
 #include "susfs.h"	/* susfs_abi_path_ok */
+#include "symbol_resolver.h"
 
-/* unexported static var; ksud insmod relocates it via kallsyms */
+/* unexported static vars; ksud insmod relocates them via kallsyms */
 extern char *saved_boot_config;
+/* /proc/cmdline's source (init/main.c, global).  The ABI covers both files with one fake string, so
+ * leaving this one alone kept the real bootloader cmdline readable. */
+extern char *saved_command_line;
 
 /* The supercall's field is 8192 wide, but this insmod parameter cannot be: module_param_string()'s value goes through a
  * sysfs attribute and a sysfs write is capped at one page, so the parameter tops out at 4095 bytes where the supercall
@@ -25,8 +33,12 @@ static char param_bootconfig[4096];
 module_param_string(bootconfig, param_bootconfig, sizeof(param_bootconfig), 0644);
 
 static char *orig_boot_config;
+static char *orig_command_line;
 static char *fake_boot_config;   /* heap-allocated, currently published */
 static bool spoof_active;
+/* Whether &saved_command_line is ordinary writable data here; decided once at init. */
+static bool cmdline_writable;
+static bool cmdline_skip_logged;
 
 /* Strings that saved_boot_config used to point at.  A published string must NEVER be freed while saved_boot_config
  * might reach it: /proc/bootconfig is read via seq_puts with no lock of ours, so freeing the old buffer before
@@ -83,6 +95,24 @@ static void spoof_retire(char *s)
 	list_add_tail(&r->list, &retired_strs);
 }
 
+/* 6.6 keeps saved_command_line between __start_ro_after_init and __end_ro_after_init,
+ * i.e. read-only once init returns, where a store would fault; 5.15 and 6.1 keep it in
+ * BSS.  The markers come from kallsyms instead of being keyed off the kernel version, so
+ * a vendor tree that moved the variable is classified by where it actually is.  An
+ * unresolved marker leaves the cmdline alone rather than guessing: a wrong guess is a
+ * fault in a supercall.
+ */
+static bool spoof_cmdline_writable(void)
+{
+	unsigned long start = find_kernel_symbol_exact("__start_ro_after_init");
+	unsigned long end = find_kernel_symbol_exact("__end_ro_after_init");
+	unsigned long addr = (unsigned long)&saved_command_line;
+
+	if (!start || !end || end <= start)
+		return false;
+	return addr < start || addr >= end;
+}
+
 /* Allocate first, publish second.  Returns 0 or a negative errno. */
 static int spoof_set(const char *fake)
 {
@@ -93,18 +123,26 @@ static int spoof_set(const char *fake)
 		return -ENOMEM;
 
 	mutex_lock(&spoof_lock);
-	if (!spoof_active)
+	if (!spoof_active) {
 		orig_boot_config = saved_boot_config;
-	else
+		orig_command_line = saved_command_line;
+	} else {
 		spoof_retire(fake_boot_config);
+	}
 
 	fake_boot_config = dup;
 	saved_boot_config = dup;
+	if (cmdline_writable)
+		saved_command_line = dup;
 	spoof_active = true;
 	mutex_unlock(&spoof_lock);
 
 	/* Outside the lock: the wait is unbounded and only the list needs serialising. */
 	spoof_drain_retired();
+	if (!cmdline_writable && !cmdline_skip_logged) {
+		cmdline_skip_logged = true;
+		SUSFS_LOGI("spoof_cmdline: saved_command_line is read-only here, /proc/cmdline stays real\n");
+	}
 	return 0;
 }
 
@@ -112,6 +150,7 @@ int susfs_spoof_cmdline_init(void)
 {
 	int rc;
 
+	cmdline_writable = spoof_cmdline_writable();
 	if (!param_bootconfig[0]) {
 		SUSFS_LOGI("spoof_cmdline: no fake bootconfig, not armed\n");
 		return 0;
@@ -132,8 +171,11 @@ void susfs_spoof_cmdline_exit(void)
 	mutex_lock(&spoof_lock);
 	if (spoof_active) {
 		saved_boot_config = orig_boot_config;
+		if (cmdline_writable)
+			saved_command_line = orig_command_line;
 		spoof_active = false;
 		orig_boot_config = NULL;
+		orig_command_line = NULL;
 		live = fake_boot_config;
 	}
 	fake_boot_config = NULL;

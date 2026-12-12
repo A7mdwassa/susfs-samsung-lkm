@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 struct mount;
+struct super_block;
 struct vfsmount;
 
 /*
@@ -22,6 +23,9 @@ void susfs_sus_mount_supercall(void __user **arg);
  * caller's namespace list (see sus_mount.c for why the container is not enough).
  */
 int sus_mount_mnt_id_for_live(const struct vfsmount *live);
+
+/* Drop the id/identity records keyed by @sb's device; no-op while disabled. */
+void sus_mount_sb_down(struct super_block *sb);
 
 /*
  * The vfsmount the kernel uses for @m.  Samsung KDP leaves the embedded copy

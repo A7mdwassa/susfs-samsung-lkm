@@ -139,6 +139,91 @@ static int ksu_lsm_read_ptr(const void *addr, void *out)
  * bounds the walk.
  */
 #define KSU_LSM_HEAD_SCAN_ENTRIES	64
+/* How many words of a struct security_hook_list are inspected when its `head` back pointer or its
+ * hook slot is looked for.  Both are found by value, never by offsetof: the member layout is LSM
+ * ABI, but the offsets are kernel-specific, and a wrong offset reads unrelated memory.
+ */
+#define KSU_LSM_ENTRY_WORDS		8
+
+/* How many consecutive words that are not a list head end the scan of security_hook_heads.  The
+ * size of that struct is NOT usable: it is the number of hook members, which every kernel config
+ * can change, so a build-time sizeof() both stops short and - the measured failure - walks past
+ * the end of the member array into the globals behind it, where a word that is not a list head was
+ * followed as one.  The end of the array is recognised by an empty run instead, which no kernel can
+ * misinterpret: every hook member after the last non-empty one is NULL.
+ */
+#define KSU_LSM_EMPTY_RUN_STOP		64
+
+/* Does @node follow @prev in the list?  A struct hlist_node is { next, pprev }, and neither
+ * member's position inside struct security_hook_list is needed here: pprev holds the address of the
+ * word that points at @node, which is &head->first for the first node (an hlist_head is that one
+ * word, so the two addresses are equal) and the previous node for every later one.  A word in
+ * security_hook_heads that is not a list head does not satisfy this, which is what lets the scan
+ * stop at the end of the member array instead of trusting a build-time sizeof().
+ */
+static bool ksu_lsm_node_follows(const void *prev, const void *node)
+{
+	const char *word = node;
+	void *pprev = NULL;
+
+	if (ksu_lsm_read_ptr(word + sizeof(void *), &pprev))
+		return false;
+	return pprev == prev;
+}
+
+/* Does @entry hold any of @addrs?  The hook slot is located by value, so neither the union's
+ * member offset nor hook->hook_offset is needed.
+ */
+static bool ksu_lsm_entry_has_fn(const void *entry, const unsigned long *addrs, int n)
+{
+	const void *const *word = entry;
+	int i, j;
+
+	for (i = 0; i < KSU_LSM_ENTRY_WORDS; i++) {
+		void *v = NULL;
+
+		if (ksu_lsm_read_ptr(word + i, &v))
+			return false;
+		for (j = 0; j < n; j++) {
+			if (v == (void *)addrs[j])
+				return true;
+		}
+	}
+	return false;
+}
+
+/* The address of the word inside @entry that holds @target, or NULL.  Same reason as above: the
+ * slot is the word whose value is the function that was resolved by name.
+ */
+static void **ksu_lsm_entry_slot(const void *entry, void *target)
+{
+	const void *const *word = entry;
+	int i;
+
+	for (i = 0; i < KSU_LSM_ENTRY_WORDS; i++) {
+		void *v = NULL;
+
+		if (ksu_lsm_read_ptr(word + i, &v))
+			return NULL;
+		if (v == target)
+			return (void **)(word + i);
+	}
+	return NULL;
+}
+
+/* The next node of the same list, or NULL.  @node is the hlist_node the head points at, or the
+ * node a previous link led to, and an hlist_node's first word is its forward link: the chain is
+ * followed without knowing where inside struct security_hook_list the node sits.  The link is read
+ * nofault, and the caller checks that the entry it lands on belongs to this list.
+ */
+static void *ksu_lsm_node_next(const void *node)
+{
+	void *next = NULL;
+
+	if (ksu_lsm_read_ptr(node, &next))
+		return NULL;
+	return next;
+}
 
 /* struct security_hook_list as the RUNNING kernel describes it in BTF.
  *
@@ -243,6 +328,7 @@ static int ksu_lsm_hook_head_by_identity(unsigned long heads_addr, struct ksu_ls
 	unsigned long addrs[8];
 	char want[64];
 	int n_addrs, i;
+	int miss_run;
 	unsigned long off;
 	void *functable;
 
@@ -276,33 +362,51 @@ static int ksu_lsm_hook_head_by_identity(unsigned long heads_addr, struct ksu_ls
 		return -ENOENT;
 	}
 
-	for (off = 0; off + sizeof(struct hlist_head) <= ksu_lsm_heads_limit();
-         off += sizeof(struct hlist_head)) {
+	/* The scan boundary is NOT sizeof(struct security_hook_heads): that is the number of hook
+	 * members, which every kernel config can change, and a build-time size walks past the end of
+	 * the member array into the globals behind it (measured: the word 0x1000000018 was followed as
+	 * a list entry).  The array is walked word by word and stopped by a run of words that are not a
+	 * list head, which is what the tail of the member array looks like on any kernel.  A word only
+	 * counts as a head when the entry it points at names it back, so the globals behind the array
+	 * are skipped, not misinterpreted.
+	 */
+	for (off = 0, miss_run = 0; miss_run < KSU_LSM_EMPTY_RUN_STOP;
+	     off += sizeof(struct hlist_head)) {
 		struct hlist_head *head = (struct hlist_head *)(heads_addr + off);
-		struct security_hook_list *e =
-			hlist_entry_safe(READ_ONCE(head->first), struct security_hook_list, list);
-		int seen = 0;
+		void *node = NULL;
+		bool found = false;
 
-		for (; e && seen < KSU_LSM_HEAD_SCAN_ENTRIES; seen++) {
-			void *fn = NULL;
+		if (ksu_lsm_read_ptr(&head->first, &node) || !node ||
+		    !ksu_lsm_kptr_plausible(node) || !ksu_lsm_node_follows(head, node)) {
+			miss_run++;
+			continue;
+		}
+		miss_run = 0;
+
+		for (i = 0; node && i < KSU_LSM_HEAD_SCAN_ENTRIES; i++) {
+			struct security_hook_list *e =
+				hlist_entry_safe(node, struct security_hook_list, list);
+			void *next;
 
 			if (!ksu_lsm_kptr_plausible(e))
-				break;			/* not a kernel address: stop instead of dereferencing */
-			if (ksu_lsm_read_ptr((const char *)e + hook->hook_offset, &fn))
 				break;
-
-			for (i = 0; i < n_addrs; i++) {
-				if (fn != (void *)addrs[i])
-					continue;
-				if (*out) {
-					*ambiguous_out = head;
-					return 0;
-				}
-				*out = head;
+			if (ksu_lsm_entry_has_fn(e, addrs, n_addrs)) {
+				found = true;
 				break;
 			}
-			e = hlist_entry_safe(READ_ONCE(e->list.next), struct security_hook_list, list);
+			next = ksu_lsm_node_next(node);
+			if (!next || !ksu_lsm_kptr_plausible(next) ||
+			    !ksu_lsm_node_follows(node, next))
+				break;		/* a link left this list: stop, do not follow */
+			node = next;
 		}
+		if (!found)
+			continue;
+		if (*out) {
+			*ambiguous_out = head;
+			return 0;
+		}
+		*out = head;
 	}
 
 	SUSFS_LOGI("lsm_hook: %s: %d address(es) named %s (functable spelling included) - %s\n",
@@ -311,13 +415,6 @@ static int ksu_lsm_hook_head_by_identity(unsigned long heads_addr, struct ksu_ls
 	return *out ? 0 : -ENOENT;
 }
 
-/* Locate the list head for hook->head_name: by identity first (above), then - and only then - by
- * offsetof(struct security_hook_heads, member), a __randomize_layout struct (RANDSTRUCT is off in
- * every GKI build this module targets).  The offset path also cross-checks that the first entry at
- * that address points back at it, and an offset that lands on no list is -ENOENT (as in replace);
- * what it cannot see is an offset that lands on ANOTHER hook's list, which is why identity goes
- * first and says so when the two disagree.
- */
 /* The offsetof() slot is only meaningful if the word it names really is this hook's function.
  * struct security_hook_list is __randomize_layout, and a module compiled without the kernel's
  * layout puts the union somewhere else, so the read below returns a neighbour field instead.
@@ -375,9 +472,12 @@ static bool ksu_lsm_resolve_layout(struct ksu_lsm_hook *hook, unsigned long head
 {
 	unsigned long addrs[8];
 	char want[64];
-	long hook_rel = -1, head_rel = -1;
+	long hook_rel = -1;
+	long head_rels[8];
+	long head_sel = 0;
+	int head_n = 0;
 	size_t list_off = 0;
-	int n, i, k, hits = 0;
+	int n, i, k, j, hits = 0;
 
 	snprintf(want, sizeof(want), "selinux_%s", hook->head_name);
 	n = ksu_find_symbol_all(want, addrs, (int)ARRAY_SIZE(addrs));
@@ -394,54 +494,83 @@ static bool ksu_lsm_resolve_layout(struct ksu_lsm_hook *hook, unsigned long head
 			if (v == addrs[k] && hook_rel < 0)
 				hook_rel = rel;
 		}
-		if (v == (unsigned long)head && head_rel < 0)
-			head_rel = rel;
+		/* An hlist_node's pprev holds the address of the head's first link, which is the head
+		 * address too, so more than one word can name it; every one is recorded and the layout
+		 * below decides which of them can be the head field.
+		 */
+		if (v == (unsigned long)head && head_n < (int)ARRAY_SIZE(head_rels))
+			head_rels[head_n++] = rel;
 	}
-	if (hook_rel < 0 || head_rel < 0)
+	if (hook_rel < 0 || head_n == 0)
 		return false;
 
-	for (i = 0; i < 4; i++) {
-		long cand = (long)i * 8;
-		long h = hook_rel + cand;
-		long d = head_rel + cand;
+	/* BTF is this kernel's own record of the layout, so when it answers, the live entry only
+	 * has to agree with it.  The candidate loop below cannot always name one layout on its own:
+	 * a node offset of 8 with the known fields at 24 and 32 fits the same words just as well as
+	 * the true 0/16/24, and refusing every entry whose fields admit two layouts would make this
+	 * path unusable on such a kernel.
+	 */
+	if (ksu_lsm_btf_resolve()) {
+		long want_hook = (long)ksu_lsm_btf_l.hook - (long)ksu_lsm_btf_l.list;
+		long want_head = (long)ksu_lsm_btf_l.head_field - (long)ksu_lsm_btf_l.list;
+		bool found = false;
 
-		if (h < 0 || h >= 40 || d < 0 || d >= 40)
-			continue;
-		if ((h >= cand && h < cand + 16) || (d >= cand && d < cand + 16))
-			continue;
-		list_off = (size_t)cand;
-		hits++;
-	}
-	if (hits != 1)
-		return false;
+		for (j = 0; j < head_n; j++) {
+			if (head_rels[j] == want_head)
+				found = true;
+		}
+		if (hook_rel != want_hook || !found) {
+			SUSFS_LOGE("lsm_hook: %s: the live entry measures hook at %+ld and head at %+ld/%+ld "
+					"from its list node while BTF names hook=%zu list=%zu head=%zu lsm=%zu - "
+					"refusing to write at either\n",
+					hook->head_name ?: "unknown", hook_rel,
+					head_n > 0 ? head_rels[0] : 0L, head_n > 1 ? head_rels[1] : 0L,
+					ksu_lsm_btf_l.hook, ksu_lsm_btf_l.list,
+					ksu_lsm_btf_l.head_field, ksu_lsm_btf_l.lsm);
+			return false;
+		}
+		hook->layout = ksu_lsm_btf_l;
+	} else {
+		for (i = 0; i < 4; i++) {
+			long cand = (long)i * 8;
+			long h = hook_rel + cand;
 
-	hook->layout.list = list_off;
-	hook->layout.hook = (size_t)(hook_rel + (long)list_off);
-	hook->layout.head_field = (size_t)(head_rel + (long)list_off);
+			for (j = 0; j < head_n; j++) {
+				long d = head_rels[j] + cand;
 
-	for (i = 0; i < 5; i++) {
-		size_t cand = (size_t)i * 8;
+				if (h < 0 || h >= 40 || d < 0 || d >= 40)
+					continue;
+				if ((h >= cand && h < cand + 16) || (d >= cand && d < cand + 16))
+					continue;
+				/* The word at list offset + 8 is the node's own pprev link, which holds
+				 * the head address by construction: it cannot also be the head field.
+				 */
+				if (d == cand + 8)
+					continue;
+				list_off = (size_t)cand;
+				head_sel = head_rels[j] + cand;
+				hits++;
+			}
+		}
+		if (hits != 1)
+			return false;
 
-		if (cand == hook->layout.hook || cand == hook->layout.head_field)
-			continue;
-		if (cand >= hook->layout.list && cand < hook->layout.list + 16)
-			continue;
-		hook->layout.lsm = cand;
-		break;
-	}
-	if (i == 5)
-		return false;
+		hook->layout.list = list_off;
+		hook->layout.hook = (size_t)(hook_rel + (long)list_off);
+		hook->layout.head_field = (size_t)head_sel;
 
-	if (ksu_lsm_btf_resolve() &&
-		(ksu_lsm_btf_l.hook != hook->layout.hook ||
-         ksu_lsm_btf_l.list != hook->layout.list ||
-         ksu_lsm_btf_l.head_field != hook->layout.head_field ||
-         ksu_lsm_btf_l.lsm != hook->layout.lsm)) {
-		SUSFS_LOGE("lsm_hook: %s: the live entry measures hook=%zu list=%zu head=%zu lsm=%zu while BTF names hook=%zu list=%zu head=%zu lsm=%zu - refusing to write at either\n",
-				hook->head_name ?: "unknown",
-				hook->layout.hook, hook->layout.list, hook->layout.head_field, hook->layout.lsm,
-				ksu_lsm_btf_l.hook, ksu_lsm_btf_l.list, ksu_lsm_btf_l.head_field, ksu_lsm_btf_l.lsm);
-		return false;
+		for (i = 0; i < 5; i++) {
+			size_t cand = (size_t)i * 8;
+
+			if (cand == hook->layout.hook || cand == hook->layout.head_field)
+				continue;
+			if (cand >= hook->layout.list && cand < hook->layout.list + 16)
+				continue;
+			hook->layout.lsm = cand;
+			break;
+		}
+		if (i == 5)
+			return false;
 	}
 
 	hook->hook_offset = hook->layout.hook;
@@ -454,6 +583,13 @@ static bool ksu_lsm_resolve_layout(struct ksu_lsm_hook *hook, unsigned long head
 	return true;
 }
 
+/* Locate the list head for hook->head_name: by identity first (above), then - and only then - by
+ * offsetof(struct security_hook_heads, member), a __randomize_layout struct (RANDSTRUCT is off in
+ * every GKI build this module targets).  The offset path also cross-checks that the first entry at
+ * that address points back at it, and an offset that lands on no list is -ENOENT (as in replace);
+ * what it cannot see is an offset that lands on ANOTHER hook's list, which is why identity goes
+ * first and says so when the two disagree.
+ */
 static int ksu_lsm_hook_head_at(unsigned long heads_addr, struct ksu_lsm_hook *hook,
 								struct hlist_head **out)
 {
@@ -469,11 +605,26 @@ static int ksu_lsm_hook_head_at(unsigned long heads_addr, struct ksu_lsm_hook *h
 		return -EINVAL;
 	}
 	if (ret == 0 && head) {
-		first = hlist_entry_safe(READ_ONCE(head->first), struct security_hook_list, list);
-		if (!first) {
+		void *node = NULL;
+
+		/* Same rule as the scan: a node belongs to @head only when its own back pointer names
+		 * @head (the first node) or the node before it.
+		 */
+		if (ksu_lsm_read_ptr(&head->first, &node) || !node) {
 			pr_err("lsm_hook: %s: the list identified by identity (%px) is empty - refusing\n",
-					hook->head_name ?: "unknown", head);
+				hook->head_name ?: "unknown", head);
 			return -ENOENT;
+		}
+		if (!ksu_lsm_kptr_plausible(node) || !ksu_lsm_node_follows(head, node)) {
+			pr_err("lsm_hook: %s: the first node at %px does not link back to the identified head - refusing\n",
+				hook->head_name ?: "unknown", node);
+			return -EINVAL;
+		}
+		first = hlist_entry_safe(node, struct security_hook_list, list);
+		if (!first || !ksu_lsm_kptr_plausible(first)) {
+			pr_err("lsm_hook: %s: the first node at %px is not a kernel address - refusing\n",
+				hook->head_name ?: "unknown", node);
+			return -EINVAL;
 		}
 		if (!ksu_lsm_resolve_layout(hook, heads_addr, head, first)) {
 			pr_err("lsm_hook: %s: could not measure this kernel's struct security_hook_list layout - refusing to patch\n",
@@ -527,10 +678,6 @@ static int ksu_lsm_hook_head_at(unsigned long heads_addr, struct ksu_lsm_hook *h
 		return -EINVAL;
 	}
 
-	/* The head cross-check above cannot see a wrong hook word: a list's first node has
-	 * list.pprev == &head->first, which is exactly what a mismatched offset lands on, so it
-	 * passes on a layout that is wrong.  The function word is the one value that differs.
-	 */
 	if (!ksu_lsm_hook_slot_is_impl(hook, first)) {
 		pr_err("lsm_hook: %s: offsetof() names %#lx for the hook word, and the first entry does not hold selinux_%s there - struct security_hook_list layout mismatch (__randomize_layout), refusing to patch\n",
 				hook->head_name ?: "unknown", (unsigned long)hook->hook_offset,
@@ -1121,7 +1268,9 @@ static int ksu_lsm_hook_insert_scall(struct ksu_lsm_hook *hook)
  * sits on.  Nothing is created or written; the walk's result is discarded.
  */
 static atomic_t ksu_lsm_hits = ATOMIC_INIT(0);
+#if SUSFS_SAMSUNG_NO_PATCH_TEXT
 static int ksu_lsm_selfcheck_state = -2;	/* -2 not asked, -1 no answer, 0 silent, 1 fires */
+#endif
 
 unsigned int ksu_lsm_hit_count(void)
 {
@@ -1296,13 +1445,29 @@ static int lsm_kprobe_install_one(struct ksu_lsm_hook *hook)
 static int susfs_lsm_kprobe_install(struct ksu_lsm_hook *hook)
 {
 	const char *name = hook && hook->head_name ? hook->head_name : "lsm";
-	int ret = lsm_kprobe_install_one(hook);
+	bool fresh;
+	int ret;
 
-	if (ret)
+	mutex_lock(&ksu_lsm_hook_lock);
+	fresh = !ksu_lsm_hook_is_tracked(hook);
+	ret = ksu_lsm_hook_track(hook);
+	mutex_unlock(&ksu_lsm_hook_lock);
+	if (ret) {
+		pr_err("lsm_hook: too many hooks to track: %d\n", ret);
+		return ret;
+	}
+	ret = lsm_kprobe_install_one(hook);
+	if (ret) {
+		if (fresh) {
+			mutex_lock(&ksu_lsm_hook_lock);
+			ksu_lsm_hook_untrack(hook);
+			mutex_unlock(&ksu_lsm_hook_lock);
+		}
 		susfs_note_denied(name, ret);
-	else
-		susfs_clear_denied(name);
-	return ret;
+		return ret;
+	}
+	susfs_clear_denied(name);
+	return 0;
 }
 
 static void susfs_lsm_kprobe_remove(struct ksu_lsm_hook *hook)
@@ -1314,6 +1479,9 @@ static void susfs_lsm_kprobe_remove(struct ksu_lsm_hook *hook)
 	 * clear it or the next register_kprobe() on this object returns -EINVAL for good.
 	 */
 	susfs_kp_forget_addr(&hook->kp);
+	mutex_lock(&ksu_lsm_hook_lock);
+	ksu_lsm_hook_untrack(hook);
+	mutex_unlock(&ksu_lsm_hook_lock);
 	/* Removed is not refused: whatever this carrier noted before must stop being reported. */
 	susfs_clear_denied(hook->head_name ?: "unknown");
 	SUSFS_LOGI("lsm_hook: %s: kprobe removed\n", hook->head_name ?: "unknown");
@@ -1327,11 +1495,11 @@ int ksu_lsm_hook(struct ksu_lsm_hook *hook)
 	return susfs_lsm_kprobe_install(hook);
 #else
 	int ret = 0;
-	struct security_hook_list *entry;
 	void *target;
 	const char *target_name;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 	static unsigned long scalls_addr = 0;
+	struct security_hook_list *entry;
 	struct lsm_static_call *scalls = NULL;
 	static size_t scalls_count = 0;
 	struct security_hook_list *selected_entry = NULL;
@@ -1564,81 +1732,81 @@ int ksu_lsm_hook(struct ksu_lsm_hook *hook)
 		ret = -ENOENT;
 		goto out_unlock;
 	}
-	unsigned long heads_size = sizeof(struct security_hook_heads);
-	/* heads_size is deliberately just sizeof() and not kallsyms_lookup_size_offset():
-	 * that symbol is UNEXPORTED in every GKI tree this module targets, so calling it
-	 * makes the module unloadable by a plain `insmod` (unknown symbol) on all six
-	 * variants - and the lookup only ever produced this same number, since the fallback
-	 * was already the struct size.  Deleting the call is behaviour-neutral.
+	/* The list is identified first and only that list is walked.  Locating the target by
+	 * scanning every member of security_hook_heads needs that struct's member count, which is a
+	 * per-kernel config value: a build-time sizeof() either stops short or walks past the array
+	 * into the globals behind it, and a word of those globals was measured being followed as a list
+	 * entry.  ksu_lsm_hook_head_at() finds the list by the `selinux_<member>` address its
+	 * entries hold, so this walk only touches a list that was proven to be this hook's.
 	 */
+	if (hook->offset) {
+		/* On the build tree this shifted to a neighbouring member's list; the list is now
+		 * identified by its contents, so there is no neighbour to shift to.
+		 */
+		pr_err("lsm_hook: %s: hook->offset is not supported by the identity path - refusing\n",
+			hook->head_name ?: "unknown");
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	{
+		struct hlist_head *hook_head = NULL;
+		void *node = NULL;
+		int seen;
 
-	head = (struct hlist_head *)heads_addr;
-	struct hlist_head *head_end = (struct hlist_head *)(heads_addr + heads_size);
-	SUSFS_LOGI("heads_addr 0x%lx head_offset 0x%lx heads_size %ld hook_offset 0x%lx\n", (unsigned long)heads_addr,
-			hook->head_offset, heads_size, hook->hook_offset);
+		ret = ksu_lsm_hook_head_at(heads_addr, hook, &hook_head);
+		if (ret)
+			goto out_unlock;
 
-	for (; head < head_end; head++) {
-		hlist_for_each_entry (entry, head, list) {
-			void **slot = (void **)((char *)entry + hook->hook_offset);
-			void *current_origin = READ_ONCE(*slot);
+		if (ksu_lsm_read_ptr(&hook_head->first, &node) || !node ||
+		    !ksu_lsm_kptr_plausible(node) || !ksu_lsm_node_follows(hook_head, node)) {
+			pr_err("lsm_hook: %s: the identified list has no valid first node - refusing\n",
+				hook->head_name ?: "unknown");
+			ret = -ENOENT;
+			goto out_unlock;
+		}
+
+		for (seen = 0; node && seen < KSU_LSM_HEAD_SCAN_ENTRIES; seen++) {
+			struct security_hook_list *e =
+				hlist_entry_safe(node, struct security_hook_list, list);
+			void **slot;
+			void *current_origin = NULL;
 			int j;
-			for (j = 0; j < ksu_lsm_hook_count; j++) {
-				if (ksu_lsm_hook_entries[j].hook->replacement == current_origin) {
-					current_origin = ksu_lsm_hook_entries[j].hook->original;
+
+			if (!ksu_lsm_kptr_plausible(e)) {
+				pr_err("lsm_hook: %s: a node in the identified list is not a kernel address - refusing\n",
+					hook->head_name ?: "unknown");
+				ret = -EINVAL;
+				goto out_unlock;
+			}
+			slot = ksu_lsm_entry_slot(e, target);
+			if (slot && !ksu_lsm_read_ptr(slot, &current_origin)) {
+				for (j = 0; j < ksu_lsm_hook_count; j++) {
+					if (ksu_lsm_hook_entries[j].hook->replacement == current_origin) {
+						current_origin = ksu_lsm_hook_entries[j].hook->original;
+						break;
+					}
+				}
+				if (current_origin == hook->replacement) {
+					ret = -EALREADY;
+					goto out_unlock;
+				}
+				if (current_origin == target) {
+					SUSFS_LOGI("lsm_hook: found %s (target %s) in the list identified by identity\n",
+						hook->head_name, hook->target_name);
+					selected_entry = e;
+					selected_slot = slot;
+					selected_origin = current_origin;
 					break;
 				}
 			}
-			if (current_origin == hook->replacement) {
-				ret = -EALREADY;
-				goto out_unlock;
+			{
+				void *next = ksu_lsm_node_next(node);
+
+				if (!next || !ksu_lsm_kptr_plausible(next) ||
+				    !ksu_lsm_node_follows(node, next))
+					break;		/* a link left this list: stop, do not follow */
+				node = next;
 			}
-			if (current_origin == target) {
-				SUSFS_LOGI("found %s (target %s) at head offset %ld (provided %ld)\n", hook->head_name, hook->target_name,
-						(unsigned long)head - heads_addr, hook->head_offset);
-				selected_entry = entry;
-				selected_slot = slot;
-				selected_origin = current_origin;
-				break;
-			}
-		}
-		if (selected_entry) {
-			if (hook->offset) {
-				head += hook->offset;
-				if (head < (struct hlist_head *)heads_addr || head >= head_end) {
-					pr_err("invalid offset\n");
-					ret = -EINVAL;
-					goto out_unlock;
-				}
-				hlist_for_each_entry (entry, head, list) {
-					void **slot = (void **)((char *)entry + hook->hook_offset);
-					void *current_origin = READ_ONCE(*slot);
-					if (current_origin == hook->replacement) {
-						ret = -EALREADY;
-						goto out_unlock;
-					}
-				}
-				if (head->first) {
-					selected_entry = hlist_entry(head->first, struct security_hook_list, list);
-					selected_slot = (void **)((char *)selected_entry + hook->hook_offset);
-					selected_origin = *selected_slot;
-				} else {
-					if (!hook->layout_ok) {
-						pr_err("lsm_hook: %s: the entry layout was never measured - refusing to build a node\n",
-								hook->head_name ?: "unknown");
-						ret = -EINVAL;
-						goto out_unlock;
-					}
-					selected_entry = &hook->list;
-					*(void **)((char *)selected_entry + hook->layout.head_field) = head;
-					*(void **)((char *)selected_entry + hook->layout.list) = NULL;
-					*(void **)((char *)selected_entry + hook->layout.list + sizeof(void *)) = &head->first;
-					*(void **)((char *)selected_entry + hook->layout.lsm) = (void *)"ksu";
-					*(void **)((char *)selected_entry + hook->layout.hook) = hook->replacement;
-					selected_slot = (void **)&head->first;
-					selected_origin = NULL;
-				}
-			}
-			break;
 		}
 	}
 

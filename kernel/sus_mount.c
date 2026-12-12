@@ -392,8 +392,8 @@ static DEFINE_MUTEX(sus_mount_ctl_lock);
  * mnt_id_ida in mnt_free_id(), and the reuse is immediate, not theoretical - measured on this
  * device: mount tmpfs, note the id, umount, mount again hands out the SAME id.  Each entry
  * therefore carries the s_dev it was learned on and is dropped when (a) its superblock is torn
- * down (kprobe on generic_shutdown_super(), the earliest point where nothing can have taken the
- * id yet), (b) a mount that is NOT ours is seen carrying that id - proof of a recycle, so the
+ * down (at the generic_shutdown_super() entry, the earliest point where nothing can have taken
+ * the id yet), (b) a mount that is NOT ours is seen carrying that id - proof of a recycle, so the
  * hide hook drops the entry right there (sus_mount_idmap_drop(), which compacts the table) - or
  * (c) it is refreshed by seeing one of OUR mounts again.
  * Left over is an id recycled while nobody reads a mount table at all: no reader then holds a
@@ -465,15 +465,18 @@ static atomic_t n_dbg_logged = ATOMIC_INIT(0);
  * kill_anon_super()/kill_block_super() after this returns), so a record cannot
  * survive into the window where a new filesystem holds the same s_dev.
  */
-static int sus_mount_sb_down_pre(struct kprobe *kp, struct pt_regs *regs)
+void sus_mount_sb_down(struct super_block *sb)
 {
-	struct super_block *sb = (struct super_block *)regs->regs[0];
-
+	if (!mount_registered || !sb)
+		return;
 	atomic_inc(&n_sb_down);
-	if (!sb)
-		return 0;
 	sus_mount_ident_drop_dev(sb->s_dev);
 	sus_mount_idmap_drop_dev(sb->s_dev);
+}
+
+static int sus_mount_sb_down_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	sus_mount_sb_down((struct super_block *)regs->regs[0]);
 	return 0;
 }
 
@@ -1196,7 +1199,7 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
                      "show_probes=%d/3 (show_vfsstat/show_mountinfo/show_vfsmnt)\n"
                      "ident: hits=%d learned_ids=%d full=%d dropped_dev=%d\n"
                      "idmap: recycled_dropped=%d dropped_dev=%d full=%d\n"
-                     "sb: down=%d (probe=%d)\n"
+                     "sb: down=%d (probe=%d stub=%d)\n"
                      "clone: walks=%d learned=%d (probe=%d)\n"
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
                      "clone_defer: queued=%d dropped=%d\n"
@@ -1217,6 +1220,7 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
                      sus_mount_idmap_dropped_dev(),
                      sus_mount_idmap_full(),
                      atomic_read(&n_sb_down), (int)kp_sb_down_ok,
+                     (int)sus_path_sb_down_armed(),
                      atomic_read(&n_clone_walks), atomic_read(&n_clone_learned),
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
                      atomic_read(&n_clone_queued), atomic_read(&n_clone_dropped),
@@ -2436,11 +2440,16 @@ static int sus_mount_register(void)
 	 * reused (measured).  A missing symbol means records can outlive their fs and
 	 * falsely match another one, so say so instead of quietly degrading.
 	 */
-	rc = register_kprobe(&kp_sb_down);
-	if (rc) {
+	if (sus_path_sb_down_armed()) {
+		/* The entry stub sus_path installed calls sus_mount_sb_down() too, and a
+		 * probe on top of that detour would read the patched bytes.
+		 */
+		kp_sb_down_ok = false;
+	} else if (register_kprobe(&kp_sb_down)) {
 		susfs_kp_forget_addr(&kp_sb_down);
-		pr_warn("sus_mount: register_kprobe(generic_shutdown_super) failed %d - records are NOT dropped when their filesystem is unmounted, a reused s_dev can match an unrelated mount\n",
-				rc);
+		pr_warn("sus_mount: register_kprobe(generic_shutdown_super) failed - "
+			"records are NOT dropped when their filesystem is unmounted, "
+			"a reused s_dev can match an unrelated mount\n");
 	} else {
 		kp_sb_down_ok = true;
 	}

@@ -97,12 +97,17 @@ struct ksu_lsm_hook {
 	int offset;
 };
 
-#define KSU_LSM_HOOK_INIT(member, target_symbol, replacement_fn, off)                                                  \
-	{                                                                                                                  \
-		.head_name = #member, .target_name = target_symbol, .head_offset = offsetof(KSU_LSM_HOOK_HEADS_TYPE, member),  \
-		.hook_offset = offsetof(struct security_hook_list, hook.member), .replacement = (void *)(replacement_fn),      \
-		.offset = off,                                                                                                 \
-	}
+/* Whether the hook is installed by whichever carrier this build uses.  The Samsung build
+ * leaves .entry NULL, so callers that used to test .entry alone left their kprobe behind.
+ */
+static inline bool ksu_lsm_hook_live(const struct ksu_lsm_hook *hook)
+{
+	return hook->entry
+#if SUSFS_SAMSUNG_NO_PATCH_TEXT
+		|| hook->kp.addr
+#endif
+		;
+}
 
 /* Insert-shaped initialiser: no symbol is resolved by name (nothing to find), so there
  * is no target_name and `original` starts as NULL.  head_offset comes from

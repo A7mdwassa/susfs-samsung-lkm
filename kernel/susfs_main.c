@@ -38,10 +38,9 @@
  * susfs_fp_drain(): "no task is still inside this module"
  */
 
-/* The module's own name lives in susfs.h (SUSFS_LKM_MODULE_NAME / SUSFS_LKM_SYSFS_DIR):
- * /sys/module's directory and the rules that hide it (susfs_hide_syms.c) must agree, and the
- * version lives there as well (SUSFS_LKM_VERSION) because the load-time guard can refuse the
- * module before this file's banner runs.
+/* The module's own name and version live in susfs_lkm.h (SUSFS_LKM_MODULE_NAME /
+ * SUSFS_LKM_VERSION): /sys/module's directory and the rules that hide it (susfs_hide_syms.c)
+ * must agree, and the load-time guard can refuse the module before this file's banner runs.
  */
 
 /* The /proc/susfs_* control nodes are created by default and are 0777 on purpose.
@@ -345,8 +344,11 @@ static struct susfs_layer {
 	 * When it was not, the gates answer the pre-#34 way and every other layer still works - so a
 	 * failure here is a degradation, not a reason to refuse the module.  Skipping this init entirely
 	 * (fail_layer=3) is safe for the same reason: the flag it sets defaults to the pre-#34 answer.
+	 * Unlike the pointer-only layers, this one has state to take down: init registers a module
+	 * notifier that patches the predicate's call site, so a chain left armed after this module's
+	 * text is gone would call into freed code on the next module load.
 	 */
-	{ "ksu_umount_gate", susfs_ksu_umount_gate_init,	NULL,			false, false, -1 },
+	{ "ksu_umount_gate", susfs_ksu_umount_gate_init,	susfs_ksu_umount_gate_exit, false, false, -1 },
 	{ "ksu_allow_gate",	susfs_ksu_allow_gate_init,	NULL,			false, false, -1 },
 	/* FATAL: every LSM layer below (sus_path first) inserts through this file's table hooks.
 	 * A module that loads without it would accept rules no LSM layer can apply - the same

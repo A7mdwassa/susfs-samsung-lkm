@@ -46,8 +46,9 @@
 #include "susfs_log.h"
 #include "symbol_resolver.h"
 
-/* The variable the bootconfig spoof republishes; nothing declares it in a header. */
+/* The variables the bootconfig and cmdline spoof republish; nothing declares them in a header. */
 extern char *saved_boot_config;
+extern char *saved_command_line;
 
 struct susfs_import {
 	const char *name;
@@ -69,6 +70,7 @@ struct susfs_import {
 static const struct susfs_import susfs_imports[] = {
 	/* names the loaders exist for: unexported or namespaced */
 	IMP_DATA(saved_boot_config),
+	IMP_DATA(saved_command_line),
 	IMP_DATA(init_mm),
 	IMP(kern_path),
 	IMP(ihold),

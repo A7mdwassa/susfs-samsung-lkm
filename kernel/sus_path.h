@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 struct inode;
+struct super_block;
 
 /*
  * sus_path's own control node: `cat` is the rule listing (the hide_list parameter view), writing
@@ -58,6 +59,15 @@ bool sus_path_inode_hidden_public(struct inode *inode);
  * they resolve a path, so an empty table costs one load and nothing else.
  */
 bool sus_path_rules_present(void);
+
+/*
+ * Drop every inode reference held for @sb.  Called from generic_shutdown_super's
+ * entry (process context: it iputs and waits) and from the fsnotify lifetime mark.
+ */
+void sus_path_sb_release(struct super_block *sb);
+
+/* Whether that entry stub is installed; sus_mount then skips its kprobe. */
+bool sus_path_sb_down_armed(void);
 
 /* Whether any ordinary (operator-supplied) sus_path rule is live.  Self-protect entries for the
  * module's own /proc nodes are deliberately excluded: the create family must stay a fast pass

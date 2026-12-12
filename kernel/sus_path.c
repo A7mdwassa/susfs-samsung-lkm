@@ -49,6 +49,7 @@
 
 #include "lsm_hook.h"
 #include "fsnotify_lifetime.h"
+#include "HooKern/hk_inline.h"
 
 /* Bounce buffer for the dirent rewrite: one record at a time, so only a single
  * record - not a whole listing - has to fit; one that does not fit is left
@@ -142,6 +143,20 @@ static void sus_path_iop_restore(struct sus_path_entry *e);
  */
 static atomic_t n_iop_arm_fail = ATOMIC_INIT(0);
 
+/* Relax through cmpxchg, not a plain store: a plain store would either clobber an administrator's
+ * chmod that landed in between, or snapshot a mode this thread never replaced and later restore
+ * bits nobody asked for.  A successful cmpxchg proves the snapshot is the replaced mode.
+ */
+static bool sus_path_mode_relax_next(umode_t cur, umode_t *desired)
+{
+	umode_t bits = cur & (S_IRWXU | S_IRWXG | S_IRWXO);
+
+	if (bits == 0777)
+		return false;
+	*desired = (cur & (umode_t)~(S_IRWXU | S_IRWXG | S_IRWXO)) | 0777;
+	return *desired != cur;
+}
+
 /* Let DAC through, so that the LSM layer is the only thing that can refuse: DAC runs before the
  * LSM chain and answers EACCES for a denying mode before any hook could turn it into ENOENT.
  * Relaxing once at registration - the one moment the inode is in hand - costs nothing afterwards,
@@ -151,17 +166,22 @@ static atomic_t n_iop_arm_fail = ATOMIC_INIT(0);
  */
 static void sus_path_relax_mode(struct sus_path_entry *e)
 {
-	umode_t mode;
+	struct inode *inode = e->inode;
+	umode_t cur, desired;
 
-	if (!e->inode)
+	if (!inode)
 		return;
 
-	mode = READ_ONCE(e->inode->i_mode);
-	if ((mode & (S_IRWXU | S_IRWXG | S_IRWXO)) == 0777)
-		return;                 /* already open, or another rule did it */
-
-	e->orig_mode = mode;
-	WRITE_ONCE(e->inode->i_mode, (mode & ~(umode_t)(S_IRWXU | S_IRWXG | S_IRWXO)) | 0777);
+	cur = READ_ONCE(inode->i_mode);
+	for (;;) {
+		if (!sus_path_mode_relax_next(cur, &desired))
+			return;
+		if (cmpxchg(&inode->i_mode, cur, desired) == cur) {
+			e->orig_mode = cur;
+			return;
+		}
+		cur = READ_ONCE(inode->i_mode);
+	}
 }
 
 static void sus_path_entry_set_path(struct sus_path_entry *e, const char *path);
@@ -172,11 +192,13 @@ static DEFINE_SPINLOCK(sus_path_lock);
 static DEFINE_MUTEX(sus_path_lifecycle_lock);
 static DECLARE_WAIT_QUEUE_HEAD(sus_path_release_wait);
 
-/* Relaxing is per inode, not per rule: two rules on one inode both need 0777, so the snapshot is
- * handed to the next holder instead of being restored under it.  An administrator's chmod while
- * the rule was live also wins over the snapshot.
+/* Called with sus_path_lock held, right after the entries were moved to @doomed: the mode must not
+ * stay relaxed once the rule is gone, or a reader that just missed the rule would still be let
+ * through by the 0777 left on the inode.  Relaxing is per inode, not per rule - two rules on one
+ * inode both need 0777 - so the snapshot is handed to the next holder instead of being restored
+ * under it.  An administrator's chmod while the rule was live also wins over the snapshot.
  */
-static void sus_path_restore_mode(struct sus_path_entry *e)
+static void sus_path_restore_mode_locked(struct sus_path_entry *e)
 {
 	struct sus_path_entry *o;
 	bool handoff = false;
@@ -184,7 +206,6 @@ static void sus_path_restore_mode(struct sus_path_entry *e)
 	if (!e->inode || !e->orig_mode)
 		return;
 
-	spin_lock(&sus_path_lock);
 	list_for_each_entry(o, &sus_path_list, list) {
 		if (o == e || o->inode != e->inode)
 			continue;
@@ -193,11 +214,9 @@ static void sus_path_restore_mode(struct sus_path_entry *e)
 		handoff = true;
 		break;
 	}
-	spin_unlock(&sus_path_lock);
 
-	/* Only write when the mode is still the one this rule relaxed.  A plain store would
-	 * overwrite an administrator's chmod that landed while the rule was live; the cmpxchg
-	 * leaves that change in place and gives up on the restore instead.
+	/* Only write while the mode is still the one this rule relaxed, so an administrator's chmod
+	 * that landed in the meantime stays in place and the restore is given up instead.
 	 */
 	if (!handoff) {
 		umode_t cur = READ_ONCE(e->inode->i_mode);
@@ -213,6 +232,65 @@ static void sus_path_restore_mode(struct sus_path_entry *e)
 	}
 	e->orig_mode = 0;
 }
+
+static void sus_path_restore_modes(struct list_head *doomed)
+{
+	struct sus_path_entry *e;
+
+	list_for_each_entry(e, doomed, list)
+		sus_path_restore_mode_locked(e);
+}
+
+/* The half of a retire that cannot run under the spinlock: the i_op swap back and the ihold()
+ * drop may sleep and evict.  The entry stays on sus_path_retiring until both are done, which is
+ * what a registration for the same inode waits on (sus_path_publish_entry()).
+ */
+static void sus_path_finish_retiring(struct list_head *doomed)
+{
+	struct sus_path_entry *e, *tmp;
+	bool woke = false;
+
+	list_for_each_entry_safe(e, tmp, doomed, list) {
+		list_del_init(&e->list);
+		if (e->inode) {
+			sus_path_iop_restore(e);
+			iput(e->inode);
+			spin_lock(&sus_path_lock);
+			list_del(&e->retiring_list);
+			spin_unlock(&sus_path_lock);
+			woke = true;
+		}
+		kfree(e);
+	}
+	if (woke)
+		wake_up_all(&sus_path_release_wait);
+}
+
+/* Whether an entry for @inode is still between its retire and its i_op restore.  Publishing then
+ * would install our i_op copy first and have the old restore overwrite it, leaving the inode with
+ * a pointer into this module and no rule pointing at it.
+ */
+static bool sus_path_inode_retiring_locked(const struct inode *inode)
+{
+	struct sus_path_entry *e;
+
+	list_for_each_entry(e, &sus_path_retiring, retiring_list) {
+		if (e->inode == inode)
+			return true;
+	}
+	return false;
+}
+
+static bool sus_path_inode_retiring(const struct inode *inode)
+{
+	bool retiring;
+
+	spin_lock(&sus_path_lock);
+	retiring = sus_path_inode_retiring_locked(inode);
+	spin_unlock(&sus_path_lock);
+	return retiring;
+}
+
 static unsigned int sus_path_count;
 /* Ordinary rules only (self_protect == false).  The create-family fast path must not treat the
  * module's own hidden /proc nodes as operator policy.
@@ -258,30 +336,19 @@ static bool sus_path_release_one(struct super_block *sb, const char *path,
 	spin_lock(&sus_path_lock);
 	list_for_each_entry(e, &sus_path_list, list) {
 		if ((sb && e->sb != sb) || (path && strcmp(e->path, path)) ||
-			(ordinary && e->self_protect))
+		    (ordinary && e->self_protect))
 			continue;
 		found = e;
 		sus_path_retire_entry(e, &doomed);
 		break;
 	}
-	spin_unlock(&sus_path_lock);
 	if (found)
-		sus_path_restore_mode(found);
+		sus_path_restore_modes(&doomed);
+	spin_unlock(&sus_path_lock);
 	mutex_unlock(&sus_path_lifecycle_lock);
 	if (!found)
 		return false;
-	if (found->inode) {
-		/* Before the reference is dropped: after iput() the inode may be evicted, and
-		 * the store would be into freed memory.  See sus_path_iop_restore().
-		 */
-		sus_path_iop_restore(found);
-		iput(found->inode);
-		spin_lock(&sus_path_lock);
-		list_del(&found->retiring_list);
-		spin_unlock(&sus_path_lock);
-		wake_up_all(&sus_path_release_wait);
-	}
-	kfree(found);
+	sus_path_finish_retiring(&doomed);
 	return true;
 }
 
@@ -301,15 +368,52 @@ static bool sus_path_releases_pending(struct super_block *sb)
 	return pending;
 }
 
-static void sus_path_sb_release(struct super_block *sb)
+static unsigned int sus_path_sb_release_rules(struct super_block *sb)
 {
 	unsigned int removed = 0;
 
 	while (sus_path_release_one(sb, NULL, false))
 		removed++;
 	wait_event(sus_path_release_wait, !sus_path_releases_pending(sb));
+	return removed;
+}
+
+void sus_path_sb_release(struct super_block *sb)
+{
+	unsigned int removed = sus_path_sb_release_rules(sb);
+
 	if (removed)
 		SUSFS_LOGI("sus_path: filesystem cleanup released %u rule(s)\n", removed);
+}
+
+/*
+ * The fsnotify mark only fires once the super_block is freed, which is after
+ * generic_shutdown_super() has checked s_inodes and BUG()ed on what we hold, so
+ * the release runs at that entry instead.  The stub is installed here because a
+ * rule can exist whether or not the mount layer was ever enabled; the kprobe
+ * sus_mount used to carry stays as the fallback when this install fails.
+ */
+static struct hk_inline sb_down_site;
+static void (*sb_down_next)(struct super_block *sb);
+static bool sb_down_ok;
+
+bool sus_path_sb_down_armed(void)
+{
+	return sb_down_ok;
+}
+
+void __nocfi sus_path_sb_down_wrap(struct super_block *sb)
+{
+	if (!READ_ONCE(sus_path_stopping)) {
+		unsigned int removed = sus_path_sb_release_rules(sb);
+
+		if (removed)
+			SUSFS_LOGI("sus_path: unmount released %u rule(s) before the VFS inode check\n",
+				   removed);
+		sus_mount_sb_down(sb);
+	}
+	if (sb_down_next)
+		sb_down_next(sb);
 }
 
 /* legacy/debug: hide a single exact filename everywhere (empty = disabled) */
@@ -2902,10 +3006,23 @@ static int sus_path_publish_entry(struct sus_path_entry *e, bool merge_pending)
 	LIST_HEAD(doomed);
 	int rc = 0;
 
+retry:
 	mutex_lock(&sus_path_lifecycle_lock);
 	if (READ_ONCE(sus_path_stopping)) {
 		mutex_unlock(&sus_path_lifecycle_lock);
 		return -ESHUTDOWN;
+	}
+	/* Retires that own this inode still have its i_op to swap back, and they do that after the
+	 * lifecycle lock is gone, so this check is only stable while the lock is held: no retire can
+	 * start, and the wait is only on the ones already retiring.
+	 */
+	if (e->inode && sus_path_inode_retiring(e->inode)) {
+		mutex_unlock(&sus_path_lifecycle_lock);
+		wait_event(sus_path_release_wait,
+			   !sus_path_inode_retiring(e->inode) || READ_ONCE(sus_path_stopping));
+		if (READ_ONCE(sus_path_stopping))
+			return -ESHUTDOWN;
+		goto retry;
 	}
 	if (e->inode && READ_ONCE(sus_path_lifetime_watch)) {
 		rc = susfs_sb_watch_add(e->sb);
@@ -2983,22 +3100,10 @@ static int sus_path_publish_entry(struct sus_path_entry *e, bool merge_pending)
 	else
 		atomic_inc(&sus_path_n_pending);
 out:
+	sus_path_restore_modes(&doomed);
 	spin_unlock(&sus_path_lock);
-	/* Same order as sus_path_release_one(): the mode restore takes the lock again, and the
-	 * reference drop can sleep and evict, so both wait for the lifecycle lock to be gone.
-	 */
-	list_for_each_entry_safe(cur, tmp, &doomed, list)
-		sus_path_restore_mode(cur);
 	mutex_unlock(&sus_path_lifecycle_lock);
-	list_for_each_entry_safe(cur, tmp, &doomed, list) {
-		sus_path_iop_restore(cur);
-		iput(cur->inode);
-		spin_lock(&sus_path_lock);
-		list_del(&cur->retiring_list);
-		spin_unlock(&sus_path_lock);
-		wake_up_all(&sus_path_release_wait);
-		kfree(cur);
-	}
+	sus_path_finish_retiring(&doomed);
 	return rc;
 }
 
@@ -3097,6 +3202,16 @@ int sus_path_init(void)
 		return rc;
 	} else {
 		WRITE_ONCE(sus_path_lifetime_watch, true);
+	}
+
+	if (!hk_inline_hook(&sb_down_site, "generic_shutdown_super",
+			    "sus_path_sb_down_wrap")) {
+		sb_down_next = (void *)sb_down_site.orig;
+		sb_down_ok = true;
+		SUSFS_LOGI("sus_path: unmount stub armed on generic_shutdown_super\n");
+	} else {
+		pr_warn("sus_path: generic_shutdown_super stub unavailable - "
+			"held inodes are released only when the superblock is freed\n");
 	}
 
 	/* kvmalloc, not kmalloc: 64 KB of physically contiguous order-4 memory is not available on a
@@ -3240,6 +3355,12 @@ void sus_path_exit(void)
 	spin_unlock(&sus_path_lock);
 	mutex_unlock(&sus_path_lifecycle_lock);
 
+	if (sb_down_ok) {
+		hk_inline_unhook(&sb_down_site);
+		sb_down_next = NULL;
+		sb_down_ok = false;
+	}
+
 	/* Our own node goes down first, while the LSM layer that hides it is still armed: the
 	 * reverse order would expose a 0777 control surface for the duration of the unload.
 	 */
@@ -3270,7 +3391,7 @@ void sus_path_exit(void)
 	mutex_unlock(&sus_path_pending_lock);
 	/* No walk can be in flight now, so the borrowed creds are ours to release. */
 	sus_path_drop_caller_cred();
-	if (sus_path_perm_hook.entry)
+	if (ksu_lsm_hook_live(&sus_path_perm_hook))
 		ksu_unregister_lsm_hook(&sus_path_perm_hook);
 	{
 		struct ksu_lsm_hook *extra[] = {
@@ -3285,11 +3406,11 @@ void sus_path_exit(void)
 		int i;
 
 		for (i = 0; i < (int)ARRAY_SIZE(extra); i++) {
-			if (extra[i]->entry)
+			if (ksu_lsm_hook_live(extra[i]))
 				ksu_unregister_lsm_hook(extra[i]);
 		}
 	}
-	if (sus_path_getattr_hook.entry)
+	if (ksu_lsm_hook_live(&sus_path_getattr_hook))
 		ksu_unregister_lsm_hook(&sus_path_getattr_hook);
 
 	kvfree(dirent_tmp);
