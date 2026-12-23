@@ -290,14 +290,19 @@ function restoreFocus(memory: FocusMemory | undefined): void {
     `[data-action="${CSS.escape(memory.action)}"]${field}`,
   );
   if (!next) return;
-  next.focus({ preventScroll: true });
+  // A reused node keeps its focus (and the caret that goes with it); only a node that lost focus
+  // has to be focused again.  Calling focus() on the element that already holds it forced a
+  // style/layout flush on every keystroke for no gain.
+  if (document.activeElement !== next) next.focus({ preventScroll: true });
   if (
     memory.start !== null &&
     (next instanceof HTMLInputElement || next instanceof HTMLTextAreaElement)
   ) {
     // `number` inputs reject a selection range; the focus is what matters there.
     try {
-      next.setSelectionRange(memory.start, memory.end ?? memory.start);
+      const end = memory.end ?? memory.start;
+      if (next.selectionStart !== memory.start || next.selectionEnd !== end)
+        next.setSelectionRange(memory.start, end);
     } catch {
       /* not a text field */
     }
@@ -313,7 +318,7 @@ function render(): void {
   state.profile = { ...state.profile, specVersion: effectiveSpec };
   const main = document.querySelector<HTMLElement>("main");
   const remembered = positions.get(state.route ?? "/") ?? 0;
-  mount(app, renderShell({ route: state.route, t: tr, body: pageBody(tr) }));
+  const reused = mount(app, renderShell({ route: state.route, t: tr, body: pageBody(tr) }));
   // The dialog is rendered where the page renders it, so the page's own rules reach into it: the
   // archive section styles its `h2` children, and one of those rules indented the dialog title by
   // 16px. Mantine portals a modal to `body` for exactly this reason; `#app` is the same escape here
@@ -392,9 +397,18 @@ function render(): void {
   if (next) {
     // The flexible layouts scroll `main`; the rules pages hand the scrolling to a column nested two
     // levels deeper, because their chrome is pinned to it. Restoring every surface that actually
-    // overflows keeps the position across routes without naming a hashed class.
-    for (const el of [next, ...next.querySelectorAll<HTMLElement>("div")]) {
-      if (el.scrollHeight > el.clientHeight + 4) el.scrollTop = remembered;
+    // overflows keeps the position across routes without naming a hashed class.  A reused tree
+    // still carries its own scroll offsets, so the read that used to force a layout on every
+    // keystroke ("is this div taller than its box?") is only needed after a real replacement.
+    // A fresh tree is already at scrollTop 0.  When there is a remembered offset, hand it to the
+    // page's own scroll surface directly: main on the flexible layouts, the rules content column
+    // on the rule pages.  This replaces a walk that read scrollHeight/clientHeight on every div
+    // in the page purely to find out which one overflowed - a forced layout on every render.
+    if (!reused && remembered !== 0) {
+      const scroller = state.route?.startsWith("/rules/")
+        ? next.querySelector<HTMLElement>('[data-testid="rules-content"]')
+        : next;
+      if (scroller) scroller.scrollTop = remembered;
     }
     if (main) positions.set(state.route ?? "/", main.scrollTop);
     syncFlexible(next);
@@ -448,36 +462,57 @@ let lastScroller: HTMLElement = document.body;
 // the pinned state, so it follows the scroll rather than sitting on the bar permanently.
 function syncSectionBar(main: HTMLElement): void {
   const stuck = main.scrollTop > 4;
+  const toggle = (element: Element | null | undefined, name: string): void => {
+    if (!element) return;
+    if (stuck) {
+      if (!element.hasAttribute(name)) element.setAttribute(name, "");
+    } else if (element.hasAttribute(name)) element.removeAttribute(name);
+  };
   const bar = document.querySelector<HTMLElement>("#app main nav");
-  if (bar) {
-    if (stuck) bar.setAttribute("data-stuck", "");
-    else bar.removeAttribute("data-stuck");
-  }
+  toggle(bar, "data-stuck");
   // The page header is sticky too; the hairline under it only makes sense once content is sliding
   // beneath it, otherwise it reads as a border the upstream layout does not have.
   const header = document.querySelector("#app header");
   if (header) {
-    if (stuck) header.setAttribute("data-scrolled", "");
-    else header.removeAttribute("data-scrolled");
+    toggle(header, "data-scrolled");
     // The bottom bar stops being the page surface the moment content scrolls under it, so it
     // follows the same signal as the app bar instead of guessing from the scroll range.
     const bottomBar = header.parentElement?.querySelector(":scope > nav");
-    if (bottomBar) {
-      if (stuck) bottomBar.setAttribute("data-scrolled", "");
-      else bottomBar.removeAttribute("data-scrolled");
-    }
+    toggle(bottomBar, "data-scrolled");
   }
 }
+
+const flexibleBar = { height: "", top: "", size: "", line: "" };
 
 function syncFlexible(main: HTMLElement): void {
   const flexible = state.route === "/" || state.route === "/settings";
   if (!flexible) return;
   const progress = Math.min(1, Math.max(0, main.scrollTop / 56));
   const root = document.documentElement;
-  root.style.setProperty("--top-app-bar-height", `${120 - 56 * progress}px`);
-  root.style.setProperty("--top-app-bar-title-top", `${48 - 32 * progress}px`);
-  root.style.setProperty("--top-app-bar-title-size", `${36 - 14 * progress}px`);
-  root.style.setProperty("--top-app-bar-title-line", `${44 - 16 * progress}px`);
+  const next = {
+    height: `${120 - 56 * progress}px`,
+    top: `${48 - 32 * progress}px`,
+    size: `${36 - 14 * progress}px`,
+    line: `${44 - 16 * progress}px`,
+  };
+  // Writing a custom property to the root invalidates the cascade even when the value is the one
+  // already there; the collapsed bar is the common case of a render where nothing moved.
+  if (flexibleBar.height !== next.height) {
+    root.style.setProperty("--top-app-bar-height", next.height);
+    flexibleBar.height = next.height;
+  }
+  if (flexibleBar.top !== next.top) {
+    root.style.setProperty("--top-app-bar-title-top", next.top);
+    flexibleBar.top = next.top;
+  }
+  if (flexibleBar.size !== next.size) {
+    root.style.setProperty("--top-app-bar-title-size", next.size);
+    flexibleBar.size = next.size;
+  }
+  if (flexibleBar.line !== next.line) {
+    root.style.setProperty("--top-app-bar-title-line", next.line);
+    flexibleBar.line = next.line;
+  }
 }
 
 function wireAvatars(): void {

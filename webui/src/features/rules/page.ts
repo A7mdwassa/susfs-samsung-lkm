@@ -238,30 +238,54 @@ export function renderCapabilityPage({
  *   is at least 1.5× the vertical one, then moves one tab in the drag direction.
  */
 
+/* The nav whose active pill was last brought into view, and the href it pointed at.  A mount
+ * that reuses the nodes keeps the bound listeners, so these tell bindCapabilityPage whether the
+ * route (and with it the active pill) changed since that happened. */
+let revealedNav: HTMLElement | undefined;
+let revealedHref = "";
+
 export function bindCapabilityPage(root: HTMLElement): void {
   const chrome = root.querySelector<HTMLElement>('[data-testid="rules-chrome"]');
   const nav = root.querySelector<HTMLElement>('[data-testid="rules-tabs"]');
   const content = root.querySelector<HTMLElement>('[data-testid="rules-content"]');
-  if (!chrome || !nav || !content || content.dataset.rulesBound === "true") {
+  if (!chrome || !nav || !content) {
     return;
   }
-  content.dataset.rulesBound = "true";
 
   const scrollTop = (): void => {
     syncAppBar(chrome, content.scrollTop);
   };
-  content.addEventListener("scroll", scrollTop, { passive: true });
-
-  const active = nav.querySelector<HTMLAnchorElement>('a[aria-current="page"]');
-  if (active) {
-    const bounds = nav.getBoundingClientRect();
-    const selected = active.getBoundingClientRect();
-    if (selected.left < bounds.left) {
-      nav.scrollLeft += selected.left - bounds.left;
-    } else if (selected.right > bounds.right) {
-      nav.scrollLeft += selected.right - bounds.right;
+  const revealActive = (): string => {
+    const active = nav.querySelector<HTMLAnchorElement>('a[aria-current="page"]');
+    if (active) {
+      const bounds = nav.getBoundingClientRect();
+      const selected = active.getBoundingClientRect();
+      if (selected.left < bounds.left) {
+        nav.scrollLeft += selected.left - bounds.left;
+      } else if (selected.right > bounds.right) {
+        nav.scrollLeft += selected.right - bounds.right;
+      }
     }
+    return active?.getAttribute("href") ?? "";
+  };
+
+  if (content.dataset.rulesBound === "true") {
+    // Reused nodes keep their listeners and the data-rules-bound marker.  The app-bar custom
+    // properties are runtime state a morph patch may have dropped, so put them back; and a route
+    // switch through a same-shape patch still has to reveal the new active pill.
+    scrollTop();
+    const href = nav.querySelector('a[aria-current="page"]')?.getAttribute("href") ?? "";
+    if (revealedNav !== nav || revealedHref !== href) {
+      revealedHref = revealActive();
+      revealedNav = nav;
+    }
+    return;
   }
+  content.dataset.rulesBound = "true";
+
+  content.addEventListener("scroll", scrollTop, { passive: true });
+  revealedHref = revealActive();
+  revealedNav = nav;
   scrollTop();
 
   let swipe: { id: number; x: number; y: number } | undefined;

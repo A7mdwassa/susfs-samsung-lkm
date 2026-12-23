@@ -239,6 +239,37 @@ const MANTINE_ALIASES = {
   "--mantine-primary-color-contrast": "var(--on-primary)",
 };
 
+/*
+ * Computing the 53 roles is the most expensive thing a render used to do: every keystroke recomputed
+ * the scheme and rewrote all 61 custom properties, invalidating the whole cascade for an answer
+ * that had not changed.  Both results are pure functions of the profile and the dark flag, so they
+ * are memoised here and `applyTheme` only touches the DOM when the effective key differs from the
+ * last one written to that root.  The public signatures and return shapes are unchanged.
+ */
+
+type ThemeResult = {
+  colors: Record<string, string>;
+  effectiveSpec: DynamicScheme["specVersion"];
+};
+
+const themeCache = new Map<string, ThemeResult>();
+const appliedKey = new WeakMap<HTMLElement, string>();
+const aliasEntries = Object.entries(MANTINE_ALIASES);
+
+function themeKey(profile: ColorProfile, dark: boolean): string {
+  return `${profile.seed}|${profile.specVersion}|${profile.scheme}|${profile.contrast}|${dark ? "dark" : "light"}`;
+}
+
+function themeFor(profile: ColorProfile, dark: boolean, key: string): ThemeResult {
+  let hit = themeCache.get(key);
+  if (!hit) {
+    const scheme = createColorScheme(profile, dark);
+    hit = { colors: materialColors(scheme), effectiveSpec: scheme.specVersion };
+    themeCache.set(key, hit);
+  }
+  return hit;
+}
+
 /** Write one profile's role set onto `root` (the `<html>` element). */
 
 export function applyTheme(
@@ -246,29 +277,43 @@ export function applyTheme(
   profile: ColorProfile,
   dark: boolean,
 ): { effectiveSpec: DynamicScheme["specVersion"] } {
-  const scheme = createColorScheme(profile, dark);
-  const colors = materialColors(scheme);
-  for (const [name, value] of Object.entries(colors)) root.style.setProperty(name, value);
-  for (const [name, value] of Object.entries(MANTINE_ALIASES)) root.style.setProperty(name, value);
-  root.style.colorScheme = dark ? "dark" : "light";
-  root.dataset.theme = dark ? "dark" : "light";
-  // Mantine's own stylesheet keys its dark variants off this attribute.
-  root.dataset.mantineColorScheme = dark ? "dark" : "light";
-  return { effectiveSpec: scheme.specVersion };
+  const key = themeKey(profile, dark);
+  const theme = themeFor(profile, dark, key);
+  if (appliedKey.get(root) !== key) {
+    for (const [name, value] of Object.entries(theme.colors)) root.style.setProperty(name, value);
+    for (const [name, value] of aliasEntries) root.style.setProperty(name, value);
+    root.style.colorScheme = dark ? "dark" : "light";
+    root.dataset.theme = dark ? "dark" : "light";
+    // Mantine's own stylesheet keys its dark variants off this attribute.
+    root.dataset.mantineColorScheme = dark ? "dark" : "light";
+    appliedKey.set(root, key);
+  }
+  return { effectiveSpec: theme.effectiveSpec };
 }
 
 /** Preview colours for the seed swatches, without touching the live theme. */
 
+type SeedPreview = { seed: ColorProfile["seed"]; primary: string; secondary: string };
+const previewCache = new Map<string, SeedPreview[]>();
+
 export function seedPreview(
   profile: ColorProfile,
   dark: boolean,
-): { seed: ColorProfile["seed"]; primary: string; secondary: string }[] {
-  return (Object.keys(seeds) as ColorProfile["seed"][]).map((seed) => {
-    const scheme = createColorScheme({ ...profile, seed }, dark);
-    return {
-      seed,
-      primary: hexFromArgb(scheme.primary),
-      secondary: hexFromArgb(scheme.secondaryContainer),
-    };
-  });
+): SeedPreview[] {
+  // The seed is overridden for every swatch, so it cannot change the answer.
+  const key = `${profile.specVersion}|${profile.scheme}|${profile.contrast}|${dark ? "dark" : "light"}`;
+  let hit = previewCache.get(key);
+  if (!hit) {
+    hit = (Object.keys(seeds) as ColorProfile["seed"][]).map((seed) => {
+      const scheme = createColorScheme({ ...profile, seed }, dark);
+      return {
+        seed,
+        primary: hexFromArgb(scheme.primary),
+        secondary: hexFromArgb(scheme.secondaryContainer),
+      };
+    });
+    previewCache.set(key, hit);
+  }
+  // Fresh objects per call, as before, so a caller cannot seed another one's result.
+  return hit.map((entry) => ({ ...entry }));
 }

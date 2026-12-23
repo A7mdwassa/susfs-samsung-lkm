@@ -334,6 +334,11 @@ export class RuleArchiveStore {
   private appsFailed = false;
   private appsRequested = false;
   private readonly listeners = new Set<() => void>();
+  /* `state` is read on every render and by every action that consults the store, and each read
+   * used to inspect the saved and the draft document from scratch.  The previews only depend on
+   * their text, so one is kept per side and reused until that text changes. */
+  private basePreview?: { text: string; preview: ReturnType<typeof inspectArchive> };
+  private currentPreview?: { text: string; preview: ReturnType<typeof inspectArchive> };
 
   constructor(
     private readonly archive: ArchiveBridge | undefined,
@@ -374,11 +379,27 @@ export class RuleArchiveStore {
     for (const listener of this.listeners) listener();
   }
 
+  private baseInspection(): ReturnType<typeof inspectArchive> | undefined {
+    if (!this.saved) return undefined;
+    const text = this.saved.text ?? emptyArchive;
+    if (this.basePreview?.text !== text)
+      this.basePreview = { text, preview: inspectArchive(text) };
+    return this.basePreview.preview;
+  }
+
+  private currentInspection(
+    base: ReturnType<typeof inspectArchive> | undefined,
+  ): ReturnType<typeof inspectArchive> | undefined {
+    if (!this.draft) return base;
+    const text = this.draft.text;
+    if (this.currentPreview?.text !== text)
+      this.currentPreview = { text, preview: inspectArchive(text) };
+    return this.currentPreview.preview;
+  }
+
   get state(): RuleArchiveState {
-    const base = this.saved
-      ? inspectArchive(this.saved.text ?? emptyArchive)
-      : undefined;
-    const current = this.draft ? inspectArchive(this.draft.text) : base;
+    const base = this.baseInspection();
+    const current = this.currentInspection(base);
     const writable = hasArchiveWriter(this.archive);
     const canEdit =
       writable &&
