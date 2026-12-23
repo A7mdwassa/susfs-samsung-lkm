@@ -37,12 +37,11 @@
 #include "susfs_log.h"
 #include "susfs.h"	/* susfs_expose_proc, sus_path_dirent_filter(), SUS_NR_GETDENTS*_COMPAT */
 #include "susfs_fp_hook.h"	/* struct susfs_fp_hook + install/remove/drain: the table entries */
-#include "sus_mount.h"	/* sus_mount_mnt_id_for_live(): the id on the mount, not on the path */
+#include "sus_mount.h"	/* sus_mount_non_sus_mount_for_live(): mount lookup, not path->mnt */
 #include "ksu_allow_gate.h"	/* the control-node gate is su's own */
 #include "ksu_umount_gate.h"	/* susfs_is_current_proc_umounted_app(): the read gate */
 #include "susfs_kprobe.h"
 #include "susfs_kstat_view.h"
-#include "mount.h"		/* fs/mount.h: real_mount(), mnt_id, mnt_parent */
 #include <linux/statfs.h>	/* struct kstatfs */
 #include <linux/file.h>	/* fdget()/fdput() for fstatfs */
 #include <asm/compat.h>	/* struct compat_statfs (AArch32 statfs) */
@@ -347,6 +346,12 @@ static void kstat_table_clear(void)
 /* Same buffer edit as the maps name/numbers rewrite in susfs_open_redirect.c: replace the first
  * occurrence of old[] with new[], growing only when the buffer has room.
  */
+/* Separator accepted around a replaced token: any whitespace the maps line uses. */
+static bool kstat_buf_sep(char c)
+{
+	return c == ' ' || c == '\t' || c == '\n';
+}
+
 static bool kstat_buf_replace(struct seq_file *m, const char *old, size_t old_len,
 			      const char *new, size_t new_len)
 {
@@ -356,10 +361,16 @@ static bool kstat_buf_replace(struct seq_file *m, const char *old, size_t old_le
 	if (!old_len || !new_len || old_len > count)
 		return false;
 	for (i = 0; i + old_len <= count; i++) {
-		if (!memcmp(buf + i, old, old_len)) {
-			pos = i;
-			break;
-		}
+		if (memcmp(buf + i, old, old_len))
+			continue;
+		/* Only a whole token: the same bytes inside a longer inode number or pathname must not
+		 * let the current line's rewrite land on an earlier line. */
+		if (i > 0 && !kstat_buf_sep(buf[i - 1]))
+			continue;
+		if (i + old_len < count && !kstat_buf_sep(buf[i + old_len]))
+			continue;
+		pos = i;
+		break;
 	}
 	if (i + old_len > count)
 		return false;
@@ -556,30 +567,66 @@ static void kstat_maps_disarm(void)
  * a hidden file, but there is no wrapper tail to rewrite it and the caller sees the REAL numbers - see
  * COVERAGE.md's io_uring row.  The same is true of an in-kernel caller of vfs_getattr.
  */
-struct kstat_call_counters {
-	atomic_t calls;		/* this number returned 0: it reached the statbuf code */
-	atomic_t ret_err;	/* this number returned -errno */
-	atomic_t no_buf;	/* statbuf argument was NULL */
-	atomic_t rewrite;	/* the buffer really changed */
-	atomic_t miss_empty;	/* no rule registered at all */
-	atomic_t miss_gate;	/* gate: not an app process KernelSU would umount modules for */
-	atomic_t miss_lookup;	/* the (ino,dev) key matched no rule */
-	atomic_t match_noflag;	/* matched, but this buffer has no field we impersonate */
-	atomic_t uaccess;	/* copy_from_user/copy_to_user failed */
-	atomic_t narrow;	/* matched, but a field was left ALONE: this buffer cannot represent
-	 * the value (32-bit ino/nlink/size in struct compat_stat - the
-	 * kernel answers those with -EOVERFLOW rather than truncate)
-	 */
+enum kstat_cnt_set {
+	KSTAT_SET_nfstatat,
+	KSTAT_SET_nfstat,
+	KSTAT_SET_statx,
+	KSTAT_SET_fstatat64,
+	KSTAT_SET_stat64,
+	KSTAT_SET_lstat64,
+	KSTAT_SET_fstat64,
+	KSTAT_SET_compat_stat,
+	KSTAT_SET_compat_statx,
+	KSTAT_SET_COUNT
 };
 
-#define KSTAT_COUNTERS(nm)						\
-	static struct kstat_call_counters cnt_##nm = {			\
-		.calls = ATOMIC_INIT(0), .ret_err = ATOMIC_INIT(0),	\
-		.no_buf = ATOMIC_INIT(0), .rewrite = ATOMIC_INIT(0),	\
-		.miss_empty = ATOMIC_INIT(0), .miss_gate = ATOMIC_INIT(0),\
-		.miss_lookup = ATOMIC_INIT(0), .match_noflag = ATOMIC_INIT(0),\
-		.uaccess = ATOMIC_INIT(0), .narrow = ATOMIC_INIT(0),	\
-	}
+enum kstat_cnt_field {
+	KSTAT_CNT_calls,
+	KSTAT_CNT_ret_err,
+	KSTAT_CNT_no_buf,
+	KSTAT_CNT_rewrite,
+	KSTAT_CNT_miss_empty,
+	KSTAT_CNT_miss_gate,
+	KSTAT_CNT_miss_lookup,
+	KSTAT_CNT_match_noflag,
+	KSTAT_CNT_uaccess,
+	KSTAT_CNT_narrow,
+	KSTAT_CNT_COUNT
+};
+
+/*
+ * Diagnostic counters are per-CPU: this was the hottest global atomic on the stat path (every
+ * successful stat did calls++ then the spoofer did miss_empty/miss_gate/miss_lookup++, each a
+ * shared cache-line RMW on a many-core phone).  One per-CPU matrix holds every set/field; the
+ * set is selected by the static struct below, the field is the enum constant.  These values are
+ * read only for the /proc/modules kstat statistic line (kstat_nr_table readout), never for a gate.
+ */
+struct kstat_pcpu_counts {
+	u64 v[KSTAT_SET_COUNT][KSTAT_CNT_COUNT];
+};
+static DEFINE_PER_CPU(struct kstat_pcpu_counts, kstat_pcpu_counts);
+
+struct kstat_call_counters {
+	unsigned int idx;
+};
+
+#define KSTAT_COUNTERS(nm) \
+	static struct kstat_call_counters cnt_##nm = { .idx = KSTAT_SET_##nm }
+
+static inline void kstat_cnt_inc(struct kstat_call_counters *c, enum kstat_cnt_field f)
+{
+	this_cpu_inc(kstat_pcpu_counts.v[c->idx][f]);
+}
+
+static inline u64 kstat_cnt_read(struct kstat_call_counters *c, enum kstat_cnt_field f)
+{
+	u64 sum = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		sum += per_cpu_ptr(&kstat_pcpu_counts, cpu)->v[c->idx][f];
+	return sum;
+}
 
 KSTAT_COUNTERS(nfstatat);
 KSTAT_COUNTERS(nfstat);
@@ -588,10 +635,6 @@ KSTAT_COUNTERS(fstatat64);
 KSTAT_COUNTERS(stat64);
 KSTAT_COUNTERS(lstat64);
 KSTAT_COUNTERS(fstat64);
-/* struct compat_stat (AArch32 106/107/108) and AArch32 statx (397) get counters of their own:
- * "the 64-bit path works" says nothing about the 32-bit one, and mixing the two would hide exactly
- * that.
- */
 KSTAT_COUNTERS(compat_stat);
 KSTAT_COUNTERS(compat_statx);
 
@@ -645,25 +688,25 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	bool rewrote = false;
 
 	if (susfs_kstat_table_empty()) {
-		atomic_inc(&st->cnt->miss_empty);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_miss_empty);
 		return false;
 	}
 	if (!susfs_kstat_gate_ok()) {
-		atomic_inc(&st->cnt->miss_gate);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_miss_gate);
 		return false;
 	}
 
 	if (copy_from_user(&ino, (void __user *)(statbuf + ST_INO_OFF), sizeof(ino))) {
-		atomic_inc(&st->cnt->uaccess);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 		return false;
 	}
 	if (copy_from_user(&dev, (void __user *)(statbuf + ST_DEV_OFF), sizeof(dev))) {
-		atomic_inc(&st->cnt->uaccess);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 		return false;
 	}
 
 	if (!susfs_kstat_lookup(ino, dev, &snap)) {
-		atomic_inc(&st->cnt->miss_lookup);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_miss_lookup);
 		return false;
 	}
 	if (!susfs_kstat_rule_allows(&snap))
@@ -672,7 +715,7 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (e->flags & KSTAT_SPOOF_INO) {
 		v = e->spoofed_ino;
 		if (copy_to_user((void __user *)(statbuf + ST_INO_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -680,7 +723,7 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (e->flags & KSTAT_SPOOF_DEV) {
 		v = e->spoofed_dev;
 		if (copy_to_user((void __user *)(statbuf + ST_DEV_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -688,7 +731,7 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (e->flags & KSTAT_SPOOF_NLINK) {
 		v32 = e->spoofed_nlink;
 		if (copy_to_user((void __user *)(statbuf + ST_NLINK_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -696,7 +739,7 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (e->flags & KSTAT_SPOOF_SIZE) {
 		v64 = e->spoofed_size;
 		if (copy_to_user((void __user *)(statbuf + ST_SIZE_OFF), &v64, sizeof(v64))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -704,7 +747,7 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (e->flags & KSTAT_SPOOF_BLKSIZE) {
 		v32 = (unsigned int)e->spoofed_blksize;
 		if (copy_to_user((void __user *)(statbuf + ST_BLKSIZE_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -712,7 +755,7 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (e->flags & KSTAT_SPOOF_BLOCKS) {
 		v64 = e->spoofed_blocks;
 		if (copy_to_user((void __user *)(statbuf + ST_BLOCKS_OFF), &v64, sizeof(v64))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -720,7 +763,7 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (e->flags & KSTAT_SPOOF_ATIME_TV_SEC) {
 		sl = e->spoofed_atime_tv_sec;
 		if (copy_to_user((void __user *)(statbuf + ST_ATIME_OFF), &sl, sizeof(sl))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -728,7 +771,7 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (e->flags & KSTAT_SPOOF_ATIME_TV_NSEC) {
 		v = e->spoofed_atime_tv_nsec;
 		if (copy_to_user((void __user *)(statbuf + ST_ATIME_NSEC_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -736,7 +779,7 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (e->flags & KSTAT_SPOOF_MTIME_TV_SEC) {
 		sl = e->spoofed_mtime_tv_sec;
 		if (copy_to_user((void __user *)(statbuf + ST_MTIME_OFF), &sl, sizeof(sl))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -744,7 +787,7 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (e->flags & KSTAT_SPOOF_MTIME_TV_NSEC) {
 		v = e->spoofed_mtime_tv_nsec;
 		if (copy_to_user((void __user *)(statbuf + ST_MTIME_NSEC_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -752,7 +795,7 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (e->flags & KSTAT_SPOOF_CTIME_TV_SEC) {
 		sl = e->spoofed_ctime_tv_sec;
 		if (copy_to_user((void __user *)(statbuf + ST_CTIME_OFF), &sl, sizeof(sl))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -760,16 +803,16 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (e->flags & KSTAT_SPOOF_CTIME_TV_NSEC) {
 		v = e->spoofed_ctime_tv_nsec;
 		if (copy_to_user((void __user *)(statbuf + ST_CTIME_NSEC_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
 	}
 
 	if (!rewrote)
-		atomic_inc(&st->cnt->match_noflag);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_match_noflag);
 	else
-		atomic_inc(&st->cnt->rewrite);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_rewrite);
 	return rewrote;
 }
 
@@ -921,24 +964,24 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	bool rewrote = false;
 
 	if (susfs_kstat_table_empty()) {
-		atomic_inc(&st->cnt->miss_empty);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_miss_empty);
 		return false;
 	}
 	if (!susfs_kstat_gate_ok()) {
-		atomic_inc(&st->cnt->miss_gate);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_miss_gate);
 		return false;
 	}
 
 	if (copy_from_user(&ino, (void __user *)(statbuf + STAT64_ST_BROKEN_INO_OFF), sizeof(ino))) {
-		atomic_inc(&st->cnt->uaccess);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 		return false;
 	}
 	if (copy_from_user(&dev, (void __user *)(statbuf + STAT64_ST_DEV_OFF), sizeof(dev))) {
-		atomic_inc(&st->cnt->uaccess);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 		return false;
 	}
 	if (!susfs_kstat_lookup(ino, dev, &snap)) {
-		atomic_inc(&st->cnt->miss_lookup);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_miss_lookup);
 		return false;
 	}
 	if (!susfs_kstat_rule_allows(&snap))
@@ -947,12 +990,12 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	if (e->flags & KSTAT_SPOOF_INO) {
 		v32 = (unsigned int)e->spoofed_ino;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_BROKEN_INO_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		v64 = (unsigned long long)e->spoofed_ino;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_INO_OFF), &v64, sizeof(v64))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -960,7 +1003,7 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	if (e->flags & KSTAT_SPOOF_DEV) {
 		v64 = (unsigned long long)e->spoofed_dev;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_DEV_OFF), &v64, sizeof(v64))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -968,7 +1011,7 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	if (e->flags & KSTAT_SPOOF_NLINK) {
 		v32 = (unsigned int)e->spoofed_nlink;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_NLINK_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -976,7 +1019,7 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	if (e->flags & KSTAT_SPOOF_SIZE) {
 		v64 = (unsigned long long)e->spoofed_size;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_SIZE_OFF), &v64, sizeof(v64))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -984,7 +1027,7 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	if (e->flags & KSTAT_SPOOF_BLKSIZE) {
 		v32 = (unsigned int)e->spoofed_blksize;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_BLKSIZE_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -992,7 +1035,7 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	if (e->flags & KSTAT_SPOOF_BLOCKS) {
 		v64 = (unsigned long long)e->spoofed_blocks;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_BLOCKS_OFF), &v64, sizeof(v64))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1000,7 +1043,7 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	if (e->flags & KSTAT_SPOOF_ATIME_TV_SEC) {
 		v = (int)e->spoofed_atime_tv_sec;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_ATIME_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1008,7 +1051,7 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	if (e->flags & KSTAT_SPOOF_ATIME_TV_NSEC) {
 		v32 = (unsigned int)e->spoofed_atime_tv_nsec;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_ATIME_NSEC_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1016,7 +1059,7 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	if (e->flags & KSTAT_SPOOF_MTIME_TV_SEC) {
 		v = (int)e->spoofed_mtime_tv_sec;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_MTIME_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1024,7 +1067,7 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	if (e->flags & KSTAT_SPOOF_MTIME_TV_NSEC) {
 		v32 = (unsigned int)e->spoofed_mtime_tv_nsec;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_MTIME_NSEC_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1032,7 +1075,7 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	if (e->flags & KSTAT_SPOOF_CTIME_TV_SEC) {
 		v = (int)e->spoofed_ctime_tv_sec;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_CTIME_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1040,16 +1083,16 @@ static bool susfs_kstat_spoof_compat_statbuf(struct kstat_call_state *st, unsign
 	if (e->flags & KSTAT_SPOOF_CTIME_TV_NSEC) {
 		v32 = (unsigned int)e->spoofed_ctime_tv_nsec;
 		if (copy_to_user((void __user *)(statbuf + STAT64_ST_CTIME_NSEC_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
 	}
 
 	if (!rewrote)
-		atomic_inc(&st->cnt->match_noflag);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_match_noflag);
 	else
-		atomic_inc(&st->cnt->rewrite);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_rewrite);
 	return rewrote;
 }
 
@@ -1070,24 +1113,24 @@ static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned 
 	bool rewrote = false;
 
 	if (susfs_kstat_table_empty()) {
-		atomic_inc(&st->cnt->miss_empty);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_miss_empty);
 		return false;
 	}
 	if (!susfs_kstat_gate_ok()) {
-		atomic_inc(&st->cnt->miss_gate);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_miss_gate);
 		return false;
 	}
 
 	if (copy_from_user(&ino, (void __user *)(statbuf + COMPAT_STAT_ST_INO_OFF), sizeof(ino))) {
-		atomic_inc(&st->cnt->uaccess);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 		return false;
 	}
 	if (copy_from_user(&dev, (void __user *)(statbuf + COMPAT_STAT_ST_DEV_OFF), sizeof(dev))) {
-		atomic_inc(&st->cnt->uaccess);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 		return false;
 	}
 	if (!susfs_kstat_lookup(ino, dev, &snap)) {
-		atomic_inc(&st->cnt->miss_lookup);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_miss_lookup);
 		return false;
 	}
 	if (!susfs_kstat_rule_allows(&snap))
@@ -1095,11 +1138,11 @@ static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned 
 
 	if (e->flags & KSTAT_SPOOF_INO) {
 		if (e->spoofed_ino > 0xffffffffUL) {
-			atomic_inc(&st->cnt->narrow);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_narrow);
 		} else {
 			v32 = (unsigned int)e->spoofed_ino;
 			if (copy_to_user((void __user *)(statbuf + COMPAT_STAT_ST_INO_OFF), &v32, sizeof(v32))) {
-				atomic_inc(&st->cnt->uaccess);
+				kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 				return false;
 			}
 			rewrote = true;
@@ -1109,18 +1152,18 @@ static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned 
 		/* new_encode_dev() of a dev_t is a u32 by construction: always representable. */
 		v32 = (unsigned int)e->spoofed_dev;
 		if (copy_to_user((void __user *)(statbuf + COMPAT_STAT_ST_DEV_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_NLINK) {
 		if (e->spoofed_nlink > 0xffffU) {
-			atomic_inc(&st->cnt->narrow);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_narrow);
 		} else {
 			v16 = (unsigned short)e->spoofed_nlink;
 			if (copy_to_user((void __user *)(statbuf + COMPAT_STAT_ST_NLINK_OFF), &v16, sizeof(v16))) {
-				atomic_inc(&st->cnt->uaccess);
+				kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 				return false;
 			}
 			rewrote = true;
@@ -1128,11 +1171,11 @@ static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned 
 	}
 	if (e->flags & KSTAT_SPOOF_SIZE) {
 		if (e->spoofed_size < 0 || e->spoofed_size > 0x7fffffffLL) {
-			atomic_inc(&st->cnt->narrow);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_narrow);
 		} else {
 			v = (int)e->spoofed_size;
 			if (copy_to_user((void __user *)(statbuf + COMPAT_STAT_ST_SIZE_OFF), &v, sizeof(v))) {
-				atomic_inc(&st->cnt->uaccess);
+				kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 				return false;
 			}
 			rewrote = true;
@@ -1141,7 +1184,7 @@ static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned 
 	if (e->flags & KSTAT_SPOOF_BLKSIZE) {
 		v = (int)e->spoofed_blksize;
 		if (copy_to_user((void __user *)(statbuf + COMPAT_STAT_ST_BLKSIZE_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1149,7 +1192,7 @@ static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned 
 	if (e->flags & KSTAT_SPOOF_BLOCKS) {
 		v = (int)e->spoofed_blocks;
 		if (copy_to_user((void __user *)(statbuf + COMPAT_STAT_ST_BLOCKS_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1157,7 +1200,7 @@ static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned 
 	if (e->flags & KSTAT_SPOOF_ATIME_TV_SEC) {
 		v = (int)e->spoofed_atime_tv_sec;
 		if (copy_to_user((void __user *)(statbuf + COMPAT_STAT_ST_ATIME_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1165,7 +1208,7 @@ static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned 
 	if (e->flags & KSTAT_SPOOF_ATIME_TV_NSEC) {
 		v32 = (unsigned int)e->spoofed_atime_tv_nsec;
 		if (copy_to_user((void __user *)(statbuf + COMPAT_STAT_ST_ATIME_NSEC_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1173,7 +1216,7 @@ static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned 
 	if (e->flags & KSTAT_SPOOF_MTIME_TV_SEC) {
 		v = (int)e->spoofed_mtime_tv_sec;
 		if (copy_to_user((void __user *)(statbuf + COMPAT_STAT_ST_MTIME_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1181,7 +1224,7 @@ static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned 
 	if (e->flags & KSTAT_SPOOF_MTIME_TV_NSEC) {
 		v32 = (unsigned int)e->spoofed_mtime_tv_nsec;
 		if (copy_to_user((void __user *)(statbuf + COMPAT_STAT_ST_MTIME_NSEC_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1189,7 +1232,7 @@ static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned 
 	if (e->flags & KSTAT_SPOOF_CTIME_TV_SEC) {
 		v = (int)e->spoofed_ctime_tv_sec;
 		if (copy_to_user((void __user *)(statbuf + COMPAT_STAT_ST_CTIME_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1197,16 +1240,16 @@ static bool susfs_kstat_spoof_compat_stat(struct kstat_call_state *st, unsigned 
 	if (e->flags & KSTAT_SPOOF_CTIME_TV_NSEC) {
 		v32 = (unsigned int)e->spoofed_ctime_tv_nsec;
 		if (copy_to_user((void __user *)(statbuf + COMPAT_STAT_ST_CTIME_NSEC_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
 	}
 
 	if (!rewrote)
-		atomic_inc(&st->cnt->match_noflag);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_match_noflag);
 	else
-		atomic_inc(&st->cnt->rewrite);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_rewrite);
 	return rewrote;
 }
 
@@ -1274,7 +1317,7 @@ static_assert(sizeof(((struct statx *)0)->stx_size) == 8, "statx stx_size is u64
 										\
 			if (copy_to_user((void __user *)(sbuf + (off)), &__v,	\
 					 sizeof(__v))) {			\
-				atomic_inc(&st->cnt->uaccess);			\
+				kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);			\
 				return false;					\
 			}							\
 			rewrote = true;						\
@@ -1289,7 +1332,7 @@ static_assert(sizeof(((struct statx *)0)->stx_size) == 8, "statx stx_size is u64
 										\
 			if (copy_to_user((void __user *)(sbuf + (off)), &__u,	\
 					 sizeof(__u))) {			\
-				atomic_inc(&st->cnt->uaccess);			\
+				kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);			\
 				return false;					\
 			}							\
 			rewrote = true;						\
@@ -1303,7 +1346,7 @@ static_assert(sizeof(((struct statx *)0)->stx_size) == 8, "statx stx_size is u64
 										\
 			if (copy_to_user((void __user *)(sbuf + (off)), &__v,	\
 					 sizeof(__v))) {			\
-				atomic_inc(&st->cnt->uaccess);			\
+				kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);			\
 				return false;					\
 			}							\
 			rewrote = true;						\
@@ -1324,16 +1367,16 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 	bool rewrote = false;
 
 	if (susfs_kstat_table_empty()) {
-		atomic_inc(&st->cnt->miss_empty);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_miss_empty);
 		return false;
 	}
 	if (!susfs_kstat_gate_ok()) {
-		atomic_inc(&st->cnt->miss_gate);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_miss_gate);
 		return false;
 	}
 
 	if (copy_from_user(&ino, (void __user *)(sbuf + o->ino), sizeof(ino))) {
-		atomic_inc(&st->cnt->uaccess);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 		return false;
 	}
 	/* statx reports the device as two halves, while the table stores the ENCODED value the
@@ -1342,21 +1385,21 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 	 * (Reading only stx_dev_major here is exactly that bug.)
 	 */
 	if (copy_from_user(&dev_major, (void __user *)(sbuf + o->dev), sizeof(dev_major))) {
-		atomic_inc(&st->cnt->uaccess);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 		return false;
 	}
 	if (copy_from_user(&dev_minor, (void __user *)(sbuf + o->dev_minor), sizeof(dev_minor))) {
-		atomic_inc(&st->cnt->uaccess);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 		return false;
 	}
 	dev = new_encode_dev(MKDEV(dev_major, dev_minor));
 	if (copy_from_user(&buf_mask, (void __user *)(sbuf + o->mask), sizeof(buf_mask))) {
-		atomic_inc(&st->cnt->uaccess);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 		return false;
 	}
 
 	if (!susfs_kstat_lookup(ino, dev, &snap)) {
-		atomic_inc(&st->cnt->miss_lookup);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_miss_lookup);
 		return false;
 	}
 	if (!susfs_kstat_rule_allows(&snap))
@@ -1377,7 +1420,7 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 		s32 v = (s32)e->spoofed_blksize;
 
 		if (copy_to_user((void __user *)(sbuf + o->blksize), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1405,11 +1448,11 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 		unsigned int min = MINOR(new_decode_dev(enc));
 
 		if (copy_to_user((void __user *)(sbuf + o->dev), &maj, sizeof(maj))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		if (copy_to_user((void __user *)(sbuf + o->dev_minor), &min, sizeof(min))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
@@ -1425,18 +1468,18 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 		u64 v = (u64)e->spoofed_mnt_id;
 
 		if (copy_to_user((void __user *)(sbuf + o->mnt_id), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
+			kstat_cnt_inc(st->cnt, KSTAT_CNT_uaccess);
 			return false;
 		}
 		rewrote = true;
 	}
 
 	if (!rewrote) {
-		atomic_inc(&st->cnt->match_noflag);
+		kstat_cnt_inc(st->cnt, KSTAT_CNT_match_noflag);
 		return false;
 	}
 
-	atomic_inc(&st->cnt->rewrite);
+	kstat_cnt_inc(st->cnt, KSTAT_CNT_rewrite);
 	return true;
 }
 
@@ -1469,6 +1512,26 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
  * and must hand that back - the tracepoint did it with syscall_set_return_value(), which a wrapper
  * has no regs to do it with.
  */
+/* The s_dev of the directory `fd` names at syscall return, for the post-hoc dirent filter.  The
+ * prefilter path takes this off the file it already has; this fallback is only reached when the
+ * prefilter declined, and the descriptor is still the one that produced @buf unless another thread
+ * replaced it in between.  fdget_raw() handles O_PATH the same way fd_statfs() does; failure leaves
+ * dev 0, which makes the filter fall back to the old (ino,name) rule key.
+ */
+static void susfs_kstat_fd_ident(unsigned long fd, u64 *dev,
+				   const struct file_system_type **s_type)
+{
+	struct fd f = fdget_raw((unsigned int)fd);
+
+	*dev = 0;
+	*s_type = NULL;
+	if (f.file && f.file->f_path.dentry && f.file->f_path.dentry->d_sb) {
+		*dev = (u64)f.file->f_path.dentry->d_sb->s_dev;
+		*s_type = f.file->f_path.dentry->d_sb->s_type;
+	}
+	fdput(f);
+}
+
 static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *args,
 				     long ret, long *out)
 {
@@ -1492,14 +1555,20 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 		 * call site only duplicated it while looking like coverage.
 		 */
 		if (ret <= 0) {
-			sus_path_dirent_filter(lay, 0, ret);
+			sus_path_dirent_filter(lay, 0, ret, 0, NULL);
 			return;
 		}
 		/* The arguments come from the wrapper now - see the note above. */
-		rc = sus_path_dirent_filter(lay,
-					    compat ? (unsigned long)compat_ptr((u32)args[1])
-						   : args[1],
-					    ret);
+		{
+			u64 dev;
+			const struct file_system_type *fst;
+
+			susfs_kstat_fd_ident(args[0], &dev, &fst);
+			rc = sus_path_dirent_filter(lay,
+						   compat ? (unsigned long)compat_ptr((u32)args[1])
+							  : args[1],
+						   ret, dev, fst);
+		}
 		if (rc != ret)
 			*out = rc;
 		return;
@@ -1573,10 +1642,10 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 
 	/* Whitelisted: from here on only this number's counters move. */
 	if (ret != 0) {
-		atomic_inc(&c->ret_err);
+		kstat_cnt_inc(c, KSTAT_CNT_ret_err);
 		return;
 	}
-	atomic_inc(&c->calls);
+	kstat_cnt_inc(c, KSTAT_CNT_calls);
 
 	st.cnt = c;
 	st.compat = compat;	/* the ABI that selected the number above */
@@ -1594,7 +1663,7 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 	case __NR_newfstatat:
 		/* The arguments come from the wrapper now - see the note above. */
 		if (!args[2]) {
-			atomic_inc(&c->no_buf);
+			kstat_cnt_inc(c, KSTAT_CNT_no_buf);
 			return;
 		}
 		susfs_kstat_spoof_statbuf(&st, args[2]);
@@ -1602,7 +1671,7 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 	case __NR_fstat:
 		/* The arguments come from the wrapper now - see the note above. */
 		if (!args[1]) {
-			atomic_inc(&c->no_buf);
+			kstat_cnt_inc(c, KSTAT_CNT_no_buf);
 			return;
 		}
 		susfs_kstat_spoof_statbuf(&st, args[1]);
@@ -1612,7 +1681,7 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 
 		/* The arguments come from the wrapper now - see the note above. */
 		if (!args[4]) {
-			atomic_inc(&c->no_buf);
+			kstat_cnt_inc(c, KSTAT_CNT_no_buf);
 			return;
 		}
 		susfs_kstat_spoof_statx(&st,
@@ -1623,7 +1692,7 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 
 		/* The arguments come from the wrapper now - see the note above. */
 		if (!args[2]) {
-			atomic_inc(&c->no_buf);
+			kstat_cnt_inc(c, KSTAT_CNT_no_buf);
 			return;
 		}
 		susfs_kstat_spoof_compat_statbuf(&st, (unsigned long)compat_ptr((u32)args[2]));
@@ -1634,7 +1703,7 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 
 		/* The arguments come from the wrapper now - see the note above. */
 		if (!args[1]) {
-			atomic_inc(&c->no_buf);
+			kstat_cnt_inc(c, KSTAT_CNT_no_buf);
 			return;
 		}
 		susfs_kstat_spoof_compat_statbuf(&st, (unsigned long)compat_ptr((u32)args[1]));
@@ -1650,7 +1719,7 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 		 */
 		/* The arguments come from the wrapper now - see the note above. */
 		if (!args[1]) {
-			atomic_inc(&c->no_buf);
+			kstat_cnt_inc(c, KSTAT_CNT_no_buf);
 			return;
 		}
 		susfs_kstat_spoof_compat_stat(&st, (unsigned long)compat_ptr((u32)args[1]));
@@ -1696,6 +1765,30 @@ static susfs_syscall_fn_t kstat_orig_compat_statx;
 static susfs_syscall_fn_t kstat_orig_compat_getdents64;
 static susfs_syscall_fn_t kstat_orig_compat_getdents;
 
+/* The statbuf argument position per stat-family syscall (index into regs->regs); the empty-table
+ * wrapper path reads only this one argument to keep the NULL-buffer counter exact.  Index 0 is
+ * never a statbuf: x0 is overwritten by the syscall return value. */
+static int susfs_kstat_statbuf_arg(long nr, bool compat)
+{
+	if (!compat) {
+		if (nr == __NR_newfstatat)
+			return 2;
+		if (nr == __NR_fstat)
+			return 1;
+		if (nr == __NR_statx)
+			return 4;
+		return -1;
+	}
+	switch (nr) {
+	case COMPAT_FSTATAT64_NR:
+		return 2;
+	case COMPAT_STATX_NR:
+		return 4;
+	default:
+		return 1;
+	}
+}
+
 #define SUSFS_KSTAT_WRAPPER(fn, slot, nrval, combat)			\
 	static __nocfi long fn(const struct pt_regs *regs)		\
 	{								\
@@ -1704,16 +1797,27 @@ static susfs_syscall_fn_t kstat_orig_compat_getdents;
 		long ret, out;						\
 									\
 		if (!orig)						\
-			return -ENOSYS;					\
-		/* susfs_syscall_fn_t takes a const regs (the table's own type) while	\
-		 * syscall_get_arguments() asks for a non-const one it only reads - the	\
-		 * cast is what that difference costs, and nothing here writes regs. */	\
-		syscall_get_arguments(current, (struct pt_regs *)regs, a);	\
+			return -ENOSYS;				\
+		if (!susfs_kstat_table_empty()) {			\
+			/* susfs_syscall_fn_t takes a const regs (the table's own type) while	\
+			 * syscall_get_arguments() asks for a non-const one it only reads - the	\
+			 * cast is what that difference costs, and nothing here writes regs. */	\
+			syscall_get_arguments(current, (struct pt_regs *)regs, a);	\
+		} else {						\
+			/* Empty table: fill only what the post path may read if a rule appears	\
+			 * before it runs - the statbuf and statx's mask. */	\
+			int bi = susfs_kstat_statbuf_arg(nrval, combat);	\
+			if (bi >= 0)					\
+				a[bi] = regs->regs[bi];			\
+			if (nrval == __NR_statx || nrval == COMPAT_STATX_NR)	\
+				a[3] = regs->regs[3];			\
+		}							\
 		ret = orig(regs);					\
 		out = ret;						\
 		susfs_kstat_post(nrval, combat, a, ret, &out);		\
 		return out;						\
 	}
+
 
 SUSFS_KSTAT_WRAPPER(kstat_wrap_nfstatat, kstat_orig_nfstatat, __NR_newfstatat, false)
 SUSFS_KSTAT_WRAPPER(kstat_wrap_fstat, kstat_orig_fstat, __NR_fstat, false)
@@ -1864,18 +1968,6 @@ static int susfs_kstat_resolve(const char *path, unsigned long *ino, dev_t *dev)
  */
 static int (*kstat_vfs_statfs_fn)(const struct path *path, struct kstatfs *buf);
 
-/* Upstream's DEFAULT_KSU_MNT_ID (susfs_def.h).  Its own kernel patch makes SUSFS's mount ids
- * allocate from this floor upward so "is this a KSU mount" is one comparison.  This module does not
- * patch the allocator, so on a stock Samsung kernel every id is below it and the walk below answers
- * "the mount itself" - the honest answer - while the code is what makes the day a KSU mount does
- * appear cost nothing but a reread.
- */
-#ifndef DEFAULT_KSU_MNT_ID
-#define DEFAULT_KSU_MNT_ID 2000000000
-#endif
-
-#define KSTAT_MNT_WALK_MAX	64
-
 /* The one indirect call into the kernel this file makes, in its own __nocfi noinline function: a
  * checked indirect call to a kernel symbol is a CFI panic rather than an error return, and
  * susfs_kstat_fill_from_path() must stay checkable.
@@ -1887,63 +1979,28 @@ static __nocfi noinline int kstat_statfs_snapshot(const struct path *path, struc
 	return kstat_vfs_statfs_fn(path, out);
 }
 
-/* Upstream's susfs_get_non_sus_mnt_id_from_mnt(): walk mnt_parent until a mount whose id is below
- * DEFAULT_KSU_MNT_ID.  Upstream holds lock_mount_hash() for the walk; that is a static inline over
- * mount_lock, a seqlock this module can only reach by name, so the walk here is pointer chasing
- * with a hop cap instead.  A mount's parent cannot be freed while the child exists, so the walk
- * cannot dereference freed memory; the cap turns a chain that somehow cycles into "the mount we
- * started from" instead of a hang.
- */
-static struct mount *kstat_non_sus_mount(struct mount *mnt)
-{
-	struct mount *cur = mnt;
-	int hops;
-
-	if (!cur)
-		return NULL;
-	if (READ_ONCE(cur->mnt_id) < DEFAULT_KSU_MNT_ID)
-		return cur;
-
-	for (hops = 0; hops < KSTAT_MNT_WALK_MAX; hops++) {
-		struct mount *parent = READ_ONCE(cur->mnt_parent);
-
-		if (!parent || parent == cur)
-			break;
-		if (READ_ONCE(parent->mnt_id) < DEFAULT_KSU_MNT_ID)
-			return parent;
-		cur = parent;
-	}
-	return mnt;
-}
 
 static void kstat_capture_mount(struct sus_kstat_entry *e, const struct path *p)
 {
-	struct mount *non_sus = kstat_non_sus_mount(real_mount(p->mnt));
+	struct mount *non_sus;
 	struct vfsmount *v;
 	struct path sp;
-	int mnt_id;
+	int mnt_id = 0;
 
 	e->spoofed_mnt_id = -1;
 	memset(&e->spoofed_kstatfs, 0, sizeof(e->spoofed_kstatfs));
-	/* stx_mnt_id has to name a line mountinfo still prints.  Reading it straight off
-	 * real_mount(p->mnt) only works where that container is the one the mount table
-	 * lists; on a Samsung kernel the path's vfsmount is a separate object and the
-	 * container's id reads 0, which names no mount at all (mountinfo starts at 1).
-	 * The namespace list knows the mount, so ask it first and keep the container as
-	 * the fallback for kernels that do not split the two.
+	/* path->mnt is a KDP shadow on 5.15/6.1 and embedded elsewhere; the namespace
+	 * lookup resolves both.  p's reference keeps the mount and its ancestors alive.
 	 */
-	mnt_id = sus_mount_mnt_id_for_live(p->mnt);
-	if (mnt_id <= 0 && non_sus)
-		mnt_id = (int)READ_ONCE(non_sus->mnt_id);
-	if (mnt_id > 0)
-		e->spoofed_mnt_id = mnt_id;
+	non_sus = sus_mount_non_sus_mount_for_live(p->mnt, &mnt_id);
 	if (!non_sus)
 		return;
+	if (mnt_id > 0)
+		e->spoofed_mnt_id = mnt_id;
 
-	v = &non_sus->mnt;
-	if (!v->mnt_root || IS_ERR(v->mnt_root))
+	v = sus_mount_live_mnt(non_sus);
+	if (!v || !v->mnt_root || IS_ERR(v->mnt_root) || !READ_ONCE(v->mnt_sb))
 		return;
-
 	sp.mnt = v;
 	sp.dentry = dget(v->mnt_root);
 	(void)mntget(v);
@@ -2781,11 +2838,11 @@ static int kstat_proc_show(struct seq_file *m, void *v)
 			seq_printf(m,
 				   "stat nr %-16s (%ld): ok=%d rw=%d | err=%d nobuf=%d empty=%d gate=%d lookup=%d noflag=%d uacc=%d narrow=%d\n",
 				   kstat_nr_table[i].name, kstat_nr_table[i].nr,
-				   atomic_read(&c->calls), atomic_read(&c->rewrite),
-				   atomic_read(&c->ret_err), atomic_read(&c->no_buf),
-				   atomic_read(&c->miss_empty), atomic_read(&c->miss_gate),
-				   atomic_read(&c->miss_lookup), atomic_read(&c->match_noflag),
-				   atomic_read(&c->uaccess), atomic_read(&c->narrow));
+				   (int)kstat_cnt_read(c, KSTAT_CNT_calls), (int)kstat_cnt_read(c, KSTAT_CNT_rewrite),
+				   (int)kstat_cnt_read(c, KSTAT_CNT_ret_err), (int)kstat_cnt_read(c, KSTAT_CNT_no_buf),
+				   (int)kstat_cnt_read(c, KSTAT_CNT_miss_empty), (int)kstat_cnt_read(c, KSTAT_CNT_miss_gate),
+				   (int)kstat_cnt_read(c, KSTAT_CNT_miss_lookup), (int)kstat_cnt_read(c, KSTAT_CNT_match_noflag),
+				   (int)kstat_cnt_read(c, KSTAT_CNT_uaccess), (int)kstat_cnt_read(c, KSTAT_CNT_narrow));
 		}
 		seq_printf(m, "stat unlisted-nr hits=%d (stat-range numbers the dispatcher did not know: last %d seen: %ld %ld %ld %ld %ld %ld %ld %ld)\n",
 			   atomic_read(&n_kstat_unlisted), (int)KSTAT_UNLISTED_SEEN,
@@ -2824,7 +2881,7 @@ static ssize_t kstat_proc_write(struct file *file, const char __user *buf,
 		return -ENOENT;
 
 	if (len >= sizeof(cmd))
-		len = sizeof(cmd) - 1;
+		return -EINVAL;
 	if (copy_from_user(cmd, buf, len))
 		return -EFAULT;
 	cmd[len] = 0;

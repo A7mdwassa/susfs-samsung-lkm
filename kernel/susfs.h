@@ -5,6 +5,7 @@
 #include <linux/string.h>
 #include <linux/err.h>	/* IS_ERR */
 #include <linux/mm.h>	/* PAGE_SIZE */
+#include <linux/percpu.h>	/* per-CPU diagnostic counters */
 
 struct inode;
 struct path;
@@ -58,6 +59,17 @@ static inline bool susfs_ptr_plausible(const void *p)
 static inline bool susfs_abi_path_ok(const char *field, size_t size)
 {
 	return strnlen(field, size) < size;
+}
+
+/* Sum a per-CPU diagnostic counter; a concurrent read may trail the increments. */
+static inline u64 susfs_pcpu_sum_u64(u64 __percpu *p)
+{
+	u64 sum = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		sum += *per_cpu_ptr(p, cpu);
+	return sum;
 }
 
 /*

@@ -448,10 +448,8 @@ static int reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 	 *    This is how a handler that is only an observer behaves, and it keeps the module
 	 *    usable by any manager: no kernel patch line, no ksud change.
 	 */
-	if (susfs_kp_skip_syscall(regs)) {
-		regs->regs[0] = 0;
+	if (susfs_kp_skip_syscall(regs, 0))
 		return 1;
-	}
 
 	if (!sc_no_resume_logged) {
 		sc_no_resume_logged = true;

@@ -65,6 +65,8 @@ struct sd_buf {
 	int				count;
 	int				error;
 	bool				compat;
+	u64				s_dev;	/* sb dev of the listing's directory (dirent identity) */
+	const struct file_system_type *s_type;	/* its fs type: self-protect cross-instance tier */
 };
 
 static int (*sd_iterate_dir)(struct file *, struct dir_context *);
@@ -74,16 +76,16 @@ static bool sd_armed;
 static bool prefilter = true;
 module_param(prefilter, bool, 0644);
 
-static atomic_t n_sd_calls = ATOMIC_INIT(0);
-static atomic_t n_sd_hidden = ATOMIC_INIT(0);
+static DEFINE_PER_CPU(u64, n_sd_calls);
+static DEFINE_PER_CPU(u64, n_sd_hidden);
 
 /* The prefilter, not the post-hoc filter, is what answers a listing on these kernels, so
  * these are the counts that say whether it ran and what it dropped.
  */
 void susfs_sus_dirent_stats(int *calls, int *hidden)
 {
-	*calls = atomic_read(&n_sd_calls);
-	*hidden = atomic_read(&n_sd_hidden);
+	*calls = (int)susfs_pcpu_sum_u64(&n_sd_calls);
+	*hidden = (int)susfs_pcpu_sum_u64(&n_sd_hidden);
 }
 
 /* fs/readdir.c's verify_dirent_name(), which is static there - both halves of it: the length bound
@@ -118,8 +120,8 @@ static SD_RET sd_filldir(struct dir_context *ctx, const char *name, int namlen,
 	if (namlen > 0 && namlen <= NAME_MAX) {
 		memcpy(nbuf, name, namlen);
 		nbuf[namlen] = 0;
-		if (sus_path_dirent_hidden(ino, nbuf)) {
-			atomic_inc(&n_sd_hidden);
+		if (sus_path_dirent_hidden(buf->s_dev, buf->s_type, ino, nbuf)) {
+			this_cpu_inc(n_sd_hidden);
 			return SD_GO;
 		}
 	}
@@ -211,8 +213,12 @@ __nocfi bool susfs_dirent_prefilter(const struct pt_regs *regs, long *out,
 
 	if (!READ_ONCE(prefilter) || !sd_armed || !sd_iterate_dir || !sd_fget)
 		return false;
+	/* No rule at all: let the kernel's own getdents64 run.  The tail filter still counts
+	 * n_dirent_no_rule[lay] and returns the syscall's answer unchanged. */
+	if (!sus_path_dirent_rules_present())
+		return false;
 
-	atomic_inc(&n_sd_calls);
+	this_cpu_inc(n_sd_calls);
 	buf.ctx.actor = sd_filldir;
 	buf.ctx.pos = 0;
 	buf.current_dir = (void __user *)regs->regs[1];
@@ -234,6 +240,8 @@ __nocfi bool susfs_dirent_prefilter(const struct pt_regs *regs, long *out,
 		*out = -EBADF;
 		return true;
 	}
+	buf.s_dev = (u64)f->f_path.dentry->d_sb->s_dev;
+	buf.s_type = f->f_path.dentry->d_sb->s_type;
 
 	/* What fdget_pos() does for the real syscall.  Without it two threads reading one
 	 * shared fd both start from the same f_pos and the listing repeats itself - measured
@@ -292,5 +300,5 @@ void susfs_sus_dirent_exit(void)
 {
 	sd_armed = false;
 	SUSFS_LOGI("sus_dirent: calls=%d hidden=%d\n",
-		   atomic_read(&n_sd_calls), atomic_read(&n_sd_hidden));
+		   (int)susfs_pcpu_sum_u64(&n_sd_calls), (int)susfs_pcpu_sum_u64(&n_sd_hidden));
 }

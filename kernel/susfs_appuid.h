@@ -162,8 +162,8 @@ void susfs_appuid_release(struct susfs_uid_filter *f);
 
 /* Upstream susfs_is_uid_allowed_for_sus_path() answers "allowed" for every uid above the app range
  * and "not allowed" for the shared system/oem ids below it (20000-89999), which are then hidden
- * like an app the list does not name.  90000 is the number upstream tests, and the isolated ids
- * (99000-99999) are the ones that actually reach it.
+ * like an app the list does not name.  The cutoff is 90000: every isolated id - app_zygote
+ * 90000..98999 and the standard isolated 99000..99999 - is outside the allow list.
  */
 #define SUSFS_UID_FILTER_ISOLATED_FROM	90000
 

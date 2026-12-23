@@ -5,6 +5,8 @@
 #include <linux/types.h>
 #include <linux/ptrace.h>
 
+struct file_system_type;
+
 /* The two AArch32 listing numbers, and they live here rather than in sus_path.c because the
  * sys_call_table entries that drive the filter (susfs_kstat.c) have to name them as well: a
  * second copy of "141" in another file is a number nobody would notice drifting.  Native
@@ -23,10 +25,12 @@
  */
 int sus_path_dirent_layout_id(long syscall_nr, bool compat);
 
-long sus_path_dirent_filter(int lay_id, unsigned long buf, long ret);
+long sus_path_dirent_filter(int lay_id, unsigned long buf, long ret, u64 s_dev,
+			    const struct file_system_type *s_type);
 
 /* Pre-emission dirent filter (sus_dirent.c): a hidden name is never written to the caller. */
-bool sus_path_dirent_hidden(u64 ino, const char *name);
+bool sus_path_dirent_hidden(u64 s_dev, const struct file_system_type *s_type, u64 ino, const char *name);
+bool sus_path_dirent_rules_present(void);
 __nocfi bool susfs_dirent_prefilter(const struct pt_regs *regs, long *out,
 					bool compat);
 /* How many listings the prefilter above answered and how many names it dropped: zero calls

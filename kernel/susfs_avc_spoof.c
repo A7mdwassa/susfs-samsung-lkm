@@ -51,7 +51,7 @@ static bool avc_registered;
  * This handler runs in interrupt context (no sleep), so it only rewrites the register.
  */
 static atomic_t avc_hit_count = ATOMIC_INIT(0);
-static atomic_t avc_enter_count = ATOMIC_INIT(0);
+static DEFINE_PER_CPU(u64, avc_enter_count);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
 #define AVC_SSID_REG	0
@@ -65,7 +65,7 @@ static int avc_audit_post_pre(struct kprobe *kp, struct pt_regs *regs)
 {
 	bool hit = false;
 
-	atomic_inc(&avc_enter_count);
+	this_cpu_inc(avc_enter_count);
 
 	/* Either sid unresolved means no spoofing at all: a 0 must not match (it is a real sid
 	 * value here), and writing 0 over a real one makes security_sid_to_context() fail, so
@@ -107,6 +107,10 @@ static struct kprobe kp_avc = {
  * same shape sus_mount_ctl_lock and or_lock were added for.
  */
 static DEFINE_MUTEX(avc_ctl_lock);
+
+/* Serialises the check-and-switch sequence (flag + register/unregister + flag) between the proc
+ * node and the supercall; avc_ctl_lock only protects the probe arm/disarm itself. */
+static DEFINE_MUTEX(avc_switch_lock);
 
 /* Set by susfs_avc_spoof_exit() while it holds the lock; registration refuses afterwards.  The
  * /proc node holds no module reference, so a write already inside avc_proc_write() can reach
@@ -185,8 +189,8 @@ static void avc_unregister(void)
 static int avc_proc_show(struct seq_file *m, void *v)
 {
 	seq_printf(m, "%d (su_sid=%u priv_app_sid=%u enter=%d hits=%d)\n",
-		   avc_spoof_enabled ? 1 : 0, avc_su_sid, avc_priv_app_sid,
-		   atomic_read(&avc_enter_count), atomic_read(&avc_hit_count));
+		   READ_ONCE(avc_spoof_enabled) ? 1 : 0, avc_su_sid, avc_priv_app_sid,
+		   (int)susfs_pcpu_sum_u64(&avc_enter_count), atomic_read(&avc_hit_count));
 	return 0;
 }
 
@@ -208,14 +212,18 @@ static ssize_t avc_proc_write(struct file *file, const char __user *buf,
 		return -EFAULT;
 
 	if (c == '1') {
-		if (!avc_spoof_enabled) {
+		mutex_lock(&avc_switch_lock);
+		if (!READ_ONCE(avc_spoof_enabled)) {
 			rc = avc_register();
 			if (!rc)
-				avc_spoof_enabled = true;
+				WRITE_ONCE(avc_spoof_enabled, true);
 		}
+		mutex_unlock(&avc_switch_lock);
 	} else if (c == '0') {
+		mutex_lock(&avc_switch_lock);
 		avc_unregister();
-		avc_spoof_enabled = false;
+		WRITE_ONCE(avc_spoof_enabled, false);
+		mutex_unlock(&avc_switch_lock);
 	} else {
 		/* Only '0' and '1' are the protocol. */
 		return -EINVAL;
@@ -288,7 +296,7 @@ void susfs_avc_spoof_exit(void)
 	avc_unregister_locked();
 	mutex_unlock(&avc_ctl_lock);
 
-	avc_spoof_enabled = false;
+	WRITE_ONCE(avc_spoof_enabled, false);
 	if (avc_proc_entry) {
 		proc_remove(avc_proc_entry);
 		avc_proc_entry = NULL;
@@ -296,34 +304,37 @@ void susfs_avc_spoof_exit(void)
 }
 
 /* supercall: CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING */
+static void avc_supercall_reply(void __user **arg, int err)
+{
+	if (copy_to_user(&((struct st_susfs_avc_log_spoofing __user *)*arg)->err,
+			 &err, sizeof(err)))
+		pr_warn("avc supercall copy_to_user failed\n");
+}
+
 void susfs_avc_spoof_supercall(void __user **arg)
 {
 	struct st_susfs_avc_log_spoofing info = {0};
 
 	if (copy_from_user(&info, (void __user *)*arg, sizeof(info))) {
-		info.err = -EFAULT;
-		goto out;
+		avc_supercall_reply(arg, -EFAULT);
+		return;
 	}
-
+	mutex_lock(&avc_switch_lock);
 	if (info.enabled) {
-		if (!avc_spoof_enabled) {
-			int rc = avc_register();
-
-			if (rc) {
-				info.err = rc;
-				goto out;
-			}
-			avc_spoof_enabled = true;
+		if (!READ_ONCE(avc_spoof_enabled)) {
+			info.err = avc_register();
+			if (!info.err)
+				WRITE_ONCE(avc_spoof_enabled, true);
 		}
 	} else {
 		avc_unregister();
-		avc_spoof_enabled = false;
+		WRITE_ONCE(avc_spoof_enabled, false);
 	}
-	info.err = 0;
+	mutex_unlock(&avc_switch_lock);
+	if (info.err) {
+		avc_supercall_reply(arg, info.err);
+		return;
+	}
 	SUSFS_LOGI("avc_spoof: %s (supercall)\n", info.enabled ? "enabled" : "disabled");
-out:
-	/* upstream writes back only ->err for input-type commands */
-	if (copy_to_user(&((struct st_susfs_avc_log_spoofing __user *)*arg)->err,
-			 &info.err, sizeof(info.err)))
-		pr_warn("avc supercall copy_to_user failed\n");
+	avc_supercall_reply(arg, 0);
 }

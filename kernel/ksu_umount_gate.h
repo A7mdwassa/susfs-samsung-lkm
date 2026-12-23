@@ -19,9 +19,12 @@ bool susfs_ksu_umount_ask(uid_t uid);
 /* Upstream's susfs_is_current_proc_umounted_app(): app uid AND KernelSU would umount for it.  The
  * uid half is upstream's literal 10000; the flag half is the predicate that flag is set from, so a
  * su-granted app, the manager and a profile with "umount modules" off are not hidden from.
+ *
+ * Cover both Android app_zygote isolated UIDs (FIRST_APP_ZYGOTE_ISOLATED_UID = 90000 ..
+ * LAST_APP_ZYGOTE_ISOLATED_UID = 98999) and standard isolated UIDs (99000 .. 99999).
  */
 #define SUSFS_PER_USER_RANGE		100000
-#define SUSFS_FIRST_ISOLATED_UID	99000
+#define SUSFS_FIRST_ISOLATED_UID	90000
 #define SUSFS_LAST_ISOLATED_UID		99999
 
 static inline bool susfs_uid_is_isolated(uid_t uid)
@@ -40,8 +43,11 @@ static inline bool susfs_is_current_proc_umounted_app(void)
 	if (READ_ONCE(susfs_ksu_umount_gate_off))
 		return true;	/* nothing resolved to ask: hide from app uids, as this module did before #34 */
 
-	/* KernelSU has no profile for an isolated uid, so asking it answers the global default; both
-	 * its kernel_umount.c:97 (`|| is_isolated_process`) and the SUSFS patch force umount for them.
+	/* Isolated processes have no package profile of their own.  KernelSU's own
+	 * is_isolated_process() (99000..99999) makes kernel_umount.c:97 force umount, and the SUSFS
+	 * patch sets the flag for them.  The wider range above also treats Android's app_zygote
+	 * isolates (90000..98998) this way; they have no profile either, so asking KernelSU would
+	 * only return the global default.
 	 */
 	if (susfs_uid_is_isolated(uid))
 		return true;
@@ -52,7 +58,9 @@ static inline bool susfs_is_current_proc_umounted_app(void)
 /* The uids KernelSU itself asks the umount question about - the gate at
  * kernel/feature/kernel_umount.c:93 of an unpatched KernelSU
  * (`is_appuid(new_uid) || new_uid == WEBVIEW_ZYGOTE_UID || is_isolated_process(new_uid)`, with
- * is_appuid()/is_isolated_process() and the range constants from kernel/policy/allowlist.h:8-13).
+ * is_appuid()/is_isolated_process() and the range constants from kernel/policy/allowlist.h:8-13),
+ * widened by our isolated range to include Android's app_zygote isolates (90000..98998); an
+ * unpatched KernelSU's is_isolated_process() alone only names 99000..99999.
  *
  * Deliberately the set KernelSU ASKS about, and not the set SUSFS's own TIF_PROC_UMOUNTED flag can
  * be set for: that flag is SUSFS's (kernel_patches/include/linux/susfs_def.h:64), and the patch
@@ -98,7 +106,8 @@ static inline bool susfs_is_current_proc_umounted(void)
 	if (READ_ONCE(susfs_ksu_umount_gate_off))
 		return false;
 	/* KernelSU forces isolated uids to umount (kernel_umount.c:97 `|| is_isolated_process`) and
-	 * the SUSFS patch sets TIF_PROC_UMOUNTED for them; the no-uid-half scheme must match.
+	 * the SUSFS patch sets TIF_PROC_UMOUNTED for them; the no-uid-half scheme must match.  The
+	 * 90000..98999 app_zygote isolates belong to the widened set for the same reason.
 	 */
 	if (susfs_uid_is_isolated(uid))
 		return true;

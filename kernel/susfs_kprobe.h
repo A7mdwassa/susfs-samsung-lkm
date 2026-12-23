@@ -64,7 +64,9 @@ static inline void susfs_krp_forget_addr(struct kretprobe *krp)
  * What a handler must not do is return through x30 directly.  Behind a paciasp/pacibsp that
  * register already holds a signed pointer, so a probe sitting at +4 - the only place an
  * indirect call target may carry one - fires with the signature already in place.  Handlers
- * therefore leave through susfs_kp_skip_call()/susfs_kp_skip_syscall() below.
+ * therefore leave through susfs_kp_skip_call()/susfs_kp_skip_syscall() below.  Both clear
+ * PSTATE.BTYPE: the target was reached through an indirect call, and an exception return that
+ * keeps BTYPE=call trips the BTI landing-pad check at the caller's return site.
  *
  * Neither helper arms anything: they fill kp->addr and leave registration to the caller, so every
  * site keeps the register-then-forget-on-failure shape it already had.
@@ -139,7 +141,35 @@ extern unsigned long susfs_skip_resume_pc;
 extern bool susfs_pac_strip_ok;
 
 /*
- * Take the call this probe sits in away and return to its caller.  False means no address
+ * Leave a skipped probe with @ret in x0, like the function had returned normally.
+ *
+ * Upstream 75eed1c: a function reached through an indirect call (m_show -> p->show) was entered
+ * with PSTATE.BTYPE=call.  Returning from the breakpoint with the saved LR in pc keeps that
+ * BTYPE, and on a BTI kernel the exception return then checks the return site as an indirect
+ * call target; the instruction after a call has no BTI landing pad, so the CPU raises
+ * "Oops - BTI" at m_show+0x34.  A real RET does not carry BTYPE, so clear the field before the
+ * exception return, exactly as if the target had returned normally.  BTYPE is bits [11:10] of
+ * PSTATE (PSR_BTYPE_MASK).  This is upstream's susfs_kprobe_skip() with the return address
+ * passed in, because the PAC path below may have a stripped x30 that is not a plain LR.
+ */
+static inline void susfs_kp_skip_to(struct pt_regs *regs, unsigned long pc,
+				    unsigned long ret)
+{
+#ifdef __aarch64__
+	regs->pstate &= ~(3UL << 10);
+#endif
+	regs->pc = pc;
+	regs->regs[0] = ret;
+}
+
+/* Upstream's susfs_kprobe_skip(): the caller's return address is the plain x30. */
+static inline void susfs_kprobe_skip(struct pt_regs *regs, unsigned long ret)
+{
+	susfs_kp_skip_to(regs, regs->regs[30], ret);
+}
+
+/*
+ * Take the call this probe sits in away and return @ret to its caller.  False means no address
  * could be vouched for, and the handler must then let the call run: skipping is a courtesy
  * that hides output, while a jump to an unverified value is an instruction abort under
  * panic_on_oops=1.
@@ -152,24 +182,24 @@ extern bool susfs_pac_strip_ok;
  * - so "the strip did not work" and "it was never signed" cannot be confused, and the
  * raw x30 is only used after that same test.
  */
-static inline bool susfs_kp_skip_call(struct pt_regs *regs)
+static inline bool susfs_kp_skip_call(struct pt_regs *regs, unsigned long ret)
 {
 	unsigned long lr = regs->regs[30];
 	unsigned long stripped;
 
 	if (kernel_text_address(lr)) {
-		regs->pc = lr;
+		susfs_kprobe_skip(regs, ret);
 		return true;
 	}
 	if (susfs_pac_strip_ok) {
 		stripped = susfs_arm64_pac_strip_key_a(lr, regs->sp);
 		if (kernel_text_address(stripped)) {
-			regs->pc = stripped;
+			susfs_kp_skip_to(regs, stripped, ret);
 			return true;
 		}
 		stripped = susfs_arm64_pac_strip_key_b(lr, regs->sp);
 		if (kernel_text_address(stripped)) {
-			regs->pc = stripped;
+			susfs_kp_skip_to(regs, stripped, ret);
 			return true;
 		}
 	}
@@ -183,11 +213,11 @@ static inline bool susfs_kp_skip_call(struct pt_regs *regs)
  * It still answers with a bool: a handler must not skip by accident when the constant is
  * missing, and susfs_supercall_init() refuses to arm in that case.
  */
-static inline bool susfs_kp_skip_syscall(struct pt_regs *regs)
+static inline bool susfs_kp_skip_syscall(struct pt_regs *regs, unsigned long ret)
 {
 	if (!susfs_skip_resume_pc)
 		return false;
-	regs->pc = susfs_skip_resume_pc;
+	susfs_kp_skip_to(regs, susfs_skip_resume_pc, ret);
 	return true;
 }
 

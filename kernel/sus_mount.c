@@ -12,8 +12,8 @@
  * static), so a mount also counts as ours by identity: (s_dev, root inode, path-shaped source).
  * The hide hooks accept either, and identity matches learn their id.
  *
- * Samsung KDP leaves the embedded struct mount's vfsmount zeroed; every reader must go through
- * sus_mount_live_mnt().
+ * Samsung KDP on 5.15/6.1 hands out a shadow vfsmount, not the embedded copy; 6.6/6.12 use
+ * the embedded one.  Every reader goes through sus_mount_live_mnt().
  *
  * Degradation: without mnt_id_ida/ida_alloc_range/ida_free nothing is marked and each missing
  * symbol is named in a pr_warn.  Blind spots: overlayfs mounts on /system, and namespaces cloned
@@ -213,62 +213,55 @@ struct vfsmount *sus_mount_live_mnt(struct mount *m)
 	return &m->mnt;
 }
 
-/* The id a path's mount has in the mount table.
- *
- * mnt_id lives on the struct mount, but a path does not always point at the
- * vfsmount embedded in it: measured on a Samsung 5.15 device, the mount a path
- * resolves to is a separate vfsmount and the embedded copy inside struct mount is
- * never initialised, so real_mount(path.mnt) is not the object the mount table
- * lists and its mnt_id reads 0.  The namespace list does hold the mount itself,
- * so match the live pointer against sus_mount_live_mnt() of every entry and read
- * the id from the match - the nearest ancestor below the KSU range, which is the
- * id that mount had before KernelSU took it over.
- *
- * Runs under the iterator's lock (a spinlock below 6.12), so it allocates nothing
- * and does not sleep.  Returns 0 when the mount is not on this namespace's list;
- * the caller then leaves the kernel's own answer alone.
+/* First mount on @mnt's parent chain outside the KSU-id range.  Ancestors of a
+ * referenced child mount stay alive; the hop cap makes a malformed chain stop at
+ * its current node.
  */
-int sus_mount_mnt_id_for_live(const struct vfsmount *live)
+static struct mount *sus_mount_non_sus_ancestor(struct mount *mnt)
+{
+	int hops;
+
+	for (hops = 0; mnt && hops < SUS_MOUNT_MNT_ID_WALK_MAX; hops++) {
+		struct mount *parent = READ_ONCE(mnt->mnt_parent);
+
+		if ((unsigned int)READ_ONCE(mnt->mnt_id) < SUS_MOUNT_KSU_ID_MIN ||
+		    !parent || parent == mnt)
+			break;
+		mnt = parent;
+	}
+	return mnt;
+}
+
+/* Find the namespace entry whose live vfsmount is @live and return its nearest
+ * non-KSU ancestor with that mount's id.  The caller holds a reference to @live
+ * (a struct path), which keeps the returned mount and its ancestors alive.
+ * 5.15/6.1 use a KDP shadow vfsmount; 6.6/6.12 use the embedded one, both
+ * matched through sus_mount_live_mnt() rather than real_mount(live).
+ */
+struct mount *sus_mount_non_sus_mount_for_live(const struct vfsmount *live, int *mnt_id)
 {
 	struct mnt_namespace *ns;
 	struct sus_mount_ns_iter *iter;
-	struct mount *r;
-	int id = 0;
+	struct mount *r, *found = NULL;
 
+	if (mnt_id)
+		*mnt_id = 0;
 	if (!live || !current->nsproxy || !current->nsproxy->mnt_ns)
-		return 0;
+		return NULL;
 	ns = current->nsproxy->mnt_ns;
 	iter = sus_mount_ns_iter_begin(ns);
 	if (!iter)
-		return 0;
+		return NULL;
 	while ((r = sus_mount_ns_iter_next(iter))) {
-		struct mount *cur;
-		int hops;
-
 		if (sus_mount_live_mnt(r) != live)
 			continue;
-		/* The ancestors are entries of the same list, so the iterator keeps the
-		 * whole chain alive for as long as it holds the lock.
-		 */
-		cur = r;
-		for (hops = 0; hops < SUS_MOUNT_MNT_ID_WALK_MAX; hops++) {
-			struct mount *parent;
-			unsigned int id_now;
-
-			id_now = (unsigned int)READ_ONCE(cur->mnt_id);
-			if (id_now > 0 && id_now < SUS_MOUNT_KSU_ID_MIN) {
-				id = (int)id_now;
-				break;
-			}
-			parent = READ_ONCE(cur->mnt_parent);
-			if (!parent || parent == cur)
-				break;
-			cur = parent;
-		}
+		found = sus_mount_non_sus_ancestor(r);
+		if (found && mnt_id)
+			*mnt_id = (int)READ_ONCE(found->mnt_id);
 		break;
 	}
 	sus_mount_ns_iter_end(iter);
-	return id;
+	return found;
 }
 
 
@@ -414,9 +407,7 @@ static atomic_t n_statx_rewrites = ATOMIC_INIT(0);
  */
 static int sus_mount_shown_id(struct mount *mnt)
 {
-	while (mnt && mnt->mnt_parent && mnt != mnt->mnt_parent &&
-           (unsigned int)mnt->mnt_id >= SUS_MOUNT_KSU_ID_MIN)
-		mnt = mnt->mnt_parent;
+	mnt = sus_mount_non_sus_ancestor(mnt);
 	return mnt ? mnt->mnt_id : 0;
 }
 
@@ -1283,14 +1274,14 @@ static int sus_mount_show_pre(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 	sus_mount_note_id(r);
 	atomic_inc(&n_ident_hits);
-	if (!susfs_kp_skip_call(regs))
-		return 0;   /* skip this mount line */
 	/* These show_* callbacks return int and x0 still holds seq_file*.
 	 * seq_read() treats a negative return as a hard error, so a stray high
 	 * bit here would break the whole read; upstream's equivalent site
-	 * explicitly returns 0.
+	 * explicitly returns 0.  The helper also clears PSTATE.BTYPE (the show
+	 * callback was reached through seq_operations.show).
 	 */
-	regs->regs[0] = 0;
+	if (!susfs_kp_skip_call(regs, 0))
+		return 0;   /* skip this mount line */
 	return 1;
 }
 

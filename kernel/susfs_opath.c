@@ -197,7 +197,7 @@ static void opath_drop_taken(struct file *file)
 /* What the layer did, not what it is configured to do: a wrapper that never runs and one that
  * runs and matches nothing look identical from the outside, and only these separate them.
  */
-static atomic_t n_opath_seen = ATOMIC_INIT(0);	/* wrapper calls, hidden or not */
+static DEFINE_PER_CPU(u64, n_opath_seen);	/* wrapper calls, hidden or not */
 static atomic_t n_opath_opath = ATOMIC_INIT(0);	/* of those, the O_PATH ones */
 static atomic_t n_opath_hidden = ATOMIC_INIT(0);	/* of those, sus_path said hidden */
 static atomic_t n_opath_deny = ATOMIC_INIT(0);	/* of those, the fd was taken away */
@@ -366,7 +366,7 @@ __nocfi long susfs_opath_post_fd(long ret)
 									\
 		if (!orig)						\
 			return -ENOSYS;					\
-		atomic_inc(&n_opath_seen);				\
+		this_cpu_inc(n_opath_seen);				\
 		/* open_redirect's name layer is asked first, and gets the same five entries: a	\
 		 * syscall entry can have only one wrapper, so it registers a hook instead of	\
 		 * installing its own.  When it redirects, the original syscall is not called at	\
@@ -583,7 +583,7 @@ static int opath_proc_show(struct seq_file *m, void *v)
 	 * was not taken away.
 	 */
 	seq_printf(m, "seen=%d opath=%d hidden=%d deny=%d err=%d (opath_test=%d opath_dump=%d)\n",
-		   atomic_read(&n_opath_seen), atomic_read(&n_opath_opath),
+		   (int)susfs_pcpu_sum_u64(&n_opath_seen), atomic_read(&n_opath_opath),
 		   atomic_read(&n_opath_hidden), atomic_read(&n_opath_deny),
 		   atomic_read(&n_opath_err), opath_test, opath_dump);
 	return 0;
@@ -758,7 +758,7 @@ void susfs_opath_exit(void)
 	}
 
 	SUSFS_LOGI("opath disarmed: seen=%d opath=%d hidden=%d deny=%d err=%d\n",
-		atomic_read(&n_opath_seen), atomic_read(&n_opath_opath),
+		(int)susfs_pcpu_sum_u64(&n_opath_seen), atomic_read(&n_opath_opath),
 		atomic_read(&n_opath_hidden), atomic_read(&n_opath_deny),
 		atomic_read(&n_opath_err));
 }

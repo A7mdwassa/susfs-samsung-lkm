@@ -349,7 +349,7 @@ static struct susfs_layer {
 	 * text is gone would call into freed code on the next module load.
 	 */
 	{ "ksu_umount_gate", susfs_ksu_umount_gate_init,	susfs_ksu_umount_gate_exit, false, false, -1 },
-	{ "ksu_allow_gate",	susfs_ksu_allow_gate_init,	NULL,			false, false, -1 },
+	{ "ksu_allow_gate",	susfs_ksu_allow_gate_init,	susfs_ksu_allow_gate_exit, false, false, -1 },
 	/* FATAL: every LSM layer below (sus_path first) inserts through this file's table hooks.
 	 * A module that loads without it would accept rules no LSM layer can apply - the same
 	 * "loaded but inert" shape fp_hook is fatal for.  ksu_lsm_hook_init() itself only
@@ -973,6 +973,8 @@ static int __init susfs_init(void)
 		ret = susfs_load_layer(susfs_load_plan[i].id, susfs_load_plan[i].fatal);
 		if (ret) {
 			susfs_layers_down(SUSFS_L_COUNT - 1);
+			hk_exit();
+			hk_exit_block();
 			return ret;
 		}
 	}
@@ -1034,6 +1036,9 @@ static void __exit susfs_exit(void)
 	 * takes that hook out.  This only frees what is left.
 	 */
 	hk_exit();
+	/* An inline hook whose entry could not be restored stays pending; refuse to let the module text
+	 * go away while a kernel branch still reaches it. */
+	hk_exit_block();
 	SUSFS_LOGI("susfs_samsung_lkm: exit\n");
 }
 

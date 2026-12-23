@@ -1267,14 +1267,14 @@ static int ksu_lsm_hook_insert_scall(struct ksu_lsm_hook *hook)
  * -> security_inode_permission(), and inode_permission is one of the members this carrier
  * sits on.  Nothing is created or written; the walk's result is discarded.
  */
-static atomic_t ksu_lsm_hits = ATOMIC_INIT(0);
+static DEFINE_PER_CPU(u64, ksu_lsm_hits);
 #if SUSFS_SAMSUNG_NO_PATCH_TEXT
 static int ksu_lsm_selfcheck_state = -2;	/* -2 not asked, -1 no answer, 0 silent, 1 fires */
 #endif
 
 unsigned int ksu_lsm_hit_count(void)
 {
-	return (unsigned int)atomic_read(&ksu_lsm_hits);
+	return (unsigned int)susfs_pcpu_sum_u64(&ksu_lsm_hits);
 }
 
 int ksu_lsm_selfcheck(void)
@@ -1353,18 +1353,19 @@ static int susfs_lsm_kprobe_pre(struct kprobe *p, struct pt_regs *regs)
 	/* Counted inside the carrier: this is a call the kernel really made, which is what
 	 * separates it from a probe that merely registered.
 	 */
-	atomic_inc(&ksu_lsm_hits);
+	this_cpu_inc(ksu_lsm_hits);
 	ret = hook->kprobe_fn(hook, regs);
 
 	if (!ret)
 		return 0;
 
 	/* Skip first: when no address can be vouched for the probe must not take the call
-	 * away, and x0 has to stay untouched for the real handler.
+	 * away, and x0 has to stay untouched for the real handler.  The helper also clears
+	 * PSTATE.BTYPE and puts @ret in x0: the dispatcher reached this LSM hook through an
+	 * indirect call, so returning to the caller with BTYPE=call would trip BTI.
 	 */
-	if (!susfs_kp_skip_call(regs))      /* return to the caller at once */
+	if (!susfs_kp_skip_call(regs, (unsigned long)ret))      /* return to the caller at once */
 		return 0;
-	regs->regs[0] = (unsigned long)ret;              /* arm64 return value is x0 */
 	return 1;
 }
 

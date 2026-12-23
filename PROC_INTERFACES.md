@@ -389,7 +389,7 @@ echo clear               > /proc/susfs_path     # 清掉所有**普通**规则
 
 ### C.11 `/proc/susfs_map`
 
-按 **inode** 隐藏，不是按路径——这是 `sus_path` 的补充：路径改名、硬链接、`/proc/self/fd` 都绕不过它。
+按 **inode** 隐藏，不是按路径——这是 `sus_path` 的补充：路径改名、硬链接、`/proc/self/fd` 都绕不过它（zygote 类进程的 fd 链接除外，见下）。
 
 规则表存 `(ino, dev)` 对，容量 **64** 条（`SUS_MAP_MAX`）。登记之后，该 inode 的整个 vma 从这些地方消失：
 
@@ -397,6 +397,7 @@ echo clear               > /proc/susfs_path     # 清掉所有**普通**规则
 - `/proc/<pid>/smaps_rollup` 与 `/proc/<pid>/pagemap`：那段 walk 被跳过。
 - `/proc/<pid>/mem` 与 `process_vm_readv()`：从这段区间里搬不到一个字节（底层的 `get_user_pages_remote` 被短路）。
 - `/proc/<pid>/map_files/<start>-<end>`：符号链接还在，解析它答 `ENOENT`。
+- `/proc/<pid>/fd/<n>`：符号链接还在，解析它（readlink）命中规则时答 `ENOENT`；comm 以 `_zygote` 结尾，或以 `zygote`/`usap` 开头，或等于 `main` 的进程（Android zygote 的 `FileDescriptorTable::ReopenOrDetach()` 要用这些链接）不受这一条约束。
 
 **读**：第一行 `rules: 已用/容量`，之后每条规则一行；空表只有第一行。
 

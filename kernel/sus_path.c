@@ -3,10 +3,12 @@
  * sus_path.c - hide registered inodes from path lookup and getdents64.
  *
  * The in-tree patch does this inside fs/namei.c and filldir64(), neither of which
- * an LKM can reach; the getdents64 buffer is rewritten on return instead (matched
- * by ino+name, a dirent has no dev), and two LSM hooks answer ENOENT.  Matching is
- * exact inode identity; the upstream app-only gate is kept (hide_from_apps=0 turns
- * it off for a root shell).
+ * an LKM can reach; the getdents64 path is pre-filtered with the listing's s_dev (the
+ * pre-emitter gets it off the file) and the buffer is rewritten on return instead,
+ * while two LSM hooks answer ENOENT.  Matching is exact inode identity plus that
+ * (s_dev, ino, name) dirent key; the upstream app-only gate is kept (hide_from_apps=0
+ * turns it off for a root shell).  Rule lookups go through the bucket indexes below
+ * (the linear scans remain only as the optional index_check reference).
  */
 #include <linux/module.h>
 #include <linux/delay.h>	/* ndelay, for the timing cover */
@@ -96,8 +98,9 @@ struct linux_dirent64 {
 /* One registered path, kept for two independent mechanisms: the dirent filter hides
  * the entry (dev+ino+name) on every listing ABI this kernel reaches, and the LSM
  * hooks reject path-based access by the ihold'ed inode pointer - what upstream's
- * AS_FLAGS_SUS_PATH inode flag achieves.  dev is diagnostics only: the dirent filter
- * never sees the listing's fd or superblock.
+ * AS_FLAGS_SUS_PATH inode flag achieves.  The dirent key includes dev: the pre-emitter reads
+ * it from the listing file's superblock (and the post-hoc fallback from the same fd), so two
+ * filesystems with the same (ino, name) no longer collide.
  */
 struct sus_path_entry {
 	struct list_head list;
@@ -130,7 +133,207 @@ struct sus_path_entry {
 	bool self_protect;
 	/* Pre-relax mode, 0 = this rule did not touch it (sus_path_relax_mode()). */
 	umode_t orig_mode;
+	/* Rule-index links; all five are manipulated under sus_path_lock only.  An entry links
+	 * into the buckets its current fields can match: ino_node once resolved, devino_node /
+	 * dirent_node whenever ino is non-zero, typino_node for a self-protect entry with an
+	 * inode, path_node while still pending.  sus_path_index_add()/del() own the pair.
+	 */
+	struct hlist_node ino_node;
+	struct hlist_node devino_node;
+	struct hlist_node typino_node;
+	struct hlist_node dirent_node;
+	struct hlist_node path_node;
 };
+
+static LIST_HEAD(sus_path_list);
+
+/* ---- rule lookup indexes ----
+ *
+ * sus_path_rule_facts_inode() is called by every inode_permission/getattr/readlink/name-op,
+ * sus_path_rule_facts_dirent() by every directory entry, and sus_path_rule_match() by the
+ * create gate.  Scanning the whole 8192-entry list under sus_path_lock in each of those was the
+ * dominant cost once rules exist: measured with 2059 rules in the 6.6 rig, stat was 4.16x and
+ * a full /proc listing 7.45x slower than the self-protect-only state.  These fixed bucket arrays
+ * keep the same rule set and the same facts algorithm; each lookup only walks the chain whose
+ * key the old loop compared.  sus_path_lock still serialises readers and writers - no RCU and no
+ * lifetime change for struct sus_path_entry.
+ *
+ * Keys mirror the old loops exactly:
+ *   ino    : e->inode (pointer match; identity=false in facts)
+ *   devino : (e->dev, e->ino) (identity match; skipped when the pointer matched)
+ *   typino : (s_type, e->ino) for self_protect entries with an inode (old else-if fallback)
+ *   dirent : (e->dev, e->ino, name) (the post-B1 dirent key; ino-only when s_dev is unknown)
+ *   path   : e->path for pending entries (the create gate's !ino / !s_dev branch)
+ */
+#define SUS_PATH_INDEX_BUCKETS 4096u
+#define SUS_PATH_INDEX_MASK (SUS_PATH_INDEX_BUCKETS - 1u)
+static struct hlist_head sus_path_ino_buckets[SUS_PATH_INDEX_BUCKETS];
+static struct hlist_head sus_path_devino_buckets[SUS_PATH_INDEX_BUCKETS];
+static struct hlist_head sus_path_typino_buckets[SUS_PATH_INDEX_BUCKETS];
+static struct hlist_head sus_path_dirent_buckets[SUS_PATH_INDEX_BUCKETS];
+static struct hlist_head sus_path_path_buckets[SUS_PATH_INDEX_BUCKETS];
+
+/* Optional correctness check: every lookup also runs the old full list walk and reports a
+ * mismatch.  Read-only at runtime, default off (the linear scan is exactly what this index
+ * exists to remove).
+ */
+static bool sus_path_index_check;
+module_param_named(index_check, sus_path_index_check, bool, 0644);
+
+static u64 sus_path_index_mix(u64 x)
+{
+	x += 0x9e3779b97f4a7c15ULL;
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+	return x ^ (x >> 31);
+}
+
+static u32 sus_path_index_hash_str(const char *s)
+{
+	u64 h = 0xcbf29ce484222325ULL;
+
+	while (*s) {
+		h ^= (unsigned char)*s++;
+		h *= 0x100000001b3ULL;
+	}
+	return (u32)sus_path_index_mix(h);
+}
+
+static u32 sus_path_index_hash_ino(const struct inode *inode)
+{
+	return (u32)(sus_path_index_mix((u64)(unsigned long)inode) & SUS_PATH_INDEX_MASK);
+}
+
+static u32 sus_path_index_hash_devino(u64 dev, u64 ino)
+{
+	return (u32)(sus_path_index_mix(dev ^ sus_path_index_mix(ino)) & SUS_PATH_INDEX_MASK);
+}
+
+static u32 sus_path_index_hash_typino(const void *type, u64 ino)
+{
+	return (u32)(sus_path_index_mix((u64)(unsigned long)type ^ sus_path_index_mix(ino)) &
+		     SUS_PATH_INDEX_MASK);
+}
+
+static u32 sus_path_index_hash_dirent(u64 s_dev, u64 ino, const char *name)
+{
+	return (u32)(sus_path_index_mix(s_dev ^ sus_path_index_mix(ino) ^
+					 (sus_path_index_mix(sus_path_index_hash_str(name)) << 1)) &
+		     SUS_PATH_INDEX_MASK);
+}
+
+static u32 sus_path_index_hash_path(const char *path)
+{
+	return sus_path_index_hash_str(path) & SUS_PATH_INDEX_MASK;
+}
+
+static void sus_path_index_del(struct sus_path_entry *e)
+{
+	if (!hlist_unhashed(&e->ino_node))
+		hlist_del_init(&e->ino_node);
+	if (!hlist_unhashed(&e->devino_node))
+		hlist_del_init(&e->devino_node);
+	if (!hlist_unhashed(&e->typino_node))
+		hlist_del_init(&e->typino_node);
+	if (!hlist_unhashed(&e->dirent_node))
+		hlist_del_init(&e->dirent_node);
+	if (!hlist_unhashed(&e->path_node))
+		hlist_del_init(&e->path_node);
+}
+
+static void sus_path_index_add(struct sus_path_entry *e)
+{
+	if (!hlist_unhashed(&e->ino_node) || !hlist_unhashed(&e->devino_node) ||
+	    !hlist_unhashed(&e->typino_node) || !hlist_unhashed(&e->dirent_node) ||
+	    !hlist_unhashed(&e->path_node)) {
+		WARN_ONCE(1, "sus_path: entry already indexed (inode=%px)\n", e->inode);
+		return;
+	}
+	if (e->inode)
+		hlist_add_head(&e->ino_node, &sus_path_ino_buckets[sus_path_index_hash_ino(e->inode)]);
+	if (e->ino) {
+		hlist_add_head(&e->devino_node,
+			       &sus_path_devino_buckets[sus_path_index_hash_devino(e->dev, e->ino)]);
+		hlist_add_head(&e->dirent_node,
+			       &sus_path_dirent_buckets[sus_path_index_hash_dirent(e->dev, e->ino, e->name)]);
+		if (e->self_protect && e->inode && e->inode->i_sb && e->inode->i_sb->s_type)
+			hlist_add_head(&e->typino_node,
+				       &sus_path_typino_buckets[sus_path_index_hash_typino(e->inode->i_sb->s_type, e->ino)]);
+	}
+	if (!e->inode && e->path[0])
+		hlist_add_head(&e->path_node, &sus_path_path_buckets[sus_path_index_hash_path(e->path)]);
+}
+
+static void sus_path_facts_accum(struct sus_path_rule_facts *facts,
+				 const struct sus_path_entry *e, bool identity)
+{
+	facts->matched = true;
+	if (identity)
+		facts->by_identity = true;
+	if (e->self_protect)
+		facts->self_protect = true;
+	else
+		facts->user_rule = true;
+	if (!e->inode)
+		facts->pending = true;
+}
+
+/* The old full-list walks, kept only for the index_check comparison (and as the reference
+ * the hashed lookups must equal).  Caller holds sus_path_lock.
+ */
+static void sus_path_facts_linear_inode_locked(struct inode *inode,
+					       struct sus_path_rule_facts *facts)
+{
+	struct sus_path_entry *e;
+	u64 dev = (u64)inode->i_sb->s_dev;
+
+	list_for_each_entry(e, &sus_path_list, list) {
+		bool hit = false, identity = false;
+
+		if (e->inode == inode) {
+			hit = true;
+		} else if (e->ino && e->ino == (u64)inode->i_ino) {
+			if (e->dev == dev) {
+				hit = true;
+				identity = true;
+			} else if (e->self_protect && e->inode &&
+				   e->inode->i_sb->s_type == inode->i_sb->s_type) {
+				hit = true;
+				identity = true;
+			}
+		}
+		if (hit)
+			sus_path_facts_accum(facts, e, identity);
+	}
+}
+
+static void sus_path_facts_linear_dirent_locked(u64 s_dev, const struct file_system_type *s_type,
+					       u64 ino, const char *name, struct sus_path_rule_facts *facts)
+{
+	struct sus_path_entry *e;
+
+	list_for_each_entry(e, &sus_path_list, list) {
+		if (!e->ino || e->ino != ino || strcmp(e->name, name))
+			continue;
+		if (s_dev && e->dev != s_dev) {
+			/* Self-protect rules keep the inode face's other-instance-of-the-same-type
+			 * fallback; ordinary rules are exact by dev (the old unkeyed match was B1).
+			 */
+			if (!(e->self_protect && e->inode && s_type &&
+			      e->inode->i_sb->s_type == s_type))
+				continue;
+		}
+		sus_path_facts_accum(facts, e, false);
+	}
+}
+
+static bool sus_path_facts_equal(const struct sus_path_rule_facts *a,
+				 const struct sus_path_rule_facts *b)
+{
+	return a->matched == b->matched && a->self_protect == b->self_protect &&
+	       a->user_rule == b->user_rule && a->pending == b->pending &&
+	       a->by_identity == b->by_identity;
+}
 
 /* Defined next to the readlink stub further down, but called from the pending resolver
  * (which runs inside sus_path_lock) and from both add paths, so declare them first.
@@ -186,7 +389,6 @@ static void sus_path_relax_mode(struct sus_path_entry *e)
 
 static void sus_path_entry_set_path(struct sus_path_entry *e, const char *path);
 
-static LIST_HEAD(sus_path_list);
 static LIST_HEAD(sus_path_retiring);
 static DEFINE_SPINLOCK(sus_path_lock);
 static DEFINE_MUTEX(sus_path_lifecycle_lock);
@@ -316,6 +518,7 @@ static DECLARE_DELAYED_WORK(sus_path_pending_wq, sus_path_pending_work);
 
 static void sus_path_retire_entry(struct sus_path_entry *e, struct list_head *doomed)
 {
+	sus_path_index_del(e);
 	list_move_tail(&e->list, doomed);
 	sus_path_count--;
 	if (!e->self_protect && sus_path_user_count)
@@ -626,10 +829,10 @@ static void sus_path_view_fill(struct sus_path_view *v, enum sus_path_face face,
                                u64 ino, u64 dev, uid_t uid, u32 magic,
                                const char *name,
                                const struct sus_path_rule_facts *f);
-int sus_path_rule_facts_dirent(u64 ino, const char *name,
+int sus_path_rule_facts_dirent(u64 s_dev, const struct file_system_type *s_type, u64 ino, const char *name,
                                struct sus_path_rule_facts *facts);
 
-static bool sus_path_is_hidden(u64 ino, const char *name)
+static bool sus_path_is_hidden(u64 s_dev, const struct file_system_type *s_type, u64 ino, const char *name)
 {
 	struct sus_path_rule_facts f;
 	struct sus_path_view v;
@@ -642,7 +845,7 @@ static bool sus_path_is_hidden(u64 ino, const char *name)
 		return false;
 
 	if (ino) {
-		sus_path_rule_facts_dirent(ino, name, &f);
+		sus_path_rule_facts_dirent(s_dev, s_type, ino, name, &f);
 		if (f.matched) {
 			sus_path_view_fill(&v, SUS_PATH_FACE_DIRENT, ino, 0, 0, 0,
                                name, &f);
@@ -659,7 +862,7 @@ static bool sus_path_is_hidden(u64 ino, const char *name)
 /* The same predicate as sus_path_is_hidden(), for the pre-emission layer in
  * sus_dirent.c.  no_extra does not gate it: it only suppresses the control node.
  */
-bool sus_path_dirent_hidden(u64 ino, const char *name)
+bool sus_path_dirent_hidden(u64 s_dev, const struct file_system_type *s_type, u64 ino, const char *name)
 {
 
 	/* The "no rule, no work" short circuit sus_path_dirent_filter() opens with, for the same
@@ -670,7 +873,16 @@ bool sus_path_dirent_hidden(u64 ino, const char *name)
 	if (!READ_ONCE(sus_path_count) && !hide_name[0])
 		return false;
 
-	return sus_path_is_hidden(ino, name);
+	return sus_path_is_hidden(s_dev, s_type, ino, name);
+}
+
+/* Whether anything can hide a directory entry at all (ordinary/self-protect rules or the legacy
+ * exact-name switch).  The pre-emission filter checks this once before entering the per-record
+ * path, so with no rule at all the wrapper can hand the listing back to the kernel unchanged.
+ */
+bool sus_path_dirent_rules_present(void)
+{
+	return READ_ONCE(sus_path_count) != 0 || hide_name[0] != '\0';
 }
 
 /* ---- deferred resolution: upstream's CMD_SUSFS_ADD_SUS_PATH_LOOP ----
@@ -807,12 +1019,14 @@ static int sus_path_resolve_pending(void)
 			spin_lock(&sus_path_lock);
 		}
 		if (slot && inode && !rc) {
+			sus_path_index_del(slot);
 			slot->sb = inode->i_sb;
 			slot->dev = (u64)inode->i_sb->s_dev;
 			slot->ino = (u64)inode->i_ino;
 			strscpy(slot->name, name, sizeof(slot->name));
 			slot->inode = inode;
 			inode = NULL;               /* the table holds the reference now */
+			sus_path_index_add(slot);
 			atomic_dec(&sus_path_n_pending);
 			resolved++;
 			published = true;
@@ -1508,8 +1722,9 @@ static void sus_path_view_fill(struct sus_path_view *v, enum sus_path_face face,
 int sus_path_rule_facts_inode(struct inode *inode,
                               struct sus_path_rule_facts *facts)
 {
+	struct sus_path_rule_facts linear;
 	struct sus_path_entry *e;
-	u64 dev;
+	u64 dev, ino;
 
 	if (!facts)
 		return -EINVAL;
@@ -1517,41 +1732,56 @@ int sus_path_rule_facts_inode(struct inode *inode,
 	if (!inode || !READ_ONCE(sus_path_count))
 		return 0;
 	dev = (u64)inode->i_sb->s_dev;
+	ino = (u64)inode->i_ino;
 
 	spin_lock(&sus_path_lock);
-	list_for_each_entry(e, &sus_path_list, list) {
-		bool hit = false, identity = false;
-
-		if (e->inode == inode) {
-			hit = true;
-		} else if (e->ino && e->ino == (u64)inode->i_ino) {
-			if (e->dev == dev) {
-				hit = true;
-				identity = true;
-			} else if (e->self_protect && e->inode &&
-                       e->inode->i_sb->s_type == inode->i_sb->s_type) {
-				hit = true;
-				identity = true;
-			}
-		}
-		if (!hit)
+	/* Pointer match is the inode's own rule (identity=false in the old loop). */
+	hlist_for_each_entry(e, &sus_path_ino_buckets[sus_path_index_hash_ino(inode)], ino_node) {
+		if (e->inode == inode)
+			sus_path_facts_accum(facts, e, false);
+	}
+	/* (dev,ino) identity: the old loop reached this only when the pointer did not match. */
+	hlist_for_each_entry(e, &sus_path_devino_buckets[sus_path_index_hash_devino(dev, ino)], devino_node) {
+		if (e->inode == inode)
 			continue;
-		facts->matched = true;
-		facts->by_identity |= identity;
-		if (e->self_protect)
-			facts->self_protect = true;
-		else
-			facts->user_rule = true;
-		if (!e->inode)
-			facts->pending = true;
+		if (e->ino != ino || e->dev != dev)
+			continue;
+		sus_path_facts_accum(facts, e, true);
+	}
+	/* Self-protect fallback for another instance of the same filesystem type.  The old loop
+	 * only fell here when e->dev != dev (the equal-dev case was the identity tier above), so
+	 * skip both the pointer match and the same-dev case here.
+	 */
+	if (inode->i_sb->s_type) {
+		hlist_for_each_entry(e, &sus_path_typino_buckets[sus_path_index_hash_typino(inode->i_sb->s_type, ino)], typino_node) {
+			if (e->inode == inode || e->dev == dev)
+				continue;
+			if (!e->self_protect || !e->inode || !e->inode->i_sb ||
+			    e->inode->i_sb->s_type != inode->i_sb->s_type)
+				continue;
+			if (e->ino != ino)
+				continue;
+			sus_path_facts_accum(facts, e, true);
+		}
+	}
+	if (READ_ONCE(sus_path_index_check)) {
+		memset(&linear, 0, sizeof(linear));
+		sus_path_facts_linear_inode_locked(inode, &linear);
+		if (!sus_path_facts_equal(facts, &linear))
+			pr_err_ratelimited("sus_path: index mismatch (inode ino=%llu dev=%llu): hash m=%d sp=%d ur=%d p=%d bi=%d / linear m=%d sp=%d ur=%d p=%d bi=%d\n",
+					   ino, dev, facts->matched, facts->self_protect,
+					   facts->user_rule, facts->pending, facts->by_identity,
+					   linear.matched, linear.self_protect, linear.user_rule,
+					   linear.pending, linear.by_identity);
 	}
 	spin_unlock(&sus_path_lock);
 	return 0;
 }
 
-int sus_path_rule_facts_dirent(u64 ino, const char *name,
+int sus_path_rule_facts_dirent(u64 s_dev, const struct file_system_type *s_type, u64 ino, const char *name,
                                struct sus_path_rule_facts *facts)
 {
+	struct sus_path_rule_facts linear;
 	struct sus_path_entry *e;
 
 	if (!facts)
@@ -1561,16 +1791,37 @@ int sus_path_rule_facts_dirent(u64 ino, const char *name,
 		return 0;
 
 	spin_lock(&sus_path_lock);
-	list_for_each_entry(e, &sus_path_list, list) {
-		if (!e->ino || e->ino != ino || strcmp(e->name, name))
-			continue;
-		facts->matched = true;
-		if (e->self_protect)
-			facts->self_protect = true;
-		else
-			facts->user_rule = true;
-		if (!e->inode)
-			facts->pending = true;
+	if (!s_dev) {
+		/* The post-hoc fallback could not get the listing's s_dev (fd gone): keep the
+		 * old ino+name-only key rather than silently stopping the fallback filter.
+		 */
+		sus_path_facts_linear_dirent_locked(0, s_type, ino, name, facts);
+	} else {
+		hlist_for_each_entry(e, &sus_path_dirent_buckets[sus_path_index_hash_dirent(s_dev, ino, name)], dirent_node) {
+			if (e->ino != ino || e->dev != s_dev || strcmp(e->name, name))
+				continue;
+			sus_path_facts_accum(facts, e, false);
+		}
+		/* The inode face's self-protect tier: another instance of the same filesystem type
+		 * with the same inode number (measured for a container's /proc) still hides its
+		 * control-node entries.  Ordinary rules have no such tier. */
+		if (s_type) {
+			hlist_for_each_entry(e, &sus_path_typino_buckets[sus_path_index_hash_typino(s_type, ino)], typino_node) {
+				if (!e->self_protect || !e->inode || e->ino != ino ||
+				    e->inode->i_sb->s_type != s_type || strcmp(e->name, name))
+					continue;
+				sus_path_facts_accum(facts, e, false);
+			}
+		}
+		if (READ_ONCE(sus_path_index_check)) {
+			memset(&linear, 0, sizeof(linear));
+			sus_path_facts_linear_dirent_locked(s_dev, s_type, ino, name, &linear);
+			if (!sus_path_facts_equal(facts, &linear))
+				pr_err_ratelimited("sus_path: dirent index mismatch (ino=%llu dev=%llu): hash m=%d sp=%d ur=%d p=%d / linear m=%d sp=%d ur=%d p=%d\n",
+						   ino, s_dev, facts->matched, facts->self_protect,
+						   facts->user_rule, facts->pending, linear.matched,
+						   linear.self_protect, linear.user_rule, linear.pending);
+		}
 	}
 	spin_unlock(&sus_path_lock);
 	return 0;
@@ -1629,10 +1880,45 @@ bool sus_path_hide_from_apps(void)
  * caller/self-protect gate is deliberately not applied here: that is the L layer's
  * job, and D must not read creds.
  */
+/* Reference implementation of sus_path_rule_match() for the optional index_check comparison. */
+static void sus_path_rule_match_linear_locked(const struct susfs_create_view *v,
+					      struct sus_path_match *out)
+{
+	struct sus_path_entry *e;
+
+	if (!v->ino || !v->s_dev) {
+		if (!v->path[0])
+			return;
+		list_for_each_entry(e, &sus_path_list, list) {
+			if (e->inode || !e->path[0] || strcmp(e->path, v->path))
+				continue;
+			out->rule_matched = true;
+			out->pending = true;
+			if (e->self_protect)
+				out->self_protect = true;
+			else
+				out->ordinary_rule = true;
+		}
+		return;
+	}
+	list_for_each_entry(e, &sus_path_list, list) {
+		if (!e->inode || !e->ino)
+			continue;
+		if (e->dev != v->s_dev || e->ino != v->ino)
+			continue;
+		out->rule_matched = true;
+		if (e->self_protect)
+			out->self_protect = true;
+		else
+			out->ordinary_rule = true;
+	}
+}
+
 int sus_path_rule_match(const struct susfs_create_view *v,
 						struct sus_path_match *out)
 {
 	struct sus_path_entry *e;
+	struct sus_path_match linear;
 
 	if (!v || !out)
 		return -EINVAL;
@@ -1646,33 +1932,40 @@ int sus_path_rule_match(const struct susfs_create_view *v,
 		 * Match the full path so a same-named file in another directory cannot
 		 * inherit the rule.
 		 */
-		if (!v->path[0]) {
-			spin_unlock(&sus_path_lock);
-			return 0;
+		if (v->path[0]) {
+			hlist_for_each_entry(e, &sus_path_path_buckets[sus_path_index_hash_path(v->path)], path_node) {
+				if (e->inode || !e->path[0] || strcmp(e->path, v->path))
+					continue;
+				out->rule_matched = true;
+				out->pending = true;
+				if (e->self_protect)
+					out->self_protect = true;
+				else
+					out->ordinary_rule = true;
+			}
 		}
-		list_for_each_entry(e, &sus_path_list, list) {
-			if (e->inode || !e->path[0] || strcmp(e->path, v->path))
+	} else {
+		hlist_for_each_entry(e, &sus_path_devino_buckets[sus_path_index_hash_devino(v->s_dev, v->ino)], devino_node) {
+			if (!e->inode || !e->ino)
+				continue;
+			if (e->dev != v->s_dev || e->ino != v->ino)
 				continue;
 			out->rule_matched = true;
-			out->pending = true;
 			if (e->self_protect)
 				out->self_protect = true;
 			else
 				out->ordinary_rule = true;
 		}
-		spin_unlock(&sus_path_lock);
-		return 0;
 	}
-	list_for_each_entry(e, &sus_path_list, list) {
-		if (!e->inode || !e->ino)
-			continue;
-		if (e->dev != v->s_dev || e->ino != v->ino)
-			continue;
-		out->rule_matched = true;
-		if (e->self_protect)
-			out->self_protect = true;
-		else
-			out->ordinary_rule = true;
+	if (READ_ONCE(sus_path_index_check)) {
+		memset(&linear, 0, sizeof(linear));
+		sus_path_rule_match_linear_locked(v, &linear);
+		if (out->rule_matched != linear.rule_matched ||
+		    out->ordinary_rule != linear.ordinary_rule ||
+		    out->self_protect != linear.self_protect ||
+		    out->pending != linear.pending)
+			pr_err_ratelimited("sus_path: match index mismatch (ino=%llu dev=%llu path=%s)\n",
+					   v->ino, v->s_dev, v->path);
 	}
 	spin_unlock(&sus_path_lock);
 	return 0;
@@ -2166,7 +2459,8 @@ static atomic_t n_dirent_buf_null[SUS_DIRENT_N];    /* NULL user buffer: nothing
 static atomic_t n_dirent_no_rule[SUS_DIRENT_N];     /* count==0 and hide_name unset: nothing to hide */
 
 static long sus_path_filter(unsigned long buf, long count,
-							const struct sus_dirent_layout *lay);
+							const struct sus_dirent_layout *lay, u64 s_dev,
+							const struct file_system_type *s_type);
 
 /* Which layout this syscall denotes for a task running the given ABI, or -1 for "not a listing
  * call" - the gate the note above is about.
@@ -2188,7 +2482,8 @@ int sus_path_dirent_layout_id(long syscall_nr, bool compat)
  * A counted call is one that really is a listing that produced bytes: the per-ABI counter is
  * what tells a working path from one that never fires.
  */
-long sus_path_dirent_filter(int lay_id, unsigned long buf, long ret)
+long sus_path_dirent_filter(int lay_id, unsigned long buf, long ret, u64 s_dev,
+					       const struct file_system_type *s_type)
 {
 
 	/* The counters are indexed by this id, so an id that did not come from the classifier is
@@ -2202,7 +2497,7 @@ long sus_path_dirent_filter(int lay_id, unsigned long buf, long ret)
 		return ret;
 	}
 	return sus_path_filter(buf, ret, lay_id == SUS_DIRENT_COMPAT ? &sus_dirent_compat
-                                                                 : &sus_dirent_l64);
+                                                                 : &sus_dirent_l64, s_dev, s_type);
 }
 
 int sus_path_dirent_stat_line(char *buf, size_t size)
@@ -2288,7 +2583,8 @@ static void sus_path_hooks_arm(void)
  * bytes that stayed behind.
  */
 static long sus_path_filter(unsigned long buf, long count,
-							const struct sus_dirent_layout *lay)
+							const struct sus_dirent_layout *lay, u64 s_dev,
+							const struct file_system_type *s_type)
 {
 	long offset = 0;        /* read position in the caller's chain */
 	long written = 0;       /* bytes of the compacted chain already handed back */
@@ -2390,7 +2686,7 @@ static long sus_path_filter(unsigned long buf, long count,
 		if (!head_reclen)
 			head_reclen = reclen;
 
-		hide = sus_path_is_hidden((u64)ino, name);
+		hide = sus_path_is_hidden(s_dev, s_type, (u64)ino, name);
 
 		if (hide) {
 			/* Dropped.  Every record after it moves down by its length, so the
@@ -3040,6 +3336,7 @@ retry:
 		}
 		if (merge_pending && e->inode && !cur->inode &&
 			!strcmp(cur->path, e->path)) {
+			sus_path_index_del(cur);
 			cur->sb = e->sb;
 			cur->dev = e->dev;
 			cur->ino = e->ino;
@@ -3053,6 +3350,7 @@ retry:
 			e->orig_iop = NULL;
 			cur->inode = e->inode;
 			e->inode = NULL;
+			sus_path_index_add(cur);
 			atomic_dec(&sus_path_n_pending);
 			sus_path_relax_mode(cur);
 			rc = 1;
@@ -3092,6 +3390,7 @@ retry:
 		goto out;
 	}
 	list_add_tail(&e->list, &sus_path_list);
+	sus_path_index_add(e);
 	sus_path_count++;
 	if (!e->self_protect)
 		sus_path_user_count++;

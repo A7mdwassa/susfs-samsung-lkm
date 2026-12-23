@@ -6,9 +6,12 @@
  * show_map_vma()/show_smap() skip the line, the smaps_rollup() loop skip the vma it
  * accumulates and pagemap_read() skip the chunk covering such a vma.  An LKM cannot add a
  * flag bit, so: a listing layer (kprobes on show_map_vma/show_smap, vma = regs->regs[1],
- * skip the line with susfs_kp_skip_call()) plus a page-walk layer for the two listings it cannot
- * reach (smaps_rollup, pagemap).  smaps_rollup is deliberately NOT probed directly (see
- * "the sentinel") and the skip is gated like upstream's, apps only (see "the read gate").
+ * skip the line with susfs_kp_skip_call(regs, 0)) plus a page-walk layer for the two listings
+ * it cannot reach (smaps_rollup, pagemap).  smaps_rollup is deliberately NOT probed directly
+ * (see "the sentinel") and the skip is gated like upstream's, apps only (see "the read gate").
+ * The two proc link faces, map_files_get_link() and proc_fd_link(), are hooked through
+ * hk_inline (see the map_files/fd section below) so that a registered inode cannot be read
+ * back by resolving /proc/<pid>/map_files or /proc/<pid>/fd symlinks.
  */
 #include <linux/module.h>
 #include <linux/kprobes.h>
@@ -19,11 +22,9 @@
 #include <linux/namei.h>
 #include <linux/dcache.h>
 #include <linux/uaccess.h>
-#include <linux/err.h>		/* IS_ERR/ERR_PTR for the getlink hook */
 #include <linux/cred.h>		/* current_uid(), for the read gate */
+#include <linux/sched.h>	/* current->group_leader->comm, TASK_COMM_LEN */
 #include <linux/spinlock.h>	/* serialises rule publication */
-#include <linux/slab.h>		/* kmalloc(GFP_ATOMIC), for the deferred path release */
-#include <linux/task_work.h>	/* the map_files reference is released from task_work */
 #include <linux/mutex.h>	/* map_ctl_lock: serialises probe arming */
 #include <linux/proc_fs.h>	/* proc_create() for /proc/susfs_map */
 #include <linux/seq_file.h>
@@ -276,9 +277,8 @@ static int sus_map_skip_vma_pre(struct kprobe *kp, struct pt_regs *regs)
 
 	if (!sus_map_hide_vma(vma, kp->symbol_name))
 		return 0;
-	if (!susfs_kp_skip_call(regs))
+	if (!susfs_kp_skip_call(regs, 0))
 		return 0;
-	regs_set_return_value(regs, 0);
 	return 1;
 }
 
@@ -369,18 +369,13 @@ static atomic_t n_walk_scan_fail = ATOMIC_INIT(0);	/* no vma for (mm,start) */
 static atomic_t n_walk_nofile = ATOMIC_INIT(0);		/* vma has no vm_file */
 static atomic_t n_walk_nomatch = ATOMIC_INIT(0);	/* inode is not a rule */
 static atomic_t n_walk_dbg_left = ATOMIC_INIT(4);
-/* map_files symlink resolutions that were turned into ENOENT.  n_getlink_calls vs
- * n_getlink_skip keeps "the probe ran" apart from "the probe matched".
+/* Link resolutions that were turned into ENOENT (map_files_get_link and proc_fd_link).
+ * n_getlink_calls vs n_getlink_skip keeps "the hook ran" apart from "the hook matched".
  */
-static atomic_t n_map_files_hides = ATOMIC_INIT(0);
-/* The reference map_files_get_link() took for its caller could not be handed to task_work
- * (GFP_ATOMIC or task_work_add): the call is then left as the kernel answered it - visible, but
- * not leaked - and this is the only thing that says so.
- */
-static atomic_t n_map_files_putfail = ATOMIC_INIT(0);
-static atomic_t n_getlink_calls = ATOMIC_INIT(0);
-static atomic_t n_getlink_skip = ATOMIC_INIT(0);
-static atomic_t n_getlink_nomatch = ATOMIC_INIT(0);
+static DEFINE_PER_CPU(u64, n_map_files_hides);
+static DEFINE_PER_CPU(u64, n_getlink_calls);
+static DEFINE_PER_CPU(u64, n_getlink_skip);
+static DEFINE_PER_CPU(u64, n_getlink_nomatch);
 
 /* walk_dbg: name every ops pointer reaching the two primitives, once per value (off by default - a linear scan per call). */
 static int walk_dbg;
@@ -489,9 +484,8 @@ static bool sus_map_walk_answer(struct kprobe *kp, struct pt_regs *regs,
 	 * that from a skipped walk (upstream's own skip leaves the same value).  Leaving
 	 * x0 = mm would turn pagemap_read()'s `ret` into a kernel pointer handed to read(2).
 	 */
-	if (!susfs_kp_skip_call(regs))
+	if (!susfs_kp_skip_call(regs, 0))
 		return 0;
-	regs_set_return_value(regs, 0);
 	return true;
 }
 
@@ -686,147 +680,142 @@ static int sus_map_vm_access_pre(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 
 	atomic_inc(&n_vm_hides);
-	if (!susfs_kp_skip_call(regs))      /* skip the call: nothing is pinned */
+	if (!susfs_kp_skip_call(regs, 0))   /* skip the call: nothing is pinned, 0 transferred */
 		return 0;
-	regs_set_return_value(regs, 0);     /* "nothing transferred" */
 	return 1;
 }
 
-/* ---- /proc/<pid>/map_files/<start>-<end> ----
+/* ---- /proc/<pid>/{map_files,fd} links ----
  *
- * Each entry is a symlink to the file mapped at that range, so `ls -l` and readlink name a
- * sus_map-registered file outright - measured: this is how the address of a mapping the maps
- * listing had already dropped was still reachable, i.e. this listing undid the hiding.
- * Upstream skips the entry in proc_map_files_readdir() (patch:1088-1095); a kprobe cannot
- * skip one entry of a readdir (the decision is a local in the middle of that function), so
- * the symlink still exists but resolving it answers ENOENT - what a checker gets for a file
- * that is not there.  The residual difference is that the range itself is still listed.
+ * map_files_get_link() and proc_fd_link() both implement the per-inode
+ * ei->op.proc_get_link callback (int fn(struct dentry *, struct path *)): on
+ * success they write *path and take a path_get() reference.  The callers
+ * (proc_pid_readlink()/proc_pid_get_link()) release that reference on the
+ * success path alone, so turning the return into -ENOENT means releasing it
+ * here - the inline wrapper runs in the caller's process context, so that is
+ * a plain path_put().
  *
- * The first attempt hooked `proc_map_files_get_link` (the i_op): it registered fine and was
- * never called.  From this kernel's fs/proc/base.c - do_readlinkat() calls i_op->readlink
- * FIRST and only falls back to vfs_readlink() (-> get_link) when it is NULL, and
- * proc_map_files uses `.readlink = proc_pid_readlink`, which ends in the per-inode callback
- * `ei->op.proc_get_link` = map_files_get_link(), the one place that hands over the MAPPED
- * file's path.  So the hook judges by inode (path->dentry), which is exact and only ever
- * fails a call that would have succeeded: the caller treats a negative return as "no link".
- */
-/* Releasing the reference map_files_get_link() took, from task_work rather than from the probe.
+ * map_files: each entry is a symlink to the file mapped at that range, so
+ * resolving it names a sus_map-registered file outright - measured: this is
+ * how the address of a mapping the maps listing had already dropped was still
+ * reachable, i.e. this listing undid the hiding.  Upstream skips the entry in
+ * proc_map_files_readdir(); a kprobe cannot skip one entry of a readdir (the
+ * decision is a local in the middle of that function), so the symlink still
+ * exists but resolving it answers ENOENT - what a checker gets for a file that
+ * is not there.  The residual difference is that the range itself is still
+ * listed.  Hooking proc_map_files_get_link was tried first and never called:
+ * do_readlinkat() calls i_op->readlink first (proc_map_files uses
+ * proc_pid_readlink), and that ends in ei->op.proc_get_link.
  *
- * The probe's return handler runs in the exception context that fired it (arm64 raises BRK for a
- * kprobe), where sleeping is not allowed - and path_put() can sleep, because dropping the last
- * reference reaches ->d_iput().  GFP_ATOMIC and task_work_add() are both safe there; what is not
- * safe is guessing, so a failure to queue is reported and the reference is left where it was.
+ * fd: an open descriptor to the same inode still showed it through
+ * /proc/<pid>/fd/<n> (upstream c568b42).  The readlink is also how Android's
+ * app_zygote/zygote64/usap FileDescriptorTable::ReopenOrDetach() matches its
+ * inherited framework APKs; hiding the link from those processes makes it try
+ * to reopen a file it cannot see and abort, so they are exempted by comm.
+ *
+ * Both targets are reached through a pointer (ei->op.proc_get_link), so their
+ * entry is a landing pad: a kprobe would take it away.  hk_inline_hook replaces
+ * the entry with a branch to the wrapper below and hands back a trampoline to
+ * run the original.  The wrapper judges by the returned inode (path->dentry).
  */
-struct sus_map_put_work {
-	struct callback_head cb;
-	struct path path;
-};
 
-static void sus_map_put_work_fn(struct callback_head *cb)
-{
-	struct sus_map_put_work *w = container_of(cb, struct sus_map_put_work, cb);
+typedef int (*sus_map_link_fn)(struct dentry *dentry, struct path *path);
 
-	path_put(&w->path);
-	kfree(w);
-	/* Paired with the reference sus_map_path_put_soon() took: this callback lives in module
-	 * text and runs on the way back to userspace, which can be after the module is gone.
-	 */
-	module_put(THIS_MODULE);
-}
-
-/* 0 when the release has been queued, -errno when it has not. */
-static int sus_map_path_put_soon(const struct path *p)
-{
-	struct sus_map_put_work *w;
-
-	/* The item runs from module text on the way back to userspace, which can be after rmmod:
-	 * without a reference it would jump into freed memory.  Taken first so that no exit path
-	 * below can forget it.
-	 */
-	if (!try_module_get(THIS_MODULE))
-		return -ENODEV;
-	w = kmalloc(sizeof(*w), GFP_ATOMIC);
-	if (!w) {
-		module_put(THIS_MODULE);
-		return -ENOMEM;
-	}
-	w->path = *p;
-	init_task_work(&w->cb, sus_map_put_work_fn);
-	if (task_work_add(current, &w->cb, TWA_RESUME)) {
-		kfree(w);
-		module_put(THIS_MODULE);
-		return -EIO;
-	}
-	return 0;
-}
-
-/* inode->i_op->get_link is an indirect call, so the entry word is the landing pad and the word
- * after it signs x30: a kretprobe can sit at neither offset.  The branch patch keeps the pad and
- * moves the signature into the stub, and the wrapper below calls that stub to run the original.
- * The output argument the kretprobe saved in its instance is just a parameter here.
- */
-typedef int (*sus_map_maplink_fn)(struct dentry *dentry, struct path *path);
-
-static sus_map_maplink_fn maplink_call;
+static sus_map_link_fn maplink_call;
 static struct hk_inline maplink_site;
+static bool maplink_ok;
+
+static sus_map_link_fn fdlink_call;
+static struct hk_inline fdlink_site;
+static bool fdlink_ok;
+
+/* Shared predicate for map_files_get_link() and proc_fd_link(): gate, then the
+ * returned inode against the rule table.  Counts the calls, skips and misses
+ * that the map_stat line reports.
+ */
+static bool sus_map_should_hide_link(const struct inode *inode)
+{
+	this_cpu_inc(n_getlink_calls);
+	if (!sus_map_gate_ok()) {
+		this_cpu_inc(n_getlink_skip);
+		return false;
+	}
+	if (!inode || !inode->i_sb) {
+		this_cpu_inc(n_getlink_skip);
+		return false;
+	}
+	if (!sus_map_lookup(inode->i_ino, inode->i_sb->s_dev)) {
+		this_cpu_inc(n_getlink_nomatch);
+		return false;
+	}
+	return true;
+}
+
+/* Android's app_zygote (e.g. <pkg>_zygote) and zygote64/usap call
+ * FileDescriptorTable::Create()/ReopenOrDetach(), which readlink()s
+ * /proc/self/fd/N to match inherited framework resource APKs against the
+ * pre-fork table.  Hiding fd symlinks from those processes makes
+ * ReopenOrDetach() try to re-open the hidden APK and abort.  Read the group
+ * leader's comm; this only keeps normal system processes working, it is not a
+ * boundary (a process can set its own comm).
+ */
+static bool sus_map_is_zygote_task(void)
+{
+	char comm[TASK_COMM_LEN];
+	size_t len;
+
+	memcpy(comm, current->group_leader->comm, TASK_COMM_LEN);
+	comm[TASK_COMM_LEN - 1] = '\0';
+	len = strnlen(comm, sizeof(comm));
+	if (len >= 7 && !memcmp(comm + len - 7, "_zygote", 7))
+		return true;
+	if (!strncmp(comm, "zygote", 6) || !strncmp(comm, "usap", 4) ||
+	    !strcmp(comm, "main"))
+		return true;
+	return false;
+}
+
+static int sus_map_link_answer(int ret, struct path *path, bool exempt_zygote)
+{
+	struct inode *inode;
+
+	if (exempt_zygote && sus_map_is_zygote_task()) {
+		this_cpu_inc(n_getlink_calls);
+		this_cpu_inc(n_getlink_skip);
+		return ret;
+	}
+	if ((int)ret != 0 || !path || !path->dentry)
+		return ret;
+	inode = d_inode(path->dentry);
+	if (!sus_map_should_hide_link(inode))
+		return ret;
+
+	this_cpu_inc(n_map_files_hides);
+	pr_info_ratelimited("sus_map: hid proc link to ino=%lu (uid=%u)\n",
+			    inode->i_ino, current_uid().val);
+	path_put(path);
+	return -ENOENT;
+}
 
 int __nocfi maplink_wrap(struct dentry *dentry, struct path *path)
 {
-	const struct path *p;
-	struct inode *inode;
 	int ret;
 
 	if (!maplink_call)
 		return -ENOSYS;
 	ret = maplink_call(dentry, path);
-
-	atomic_inc(&n_getlink_calls);
-	if (ret || !path) {
-		atomic_inc(&n_getlink_skip);
-		return ret;
-	}
-	if (!sus_map_gate_ok()) {
-		atomic_inc(&n_getlink_skip);
-		return ret;
-	}
-	p = path;
-	if (!p->dentry) {
-		atomic_inc(&n_getlink_skip);
-		return ret;
-	}
-	inode = d_inode(p->dentry);
-	if (!inode) {
-		atomic_inc(&n_getlink_skip);
-		return ret;
-	}
-	if (!sus_map_lookup(inode->i_ino, inode->i_sb->s_dev)) {
-		atomic_inc(&n_getlink_nomatch);
-		return ret;
-	}
-
-	atomic_inc(&n_map_files_hides);
-	/* The reference has to change hands with the answer.  map_files_get_link() runs
-	 * `*path = vma->vm_file->f_path; path_get(path);` before it returns 0, and its only caller
-	 * releases that reference on the SUCCESS path alone (proc_pid_readlink():
-	 * `if (error) goto out; ... path_put(&path);`).  Turning the return into -ENOENT without
-	 * taking the reference over leaked a dentry and a mount reference on every resolution of a
-	 * hidden mapping's symlink - the mapped file keeps its own reference, so the dentry is never
-	 * reclaimed and the mount can never be unmounted, and an app uid can do it in a loop.
-	 *
-	 * It cannot be released here (see sus_map_path_put_soon()), so it goes to task_work.  If even
-	 * that fails the call keeps the kernel's own answer: a symlink that resolves is a tell, a
-	 * silent leak is not.
-	 */
-	if (sus_map_path_put_soon(p)) {
-		atomic_inc(&n_map_files_putfail);
-		return ret;
-	}
-	pr_info_ratelimited("sus_map: hid map_files symlink to ino=%lu (uid=%u)\n",
-						inode->i_ino, current_uid().val);
-	return -ENOENT;
+	return sus_map_link_answer(ret, path, false);
 }
 
-static bool kr_map_files_ok;
+int __nocfi fdlink_wrap(struct dentry *dentry, struct path *path)
+{
+	int ret;
+
+	if (!fdlink_call)
+		return -ENOSYS;
+	ret = fdlink_call(dentry, path);
+	return sus_map_link_answer(ret, path, true);
+}
 
 /* Kept in one table so init and exit cannot drift apart. */
 static struct kprobe *const map_probes[] = {
@@ -910,7 +899,7 @@ static int sus_map_stat_show(char *buf, const struct kernel_param *kp)
 
 	return scnprintf(buf, PAGE_SIZE,
                      "rules=%d armed=%d/%d walk_seen=%d walk_vma=%d walk_skipped=%d "
-                     "ops_hit=%d scan_fail=%d nofile=%d nomatch=%d getlink: calls=%d skip=%d nomatch=%d hides=%d putfail=%d line_hides=%d\n"
+                     "ops_hit=%d scan_fail=%d nofile=%d nomatch=%d getlink: calls=%d skip=%d nomatch=%d hides=%d line_hides=%d\n"
                      "vm: gup_calls=%d inner_calls=%d hides=%d\n"
                      "ops: smaps=%px smaps_shmem=%px pagemap=%px\n",
                      sus_map_active(), armed, eligible,
@@ -918,9 +907,9 @@ static int sus_map_stat_show(char *buf, const struct kernel_param *kp)
                      atomic_read(&n_walk_skip),
                      atomic_read(&n_walk_ops_hit), atomic_read(&n_walk_scan_fail),
                      atomic_read(&n_walk_nofile), atomic_read(&n_walk_nomatch),
-                     atomic_read(&n_getlink_calls), atomic_read(&n_getlink_skip),
-                     atomic_read(&n_getlink_nomatch), atomic_read(&n_map_files_hides),
-                     atomic_read(&n_map_files_putfail), atomic_read(&n_show_hides),
+                     (int)susfs_pcpu_sum_u64(&n_getlink_calls), (int)susfs_pcpu_sum_u64(&n_getlink_skip),
+                     (int)susfs_pcpu_sum_u64(&n_getlink_nomatch), (int)susfs_pcpu_sum_u64(&n_map_files_hides),
+                     atomic_read(&n_show_hides),
                      atomic_read(&n_gup_calls), atomic_read(&n_gup_inner_calls),
                      atomic_read(&n_vm_hides),
                      sus_map_ops_smaps, sus_map_ops_smaps_shmem,
@@ -1047,20 +1036,34 @@ static int sus_map_register_probes(void)
 	if (armed)
 		SUSFS_LOGI("sus_map: %d/%d probes armed (%d rules)\n", armed, eligible, nmap);
 
-	/* The map_files hook is a branch patch rather than a kprobe, so it lives outside
-	 * map_probes[] (which holds struct kprobe *) and is tracked on its own; optional like
-	 * the rest.
+	/* The two proc link hooks (map_files_get_link, proc_fd_link) replace the entry
+	 * through hk_inline (a kprobe would take the landing pad away), so they live outside
+	 * map_probes[] (which holds struct kprobe *) and are tracked on their own; optional
+	 * like the rest.
 	 */
-	if (!kr_map_files_ok) {
+	if (!maplink_ok) {
 		int rc = hk_inline_hook(&maplink_site, "map_files_get_link",
-								"maplink_wrap");
+					"maplink_wrap");
 
 		if (rc) {
 			pr_warn("sus_map: branch patch on map_files_get_link failed %d - readlink on a hidden mapping still names the file\n",
 					rc);
 		} else {
-			maplink_call = (sus_map_maplink_fn)maplink_site.orig;
-			kr_map_files_ok = true;
+			maplink_call = (sus_map_link_fn)maplink_site.orig;
+			maplink_ok = true;
+			SUSFS_LOGI("sus_map: map_files_get_link armed\n");
+		}
+	}
+	if (!fdlink_ok) {
+		int rc = hk_inline_hook(&fdlink_site, "proc_fd_link", "fdlink_wrap");
+
+		if (rc) {
+			pr_warn("sus_map: branch patch on proc_fd_link failed %d - readlink on an open fd still names a hidden mapped file\n",
+					rc);
+		} else {
+			fdlink_call = (sus_map_link_fn)fdlink_site.orig;
+			fdlink_ok = true;
+			SUSFS_LOGI("sus_map: proc_fd_link armed\n");
 		}
 	}
 
@@ -1294,10 +1297,15 @@ void susfs_sus_map_exit(void)
 		susfs_kp_forget_addr(map_probes[i]);
 		WRITE_ONCE(map_probe_armed[i], false);
 	}
-	if (kr_map_files_ok) {
+	if (maplink_ok) {
 		hk_inline_unhook(&maplink_site);
 		maplink_call = NULL;
-		kr_map_files_ok = false;
+		maplink_ok = false;
+	}
+	if (fdlink_ok) {
+		hk_inline_unhook(&fdlink_site);
+		fdlink_call = NULL;
+		fdlink_ok = false;
 	}
 	if (sus_map_show_armed) {
 		susfs_show_fn_t orig = sus_map_orig_show;

@@ -758,6 +758,11 @@ static int or_maps_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 /* Replace the first occurrence of old[0..old_len) in the seq_file buffer with new[0..new_len); growing is allowed as
  * long as the buffer has room, and without room the line is left alone rather than truncated.
  */
+static bool or_buf_sep(char c)
+{
+	return c == ' ' || c == '\t' || c == '\n';
+}
+
 static bool or_buf_replace(struct seq_file *m, const char *old, size_t old_len,
 			   const char *new, size_t new_len)
 {
@@ -767,10 +772,16 @@ static bool or_buf_replace(struct seq_file *m, const char *old, size_t old_len,
 	if (!old_len || !new_len || old_len > count)
 		return false;
 	for (i = 0; i + old_len <= count; i++) {
-		if (!memcmp(buf + i, old, old_len)) {
-			pos = i;
-			break;
-		}
+		if (memcmp(buf + i, old, old_len))
+			continue;
+		/* Only a whole token: the same bytes inside a longer inode number or pathname must not
+		 * let the current line's rewrite land on an earlier line. */
+		if (i > 0 && !or_buf_sep(buf[i - 1]))
+			continue;
+		if (i + old_len < count && !or_buf_sep(buf[i + old_len]))
+			continue;
+		pos = i;
+		break;
 	}
 	if (i + old_len > count)
 		return false;

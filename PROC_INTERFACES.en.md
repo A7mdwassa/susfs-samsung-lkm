@@ -389,7 +389,7 @@ echo clear               > /proc/susfs_path     # drop every **normal** rule
 
 ### C.11 `/proc/susfs_map`
 
-Hides by **inode**, not by path — the complement to `sus_path`: renames, hard links and `/proc/self/fd` cannot get around it.
+Hides by **inode**, not by path — the complement to `sus_path`: renames, hard links and `/proc/self/fd` cannot get around it (the fd links of zygote-family processes excepted, see below).
 
 The table holds `(ino, dev)` pairs, **64** of them (`SUS_MAP_MAX`). Once an inode is registered, its whole vma disappears from:
 
@@ -397,6 +397,7 @@ The table holds `(ino, dev)` pairs, **64** of them (`SUS_MAP_MAX`). Once an inod
 - `/proc/<pid>/smaps_rollup` and `/proc/<pid>/pagemap`: that walk is skipped.
 - `/proc/<pid>/mem` and `process_vm_readv()`: nothing is transferred from inside the range (the underlying `get_user_pages_remote` is short-circuited).
 - `/proc/<pid>/map_files/<start>-<end>`: the symlink stays, resolving it answers `ENOENT`.
+- `/proc/<pid>/fd/<n>`: the symlink stays; resolving it (readlink) answers `ENOENT` when the inode is a rule; a process whose comm ends in `_zygote`, starts with `zygote`/`usap`, or equals `main` (Android zygote's `FileDescriptorTable::ReopenOrDetach()` needs those links) is exempt from this face.
 
 **Read**: the first line is `rules: used/capacity`, then one line per rule; an empty table has only the first line.
 
