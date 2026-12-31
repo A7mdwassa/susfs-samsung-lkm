@@ -437,26 +437,20 @@ static int reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 	}
 
-	/* Two ways out, both leaving the caller with an answer, and neither deriving a return
-	 * address from x30:
-	 *
-	 * 1. A resume point inside invoke_syscall() was measured at load time.  Skip the rest of
-	 *    __arm64_sys_reboot and report 0 - byte for byte what the upstream reboot.c patch
-	 *    does, which is what every existing client expects from a handled supercall.
-	 *
-	 * 2. No resume point.  Do not skip: reboot(2) rejects these magic values itself and
-	 *    returns -EINVAL, while the command still runs from task_work and writes its result
-	 *    into payload.err.  A client that reads the payload (ksud: abi::call() at every site
-	 *    except the kstat add) sees success; one that reads the syscall return sees -EINVAL.
-	 *    This is how a handler that is only an observer behaves, and it keeps the module
-	 *    usable by any manager: no kernel patch line, no ksud change.
+	/* Observer only: always return 0 so kprobes single-steps the saved instruction and the
+	 * syscall runs to completion.  Skipping the rest of __arm64_sys_reboot for the
+	 * invoke_syscall() resume point is unsafe there: the kprobe sits after the real
+	 * prologue (the first instruction is not a BTI landing pad on this kernel, so it has
+	 * already executed), and jumping out leaves SP/SCS unbalanced, faulting the kernel
+	 * and killing ksud.  Without the skip, reboot(2) rejects these magic values itself
+	 * and returns -EINVAL, while the command still runs from task_work and writes its
+	 * result into payload.err.  A client that reads the payload (ksud: abi::call() at
+	 * every site except the kstat add) sees success; one that reads the syscall return
+	 * sees -EINVAL.
 	 */
-	if (susfs_kp_skip_syscall(regs, 0))
-		return 1;
-
 	if (!sc_no_resume_logged) {
 		sc_no_resume_logged = true;
-		SUSFS_LOGI("susfs supercall: no resume point - reboot(2) answers -EINVAL, "
+		SUSFS_LOGI("susfs supercall: observer mode - reboot(2) answers -EINVAL, "
 			   "the payload still carries the result\n");
 	}
 	return 0;
@@ -549,14 +543,9 @@ int susfs_supercall_init(void)
 	 */
 	SUSFS_LOGI("susfs supercall: sys_call_table tier refused (%d), using the kprobe tier\n", rc);
 
-	/* Armed either way.  With a resume point the handler reports 0 exactly like the upstream
-	 * reboot.c patch; without one it stays an observer, reboot(2) answers -EINVAL and
-	 * payload.err carries the real result (see the two-tier comment in reboot_pre()).  Neither
-	 * arm is fatal any more, because neither path derives a return address from x30.
+	/* Armed either way.  The kprobe tier is observer-only: reboot(2) answers -EINVAL
+	 * and payload.err carries the real result (see the comment in reboot_pre()).
 	 */
-	if (!susfs_skip_resume_pc)
-		SUSFS_LOGW("susfs supercall: no resume point inside invoke_syscall - reboot(2) "
-			   "will answer -EINVAL and the payload will carry the result\n");
 	rc = susfs_kp_set_indirect_addr(&reboot_kp, "__arm64_sys_reboot");
 	if (rc) {
 		SUSFS_LOGW("susfs supercall: no indirect target for __arm64_sys_reboot (%d), "
