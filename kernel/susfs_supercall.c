@@ -24,6 +24,7 @@
 #include <linux/string.h>
 #include <linux/bitmap.h>
 #include <linux/mm.h>
+#include <linux/vmalloc.h>
 #include "susfs_abi.h"
 #include "susfs_log.h"
 #include "susfs.h"
@@ -384,9 +385,11 @@ static int reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 
 	/* A prober runs before the callee, so an argument the callee would have checked is
 	 * still raw here (see the filename_lookup lesson in sus_path.c).  The register is a
-	 * user-supplied pointer: validate it before dereferencing.
+	 * user-supplied pointer: validate it before dereferencing.  On arm64 VMAP_STACK
+	 * kernels task_pt_regs lives on the vmalloc'd kernel stack, where virt_addr_valid()
+	 * is false; accept is_vmalloc_addr() too so valid regs are not silently dropped.
 	 */
-	if (!real_regs || !virt_addr_valid(real_regs))
+	if (!real_regs || !(virt_addr_valid(real_regs) || is_vmalloc_addr(real_regs)))
 		return 0;
 
 	magic1 = (int)real_regs->regs[0];
