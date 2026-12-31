@@ -14,6 +14,8 @@
 
 #include <linux/compiler.h>
 #include <linux/types.h>
+#include <asm/cpufeature.h>	/* system_supports_address_auth() */
+#include <asm/cputype.h>	/* read_cpuid(ID_AA64ISAR1_EL1) */
 
 #define SUSFS_ARM64_BTI		0xd503241fu
 #define SUSFS_ARM64_BTI_C	0xd503245fu
@@ -131,12 +133,23 @@ static __always_inline unsigned long susfs_arm64_pac_sign_key_b(unsigned long ad
 
 /*
  * Sign one pointer with each key and require the original back - the check that catches a swapped
- * encoding at load.  Without PAC both halves are NOPs and the round trip holds, which is correct
- * because x30 is not signed there either.
+ * encoding at load.  The register-form PAC words are not in the HINT space, so unlike
+ * paciasp/autiasp they are not NOPs on a CPU without FEAT_PAuth: they raise Undefined
+ * Instruction (measured on SM-A556E Exynos 1480: "Undefined instruction ... (dac10149)" at the
+ * pacia x9, x10 below).  Skip the test unless the CPU reports address authentication through
+ * both the kernel capability and ID_AA64ISAR1_EL1.  Returning false leaves the strip paths out
+ * of service, which degrades safely.
  */
 static __always_inline bool susfs_arm64_pac_selftest(void)
 {
 	unsigned long sample = (unsigned long)&sample;
+	u64 isar1;
+
+	if (!system_supports_address_auth())
+		return false;
+	isar1 = read_cpuid(ID_AA64ISAR1_EL1);
+	if (((isar1 >> 4) & 0xf) == 0 && ((isar1 >> 8) & 0xf) == 0)
+		return false;
 
 	return susfs_arm64_pac_strip_key_a(
 			susfs_arm64_pac_sign_key_a(sample, sample), sample) == sample &&
