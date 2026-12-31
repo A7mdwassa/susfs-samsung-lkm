@@ -1,0 +1,70 @@
+name: Build SUSFS Samsung LKM
+
+on:
+  workflow_dispatch:
+    inputs:
+      kmis:
+        description: 'Space-separated KMIs to build (android13-5.15 android14-6.1 android15-6.6)'
+        required: false
+        default: 'android13-5.15 android14-6.1 android15-6.6'
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - 'build.sh'
+      - 'kernel/**'
+      - 'module/**'
+      - 'tools/**'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate KMI list
+        id: kmis
+        env:
+          KMIS_INPUT: ${{ inputs.kmis }}
+        run: |
+          set -euo pipefail
+          kmis="${KMIS_INPUT:-android13-5.15 android14-6.1 android15-6.6}"
+          for k in $kmis; do
+            case "$k" in
+              android13-5.15|android14-6.1|android15-6.6) ;;
+              *) echo "Unsupported KMI: $k" >&2; exit 1 ;;
+            esac
+          done
+          echo "list=$kmis" >> "$GITHUB_OUTPUT"
+          echo "Building: $kmis"
+
+      - name: Build LKM(s) via DDK Docker
+        env:
+          KMIS: ${{ steps.kmis.outputs.list }}
+        run: |
+          set -euo pipefail
+          docker version
+          chmod +x build.sh
+          # shellcheck disable=SC2086
+          ./build.sh $KMIS
+
+      - name: List build outputs
+        run: |
+          ls -l out/
+          sha256sum out/*.ko bin/susfs_insmod
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: susfs-samsung-lkm
+          path: |
+            out/*.ko
+            bin/susfs_insmod
+          if-no-files-found: error
+          retention-days: 30
